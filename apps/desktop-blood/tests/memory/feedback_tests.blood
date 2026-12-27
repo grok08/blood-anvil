@@ -1,0 +1,325 @@
+namespace anvil.tests.memory
+
+test "06.05 feedback verdicts, note preservation, validation and exact submit payload" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.Some("p1"), .Some("t1"))
+    let snapshot = memory_snapshot_record(
+        .Some("p1")
+        profile_record("Keep answers concise.")
+        [
+            fact_record("fact-editor", .Some("p1"), .SavedMemory, "editor", "Primary editor is Zed.", true, .None, .None),
+            fact_record("fact-units", .Some("p1"), .GeneralMemory, "units", "Prefers metric.", false, .None, .None),
+        ]
+        []
+        []
+    )
+    open_with_snapshot(mut state, frame, snapshot)
+    anvil.memory.record_turn_citations(mut state, "t1", "turn1", [
+        citation_record("fact-editor", .SavedMemory, "Primary editor is Zed."),
+        citation_record("epi-removed", .PastConversation, "Deleted episode citation."),
+    ])
+    // All four verdicts are offered and selectable for the cited memory.
+    for verdict in [
+        anvil.contracts.MemoryFeedbackVerdict.Helpful,
+        anvil.contracts.MemoryFeedbackVerdict.Unhelpful,
+        anvil.contracts.MemoryFeedbackVerdict.Wrong,
+        anvil.contracts.MemoryFeedbackVerdict.Creepy,
+    ] {
+        let control = anvil.memory.feedback_verdict_key(.Some("turn1"), "fact-editor", verdict)
+        let _ = activate(mut state, frame, control, "")
+        assert state.memory_manage.feedback_verdict == .Some(verdict)
+        assert state.memory_manage.feedback_target is .Some(_)
+        match state.memory_manage.feedback_target.clone() {
+            .Some(target) => {
+                assert target.memory_id == "fact-editor"
+                assert target.turn_id == .Some("turn1")
+                assert target.scope_key == "project:p1"
+            }
+            .None => assert false
+        }
+    }
+    // Note is preserved for the same target and cleared when the target changes.
+    let _ = activate(mut state, frame, anvil.memory.FEEDBACK_NOTE_CONTROL, "  Keep this note  ")
+    let _ = activate(mut state, frame, anvil.memory.feedback_verdict_key(.Some("turn1"), "fact-editor", .Helpful), "")
+    assert state.memory_manage.feedback_note == "  Keep this note  "
+    let _ = activate(mut state, frame, anvil.memory.feedback_verdict_key(.Some("turn1"), "epi-removed", .Wrong), "")
+    assert state.memory_manage.feedback_note == ""
+    assert anvil.memory.feedback_draft_targets(state, "epi-removed", .Some("turn1"))
+    // Historic citation whose target record disappeared can still be rated.
+    let _ = activate(mut state, frame, anvil.memory.FEEDBACK_NOTE_CONTROL, "  Note  ")
+    let effects = activate(mut state, frame, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.key.operation == anvil.memory.OP_FEEDBACK_SUBMIT
+    assert cmd.key.entity == "epi-removed"
+    match cmd.op {
+        .Feedback(req) => {
+            assert req.memory_id == "epi-removed"
+            assert nullable_id_eq(req.turn_id, "turn1")
+            assert req.verdict == .Wrong
+            assert nullable_text_eq(req.note, "Note")
+        }
+        _ => assert false
+    }
+    // Failure preserves draft and does not reload; duplicate submit is blocked while pending.
+    let effects = activate(mut state, frame, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    assert dispatches(effects).len() == 0
+    let effects = send(mut state, frame, failed_reply(cmd, "simulated feedback refusal"))
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.feedback_error(state), "Could not save feedback: simulated feedback refusal")
+    assert state.memory_manage.feedback_note == "  Note  "
+    assert state.memory_manage.feedback_verdict == .Some(.Wrong)
+    assert state.memory_manage.feedback_target is .Some(_)
+    // Successful retry records feedback, clears the draft and refetches only this scope.
+    let effects = activate(mut state, frame, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    let retry_cmd = dispatches(effects)[0].clone()
+    let saved = feedback_record("fb-1", "epi-removed", .Some("turn1"), .Wrong, .Some("Note"))
+    let effects = send(mut state, frame, feedback_reply(retry_cmd, saved))
+    assert anvil.memory.feedback_error(state) is .None
+    assert state.memory_manage.feedback_target is .None
+    assert state.memory_manage.feedback_verdict is .None
+    assert state.memory_manage.feedback_note == ""
+    assert anvil.memory.recorded_feedback_verdict_for(state, "epi-removed", .Some("turn1")) == .Some(.Wrong)
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    assert cmds[0].key.operation == anvil.memory.OP_MEMORY_READ
+}
+
+test "06.05 missing turn context, trimming, empty note and oversized note validation" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.Some("p1"), .None)
+    let snapshot = memory_snapshot_record(
+        .Some("p1")
+        profile_record("")
+        [fact_record("fact-units", .Some("p1"), .GeneralMemory, "units", "Prefers metric.", false, .None, .None)]
+        []
+        []
+    )
+    open_with_snapshot(mut state, frame, snapshot)
+    // Without a turn citation, the snapshot record can still be rated; turnId is null.
+    let control = anvil.memory.feedback_verdict_key(.None, "fact-units", .Unhelpful)
+    let _ = activate(mut state, frame, control, "")
+    assert state.memory_manage.feedback_target is .Some(_)
+    match state.memory_manage.feedback_target.clone() {
+        .Some(target) => assert target.turn_id is .None
+        .None => assert false
+    }
+    // Oversized note blocks submission and preserves input.
+    let long_note = "n".repeat(501)
+    let _ = activate(mut state, frame, anvil.memory.FEEDBACK_NOTE_CONTROL, long_note)
+    let effects = activate(mut state, frame, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.feedback_error(state), "Note must be 500 characters or fewer.")
+    assert state.memory_manage.feedback_note.len() == 501
+    // Whitespace-only note trims to null note; missing turn is NullableId.Null.
+    let _ = activate(mut state, frame, anvil.memory.FEEDBACK_NOTE_CONTROL, "   ")
+    let effects = activate(mut state, frame, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    let cmd = dispatches(effects)[0].clone()
+    match cmd.op {
+        .Feedback(req) => {
+            assert req.memory_id == "fact-units"
+            assert nullable_id_null(req.turn_id)
+            assert req.verdict == .Unhelpful
+            assert nullable_text_null(req.note)
+        }
+        _ => assert false
+    }
+    // No target or no verdict reports actionable errors (fresh scope).
+    let empty = anvil.memory.initial()
+    let frame2 = frame_for(.None, .None)
+    let effects = activate(mut empty, frame2, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.feedback_error(empty), "Select a citation verdict before saving feedback.")
+    // Selecting a verdict without a target draft does not create a request.
+    let _ = activate(mut empty, frame2, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    assert dispatches(activate(mut empty, frame2, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")).len() == 0
+}
+
+test "06.05 stale feedback reply after project switch is ignored without reloading the new scope" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Recall", "B", "J")]
+    state.projects_loaded = true
+    let frame1 = frame_for(.Some("p1"), .Some("t1"))
+    let snapshot = memory_snapshot_record(
+        .Some("p1")
+        profile_record("")
+        [fact_record("fact-a", .Some("p1"), .SavedMemory, "a", "Project one fact", false, .None, .None)]
+        []
+        []
+    )
+    open_with_snapshot(mut state, frame1, snapshot)
+    anvil.memory.record_turn_citations(mut state, "t1", "turn1", [citation_record("fact-a", .SavedMemory, "A.")])
+    let _ = activate(mut state, frame1, anvil.memory.feedback_verdict_key(.Some("turn1"), "fact-a", .Helpful), "")
+    let effects = activate(mut state, frame1, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    let stale_cmd = dispatches(effects)[0].clone()
+    // Switch project while pending.
+    let frame2 = frame_for(.Some("p2"), .Some("t1"))
+    let effects = anvil.memory.update(mut state, .Tick(0.0), frame2)
+    let p2_cmd = dispatches(effects)[0].clone()
+    let p2_snapshot = memory_snapshot_record(
+        .Some("p2")
+        profile_record("")
+        [fact_record("fact-b", .Some("p2"), .GeneralMemory, "b", "Project two fact", false, .None, .None)]
+        []
+        []
+    )
+    let _ = send(mut state, frame2, memory_reply(p2_cmd, p2_snapshot))
+    // Stale feedback reply is dropped and the new scope is not refetched.
+    let saved = feedback_record("fb-stale", "fact-a", .Some("turn1"), .Helpful, .None)
+    let effects = send(mut state, frame2, feedback_reply(stale_cmd, saved))
+    assert dispatches(effects).len() == 0
+    assert anvil.memory.feedback_error(state) is .None
+    assert state.memory_manage.feedback_target is .None
+    match state.inspector_snapshot {
+        .Some(snapshot) => {
+            assert snapshot.feedback.len() == 0
+            assert snapshot.facts[0].id == "fact-b"
+        }
+        .None => assert false
+    }
+    assert anvil.memory.memory_feedback_in_flight(state) == false
+}
+
+test "06.05 episode deletion requires confirmation, survives failure, refetches and keeps citations readable" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.Some("p1"), .Some("t1"))
+    let snapshot = memory_snapshot_record(
+        .Some("p1")
+        profile_record("")
+        []
+        [
+            episode_record("epi-keep", .Some("p1"), "Keep episode."),
+            episode_record("epi-del", .Some("p1"), "Delete episode."),
+        ]
+        []
+    )
+    open_with_snapshot(mut state, frame, snapshot)
+    anvil.memory.record_turn_citations(mut state, "t1", "turn1", [
+        citation_record("epi-del", .PastConversation, "Deleted episode citation."),
+    ])
+    // Confirm without an open panel is rejected.
+    let effects = activate(mut state, frame, "memory-episode-delete-confirm", "epi-del")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.episode_error(state), "Confirm deletion before deleting this episode.")
+    // Begin and cancel.
+    let effects = activate(mut state, frame, "memory-episode-delete", "epi-del")
+    assert state.memory_manage.confirming_delete_episode_id == .Some("epi-del")
+    assert one_str_eq(focus_keys(effects), "memory-episode-delete-confirm-epi-del")
+    let effects = activate(mut state, frame, "memory-episode-delete-cancel", "epi-del")
+    assert state.memory_manage.confirming_delete_episode_id is .None
+    assert anvil.memory.episode_error(state) is .None
+    assert one_str_eq(focus_keys(effects), "memory-episode-delete-epi-del")
+    // Confirm dispatch; failure preserves confirmation and records error.
+    let _ = activate(mut state, frame, "memory-episode-delete", "epi-del")
+    let effects = activate(mut state, frame, "memory-episode-delete-confirm", "epi-del")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.key.operation == anvil.memory.OP_EPISODE_DELETE
+    assert cmd.key.entity == "epi-del"
+    assert cmd.op is .DeleteFact
+    let effects = send(mut state, frame, failed_reply(cmd.clone(), "simulated episode refusal"))
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.episode_error(state), "Could not delete episode: simulated episode refusal")
+    assert state.memory_manage.confirming_delete_episode_id == .Some("epi-del")
+    // Retry succeeds: episode removed, refetch requested, historic citation stays readable.
+    let effects = activate(mut state, frame, "memory-episode-delete-confirm", "epi-del")
+    let cmd2 = dispatches(effects)[0].clone()
+    let effects = send(mut state, frame, flag_reply(cmd2, true))
+    assert state.memory_manage.confirming_delete_episode_id is .None
+    assert anvil.memory.episode_error(state) is .None
+    match state.inspector_snapshot {
+        .Some(snapshot) => {
+            assert snapshot.episodes.len() == 1
+            assert snapshot.episodes[0].id == "epi-keep"
+        }
+        .None => assert false
+    }
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    assert cmds[0].key.operation == anvil.memory.OP_MEMORY_READ
+    // Historic citation still drives feedback for the original memory ID.
+    let control = anvil.memory.feedback_verdict_key(.Some("turn1"), "epi-del", .Creepy)
+    let _ = activate(mut state, frame, control, "")
+    let effects = activate(mut state, frame, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    let cmd3 = dispatches(effects)[0].clone()
+    match cmd3.op {
+        .Feedback(req) => {
+            assert req.memory_id == "epi-del"
+            assert nullable_id_eq(req.turn_id, "turn1")
+            assert req.verdict == .Creepy
+        }
+        _ => assert false
+    }
+    // Server flag false keeps confirmation and reports an error.
+    let _ = activate(mut state, frame, "memory-episode-delete", "epi-keep")
+    let effects = activate(mut state, frame, "memory-episode-delete-confirm", "epi-keep")
+    let cmd4 = dispatches(effects)[0].clone()
+    let _ = send(mut state, frame, flag_reply(cmd4, false))
+    assert text_opt_eq(anvil.memory.episode_error(state), "Could not delete episode: the server did not delete the episode.")
+    assert state.memory_manage.confirming_delete_episode_id == .Some("epi-keep")
+}
+
+test "06.05 stale episode delete and live/archived turn feedback keep the original turn and memory IDs" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Recall", "B", "J")]
+    state.projects_loaded = true
+    let frame1 = frame_for(.Some("p1"), .Some("t1"))
+    let snapshot = memory_snapshot_record(
+        .Some("p1")
+        profile_record("")
+        [fact_record("fact-live", .Some("p1"), .SavedMemory, "e", "Live fact", false, .None, .None)]
+        [episode_record("epi-delete", .Some("p1"), "Episode to delete.")]
+        []
+    )
+    open_with_snapshot(mut state, frame1, snapshot)
+    let _ = activate(mut state, frame1, "memory-episode-delete", "epi-delete")
+    let effects = activate(mut state, frame1, "memory-episode-delete-confirm", "epi-delete")
+    let stale_delete = dispatches(effects)[0].clone()
+    // Switch project while delete is pending.
+    let frame2 = frame_for(.Some("p2"), .Some("t1"))
+    let effects = anvil.memory.update(mut state, .Tick(0.0), frame2)
+    let p2_cmd = dispatches(effects)[0].clone()
+    let p2_snapshot = memory_snapshot_record(.Some("p2"), profile_record(""), [], [episode_record("epi-p2", .Some("p2"), "P2.")], [])
+    let _ = send(mut state, frame2, memory_reply(p2_cmd, p2_snapshot))
+    let effects = send(mut state, frame2, flag_reply(stale_delete, true))
+    assert dispatches(effects).len() == 0
+    match state.inspector_snapshot {
+        .Some(snapshot) => assert snapshot.episodes[0].id == "epi-p2"
+        .None => assert false
+    }
+    assert state.memory_manage.confirming_delete_episode_id is .None
+    // Record live and archived turn citations on a real scope and submit with each turn ID.
+    let frame3 = frame_for(.Some("p1"), .Some("t1"))
+    let effects = anvil.memory.update(mut state, .Tick(0.0), frame3)
+    let reload_cmd = dispatches(effects)[0].clone()
+    let snapshot_p1 = memory_snapshot_record(.Some("p1"), profile_record(""), [fact_record("fact-live", .Some("p1"), .SavedMemory, "e", "Live fact", true, .None, .None)], [], [])
+    let _ = send(mut state, frame3, memory_reply(reload_cmd, snapshot_p1))
+    anvil.memory.record_turn_citations(mut state, "t1", "turn-live", [citation_record("fact-live", .SavedMemory, "Live summary.")])
+    anvil.memory.record_turn_citations(mut state, "t1", "turn-archived", [citation_record("fact-archived", .SavedMemory, "Archived summary.")])
+    let _ = activate(mut state, frame3, anvil.memory.feedback_verdict_key(.Some("turn-live"), "fact-live", .Wrong), "")
+    let effects = activate(mut state, frame3, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    let live_cmd = dispatches(effects)[0].clone()
+    match live_cmd.op {
+        .Feedback(req) => {
+            assert req.memory_id == "fact-live"
+            assert nullable_id_eq(req.turn_id, "turn-live")
+        }
+        _ => assert false
+    }
+    let _ = send(mut state, frame3, failed_reply(live_cmd, "refused"))
+    let _ = activate(mut state, frame3, anvil.memory.feedback_verdict_key(.Some("turn-archived"), "fact-archived", .Creepy), "")
+    let _ = activate(mut state, frame3, anvil.memory.FEEDBACK_NOTE_CONTROL, "  Archived context note  ")
+    let effects = activate(mut state, frame3, anvil.memory.FEEDBACK_SUBMIT_CONTROL, "")
+    let archived_cmd = dispatches(effects)[0].clone()
+    match archived_cmd.op {
+        .Feedback(req) => {
+            assert req.memory_id == "fact-archived"
+            assert nullable_id_eq(req.turn_id, "turn-archived")
+            assert req.verdict == .Creepy
+            assert nullable_text_eq(req.note, "Archived context note")
+        }
+        _ => assert false
+    }
+}

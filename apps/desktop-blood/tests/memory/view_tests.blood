@@ -1,0 +1,221 @@
+namespace anvil.tests.memory
+
+fn node_path(keys: Vec<str>) -> ui.Id {
+    let id = ui.key(keys[0])
+    let cur = id
+    for i in 1u64..keys.len() {
+        cur = cur.child(keys[i])
+    }
+    cur
+}
+
+test "memory view renders initial controls and activates the memory mode menu" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.None, .None)
+    let _ = anvil.memory.update(mut state, .Navigate(.Memory), frame)
+    let app = TestApp { state: state.clone(), frame: frame.clone() }
+    let w = render_twice(app)
+    assert w.node_count() > 0
+    assert w.a11y_count() > 0
+    let trigger_path = node_path(["memory-root", "memory-body", "memory-mode-bar", "memory-mode-row", "memory-mode-trigger"])
+    assert w.rect_of(trigger_path) is .Some(_)
+    let new_project_path = node_path(["memory-root", "memory-body", "project-section", "project-filters-header", "project-new-open"])
+    assert w.rect_of(new_project_path) is .Some(_)
+    let inspector_trigger_path = node_path(["memory-root", "memory-body", "memory-inspector-trigger-row", "memory-inspector-trigger"])
+    assert w.rect_of(inspector_trigger_path) is .Some(_)
+    // Activate the mode trigger, then choose Incognito from the open menu.
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let app = TestApp { state: state.clone(), frame: frame.clone() }
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    w.input_with(mut app, .Activate { id: trigger_path }, view_draw, view_on)
+    assert app.state.memory_mode_menu_open
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let option_path = node_path(["memory-root", "memory-body", "memory-mode-bar", "memory-mode-menu", "memory-mode-option-incognito-card", "memory-mode-option-incognito"])
+    assert w.rect_of(option_path) is .Some(_)
+    w.input_with(mut app, .Activate { id: option_path }, view_draw, view_on)
+    assert app.state.memory_mode_menu_open == false
+    assert anvil.memory.active_memory_mode(app.state, frame) == .Incognito
+    assert anvil.memory.is_draft_incognito(app.state, frame)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let note_path = node_path(["memory-root", "memory-body", "memory-mode-bar", "memory-mode-incognito-note"])
+    assert w.rect_of(note_path) is .Some(_)
+}
+
+test "memory view opens the inspector, renders loaded sections, and citation pills open citations" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.Some("p1"), .Some("t1"))
+    state.projects = [project_record("p1", "Anvil", "A", "I")]
+    state.projects_loaded = true
+    let _ = anvil.memory.record_turn_citations(mut state, "t1", "turn1", [citation_record("fact-a", .SavedMemory, "Present cited memory.")])
+    let app = TestApp { state: state.clone(), frame: frame.clone() }
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let pill_path = node_path(["memory-root", "memory-body", "memory-citations-t1-turn1", "memory-citations-t1-turn1-pills", "memory-citations-t1-turn1-pill-0"])
+    assert w.rect_of(pill_path) is .Some(_)
+    w.input_with(mut app, .Activate { id: pill_path }, view_draw, view_on)
+    assert app.state.inspector_open
+    assert anvil.memory.highlighted_memory(app.state) == .Some("fact-a")
+    assert anvil.memory.inspected_turn(app.state) == .Some("turn1")
+    let cmd = first_dispatch(app.effects.clone()).unwrap_or(anvil.contracts.Command {
+        key: anvil.contracts.RequestKey {
+            scope: frame.scope.clone()
+            request_id: 0
+            operation: ""
+            entity: ""
+        }
+        owner: .Memory
+        op: .Memory
+    })
+    assert cmd.key.operation == anvil.memory.OP_MEMORY_READ
+    let snapshot = memory_snapshot_record(
+        .Some("p1")
+        profile_record("Concise answers.")
+        [fact_record("fact-a", .Some("p1"), .SavedMemory, "editor", "Present cited memory.", true, .None, .None)]
+        [episode_record("epi-a", .Some("p1"), "Episode summary.")]
+        []
+    )
+    let _ = send(mut app.state, frame, memory_reply(cmd, snapshot))
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let panel_path = node_path(["memory-root", "memory-body", "memory-inspector"])
+    assert w.rect_of(panel_path) is .Some(_)
+    let fact_path = node_path(["memory-root", "memory-body", "memory-inspector", "memory-inspector-facts", "memory-fact-fact-a"])
+    assert w.rect_of(fact_path) is .Some(_)
+    let episode_path = node_path(["memory-root", "memory-body", "memory-inspector", "memory-inspector-episodes", "memory-episode-epi-a"])
+    assert w.rect_of(episode_path) is .Some(_)
+    let turn_path = node_path(["memory-root", "memory-body", "memory-inspector", "memory-inspector-turn"])
+    assert w.rect_of(turn_path) is .Some(_)
+    // Close button in the inspector restores lane state; focus effect targets the originating pill.
+    let close_path = node_path(["memory-root", "memory-body", "memory-inspector", "memory-inspector-header", "memory-inspector-close"])
+    assert w.rect_of(close_path) is .Some(_)
+    w.input_with(mut app, .Activate { id: close_path }, view_draw, view_on)
+    assert !app.state.inspector_open
+    assert anvil.memory.highlighted_memory(app.state) is .None
+    assert anvil.memory.inspected_turn(app.state) is .None
+    let focus = focus_keys(app.effects.clone())
+    assert focus.len() >= 1
+    assert focus[focus.len() - 1] == "memory-citations-t1-turn1-pill-0"
+}
+
+test "memory view project create form dispatches from the save control" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.None, .None)
+    let app = TestApp { state: state.clone(), frame: frame.clone() }
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let new_path = node_path(["memory-root", "memory-body", "project-section", "project-filters-header", "project-new-open"])
+    w.input_with(mut app, .Activate { id: new_path }, view_draw, view_on)
+    assert app.state.project_editor is .Some(_)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let panel_path = node_path(["memory-root", "memory-body", "project-section", "project-create-panel"])
+    assert w.rect_of(panel_path) is .Some(_)
+    // Fill the name through the same typed control path the field emits.
+    let _ = activate(mut app.state, frame, anvil.memory.PROJECT_CREATE_NAME_KEY, "UI Project")
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let save_path = node_path(["memory-root", "memory-body", "project-section", "project-create-panel", "project-editor-actions", "project-create-save"])
+    w.input_with(mut app, .Activate { id: save_path }, view_draw, view_on)
+    let cmd = first_dispatch(app.effects.clone()).unwrap_or(anvil.contracts.Command {
+        key: anvil.contracts.RequestKey {
+            scope: frame.scope.clone()
+            request_id: 0
+            operation: ""
+            entity: ""
+        }
+        owner: .Memory
+        op: .Memory
+    })
+    assert cmd.key.operation == anvil.memory.OP_PROJECT_CREATE
+    match cmd.op {
+        .CreateProject(req) => assert req.name == "UI Project"
+        _ => assert false
+    }
+}
+
+test "memory deterministic scene fixtures are isolated and render expected state" {
+    let frame = frame_for(.Some("project-1"), .Some("thread-memory-selected"))
+    let projects_scene = anvil.memory.scene_state("projects", frame)
+    match projects_scene {
+        .Some(s) => {
+            assert s.projects.len() == 2
+            assert s.project_editor is .Some(_)
+            let w = render(TestApp { state: s.clone(), frame: frame.clone() })
+            assert w.node_count() > 0
+            let path = node_path(["memory-root", "memory-body", "project-section", "project-edit-panel-project-1", "project-delete-panel-project-1", "project-delete-actions", "project-delete-confirm-project-1"])
+            assert w.rect_of(path) is .Some(_)
+        }
+        .None => assert false
+    }
+    let mode_scene = anvil.memory.scene_state("memory-mode", frame)
+    match mode_scene {
+        .Some(s) => {
+            assert s.memory_mode_menu_open
+            assert anvil.memory.active_memory_mode(s, frame) == .Incognito
+            assert anvil.memory.is_draft_incognito(s, frame)
+            let w = render(TestApp { state: s.clone(), frame: frame.clone() })
+            let path = node_path(["memory-root", "memory-body", "memory-mode-bar", "memory-mode-menu", "memory-mode-option-incognito-card", "memory-mode-option-incognito"])
+            assert w.rect_of(path) is .Some(_)
+        }
+        .None => assert false
+    }
+    let memory_scene = anvil.memory.scene_state("memory", frame)
+    match memory_scene {
+        .Some(s) => {
+            assert count_opt_eq(anvil.memory.active_memory_count(s), 2)
+            assert anvil.memory.highlighted_memory(s) == .Some("fact-editor")
+            assert anvil.memory.inspected_turn(s) == .Some("turn-memory-cited")
+            let w = render(TestApp { state: s.clone(), frame: frame.clone() })
+            let fact_path = node_path(["memory-root", "memory-body", "memory-inspector", "memory-inspector-facts", "memory-fact-fact-units"])
+            assert w.rect_of(fact_path) is .Some(_)
+        }
+        .None => assert false
+    }
+    let facts_scene = anvil.memory.scene_state("facts", frame)
+    match facts_scene {
+        .Some(s) => {
+            assert s.memory_facts.profile_editing
+            assert s.memory_facts.new_fact_open
+            assert s.memory_facts.editing_fact_id == .Some("fact-editor")
+            assert s.memory_facts.confirming_delete_fact_id == .Some("fact-archived")
+            let w = render(TestApp { state: s.clone(), frame: frame.clone() })
+            let path = node_path(["memory-root", "memory-body", "memory-inspector", "memory-inspector-facts", "memory-fact-new-panel"])
+            assert w.rect_of(path) is .Some(_)
+        }
+        .None => assert false
+    }
+    let feedback_scene = anvil.memory.scene_state("feedback", frame)
+    match feedback_scene {
+        .Some(s) => {
+            assert s.memory_manage.confirming_delete_episode_id == .Some("epi_delete")
+            assert s.memory_manage.feedback_verdict == .Some(.Wrong)
+            assert anvil.memory.inspector_missing_memory(s) == .Some("epi_removed")
+            let w = render(TestApp { state: s.clone(), frame: frame.clone() })
+            let path = node_path(["memory-root", "memory-body", "memory-inspector", "memory-inspector-episodes", "memory-episode-epi-delete", "memory-episode-delete-panel-epi-delete"])
+            assert w.rect_of(path) is .Some(_)
+        }
+        .None => assert false
+    }
+    assert anvil.memory.scene_state("bogus", frame) is .None
+}
+
+test "memory view renders a narrow dark composition without losing controls" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I")]
+    state.projects_loaded = true
+    state.projects_status = .Ready
+    let frame = frame_for(.Some("p1"), .None)
+    frame.dark = true
+    frame.width = 360.0
+    frame.height = 560.0
+    let _ = anvil.memory.update(mut state, .Navigate(.Memory), frame)
+    let app = TestApp { state: state.clone(), frame: frame.clone() }
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 360.0, 560.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    assert w.node_count() > 0
+    assert w.a11y_count() > 0
+    let trigger_path = node_path(["memory-root", "memory-body", "memory-mode-bar", "memory-mode-row", "memory-mode-trigger"])
+    assert w.rect_of(trigger_path) is .Some(_)
+}

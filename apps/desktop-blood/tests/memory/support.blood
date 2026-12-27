@@ -1,0 +1,447 @@
+namespace anvil.tests.memory
+
+// Shared synthetic fixtures and deterministic harness helpers for the memory
+// lane tests. No network, disk, timers or live data are used.
+
+pub fn frame_for(project_id: Option<str>, thread_id: Option<str>) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope {
+            server: "http://127.0.0.1:3001"
+            generation: 1
+            project_id: project_id.clone()
+            thread_id: thread_id.clone()
+            private: false
+        }
+        now_seconds: 10.0
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+pub fn frame_gen(server: str, generation: u64, project_id: Option<str>, thread_id: Option<str>) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope {
+            server: server.clone()
+            generation: generation
+            project_id: project_id.clone()
+            thread_id: thread_id.clone()
+            private: false
+        }
+        now_seconds: 10.0
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+pub fn project_record(id: str, name: str, description: str, instructions: str) -> anvil.contracts.Project {
+    anvil.contracts.Project {
+        id: id.clone()
+        user_id: "local"
+        name: name.clone()
+        description: description.clone()
+        custom_instructions: instructions.clone()
+        created_at: "2026-12-01T00:00:00.000Z"
+        updated_at: "2026-12-01T00:00:00.000Z"
+    }
+}
+
+pub fn thread_record(id: str, title: str, project_id: Option<str>, mode: anvil.contracts.ThreadMemoryMode) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone()
+        user_id: "local"
+        project_id: project_id.clone()
+        title: title.clone()
+        memory_mode: mode
+        active_leaf_turn_id: .Some("turn-$id")
+        created_at: "2026-12-16T09:00:00.000Z"
+        updated_at: "2026-12-16T10:00:00.000Z"
+    }
+}
+
+pub fn thread_snapshot_record(thread: anvil.contracts.ThreadSummary) -> anvil.contracts.ThreadSnapshot {
+    anvil.contracts.ThreadSnapshot {
+        thread: thread.clone()
+        turns: []
+        active_path_turn_ids: []
+    }
+}
+
+pub fn citation_record(id: str, bucket: anvil.contracts.MemoryBucket, summary: str) -> anvil.contracts.MemoryCitation {
+    anvil.contracts.MemoryCitation {
+        memory_id: id.clone()
+        bucket: bucket
+        summary: summary.clone()
+        confidence: 0.9
+    }
+}
+
+pub fn style_default() -> anvil.contracts.StylePreferences {
+    anvil.contracts.StylePreferences {
+        conciseness: .Balanced
+        code_first: false
+        tone: "neutral"
+        units: .Auto
+    }
+}
+
+pub fn profile_record(instructions: str) -> anvil.contracts.UserProfile {
+    anvil.contracts.UserProfile {
+        user_id: "local"
+        custom_instructions: instructions.clone()
+        expertise_map: Map.new<str, anvil.contracts.ExpertiseLevel>()
+        style_preferences: style_default()
+        updated_at: "2026-12-16T09:00:00.000Z"
+    }
+}
+
+pub fn profile_with(
+    instructions: str,
+    conciseness: anvil.contracts.Conciseness,
+    code_first: bool,
+    tone: str,
+    units: anvil.contracts.UnitSystem,
+    rust_level: anvil.contracts.ExpertiseLevel,
+) -> anvil.contracts.UserProfile {
+    let map = Map.new<str, anvil.contracts.ExpertiseLevel>()
+    map.insert("rust", rust_level)
+    anvil.contracts.UserProfile {
+        user_id: "local"
+        custom_instructions: instructions.clone()
+        expertise_map: move map
+        style_preferences: anvil.contracts.StylePreferences {
+            conciseness: conciseness
+            code_first: code_first
+            tone: tone.clone()
+            units: units
+        }
+        updated_at: "2026-12-16T09:00:00.000Z"
+    }
+}
+
+pub fn fact_record(
+    id: str,
+    project_id: Option<str>,
+    bucket: anvil.contracts.FactBucket,
+    entity: str,
+    statement: str,
+    pinned: bool,
+    valid_to: Option<str>,
+    superseded_by: Option<str>,
+) -> anvil.contracts.TemporalFact {
+    anvil.contracts.TemporalFact {
+        id: id.clone()
+        user_id: "local"
+        project_id: project_id.clone()
+        bucket: bucket
+        entity: entity.clone()
+        statement: statement.clone()
+        confidence: 0.92
+        valid_from: "2026-12-12T09:00:00.000Z"
+        valid_to: valid_to.clone()
+        superseded_by_id: superseded_by.clone()
+        source_turn_id: .None
+        pinned: pinned
+    }
+}
+
+pub fn episode_record(id: str, project_id: Option<str>, summary: str) -> anvil.contracts.EpisodicSummaryMeta {
+    let tags: Vec<str> = []
+    tags.push("memory".clone())
+    anvil.contracts.EpisodicSummaryMeta {
+        id: id.clone()
+        user_id: "local"
+        project_id: project_id.clone()
+        thread_id: "thread-episode"
+        topic_tags: move tags
+        summary: summary.clone()
+        created_at: "2026-12-15T12:00:00.000Z"
+    }
+}
+
+pub fn feedback_record(
+    id: str,
+    memory_id: str,
+    turn_id: Option<str>,
+    verdict: anvil.contracts.MemoryFeedbackVerdict,
+    note: Option<str>,
+) -> anvil.contracts.MemoryFeedback {
+    anvil.contracts.MemoryFeedback {
+        id: id.clone()
+        user_id: "local"
+        memory_id: memory_id.clone()
+        turn_id: turn_id.clone()
+        verdict: verdict
+        note: note.clone()
+        created_at: "2026-12-17T10:00:00.000Z"
+    }
+}
+
+pub fn memory_snapshot_record(
+    project_id: Option<str>,
+    profile: anvil.contracts.UserProfile,
+    facts: Vec<anvil.contracts.TemporalFact>,
+    episodes: Vec<anvil.contracts.EpisodicSummaryMeta>,
+    feedback: Vec<anvil.contracts.MemoryFeedback>,
+) -> anvil.contracts.MemoryInspectorSnapshot {
+    anvil.contracts.MemoryInspectorSnapshot {
+        project_id: project_id.clone()
+        profile: profile.clone()
+        facts: facts.clone()
+        episodes: episodes.clone()
+        feedback: feedback.clone()
+    }
+}
+
+pub fn fault_record(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Unavailable, message: message.clone() }
+}
+
+pub fn intent_activate(owner: anvil.contracts.Feature, control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate { owner: owner, control: control.clone(), value: value.clone() }
+}
+
+pub fn activate(mut s: anvil.memory.State, frame: anvil.contracts.FrameContext, control: str, value: str) -> Vec<anvil.contracts.Effect> {
+    anvil.memory.update(mut s, intent_activate(.Memory, control, value), frame)
+}
+
+pub fn dispatch_control(mut s: anvil.memory.State, frame: anvil.contracts.FrameContext, control: str, value: str) -> Vec<anvil.contracts.Effect> {
+    activate(mut s, frame, control, value)
+}
+
+pub fn dispatches(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Command> {
+    let out: Vec<anvil.contracts.Command> = []
+    for effect in effects {
+        match effect {
+            .Dispatch(command) => out.push(command.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn first_dispatch(effects: Vec<anvil.contracts.Effect>) -> Option<anvil.contracts.Command> {
+    for effect in effects {
+        match effect {
+            .Dispatch(command) => return Option.Some(command.clone())
+            _ => {}
+        }
+    }
+    Option.None
+}
+
+pub fn focus_keys(effects: Vec<anvil.contracts.Effect>) -> Vec<str> {
+    let out: Vec<str> = []
+    for effect in effects {
+        match effect {
+            .Focus(key) => out.push(key.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn routed_controls(effects: Vec<anvil.contracts.Effect>, owner: anvil.contracts.Feature) -> Vec<str> {
+    let out: Vec<str> = []
+    for effect in effects {
+        match effect {
+            .Route(intent) => {
+                match intent {
+                    .Activate { owner: routed_owner, control, value: _ } => {
+                        if routed_owner == owner {
+                            out.push(control.clone())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn routed_values(effects: Vec<anvil.contracts.Effect>, owner: anvil.contracts.Feature, control_want: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for effect in effects {
+        match effect {
+            .Route(intent) => {
+                match intent {
+                    .Activate { owner: routed_owner, control, value } => {
+                        if routed_owner == owner && control == control_want {
+                            out.push(value.clone())
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn reply_msg(command: anvil.contracts.Command, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg {
+        key: command.key.clone()
+        owner: command.owner
+        reply: reply.clone()
+    }
+}
+
+pub fn projects_reply(command: anvil.contracts.Command, projects: Vec<anvil.contracts.Project>) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Projects(anvil.contracts.ProjectsResponse { projects: projects.clone() }))
+}
+
+pub fn project_reply(command: anvil.contracts.Command, project: anvil.contracts.Project) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Project(anvil.contracts.ProjectResponse { project: project.clone() }))
+}
+
+pub fn threads_reply(command: anvil.contracts.Command, threads: Vec<anvil.contracts.ThreadSummary>) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Threads(anvil.contracts.ThreadsResponse { threads: threads.clone() }))
+}
+
+pub fn thread_reply(command: anvil.contracts.Command, thread: anvil.contracts.ThreadSummary) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Thread(anvil.contracts.ThreadResponse { thread: thread.clone() }))
+}
+
+pub fn memory_reply(command: anvil.contracts.Command, snapshot: anvil.contracts.MemoryInspectorSnapshot) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Memory(snapshot.clone()))
+}
+
+pub fn profile_reply(command: anvil.contracts.Command, profile: anvil.contracts.UserProfile) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Profile(profile.clone()))
+}
+
+pub fn fact_reply(command: anvil.contracts.Command, fact: anvil.contracts.TemporalFact) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Fact(fact.clone()))
+}
+
+pub fn feedback_reply(command: anvil.contracts.Command, feedback: anvil.contracts.MemoryFeedback) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Feedback(feedback.clone()))
+}
+
+pub fn flag_reply(command: anvil.contracts.Command, flag: bool) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Flag(flag))
+}
+
+pub fn failed_reply(command: anvil.contracts.Command, message: str) -> anvil.contracts.BackendMsg {
+    reply_msg(command, .Failed(fault_record(message)))
+}
+
+pub fn send(mut s: anvil.memory.State, frame: anvil.contracts.FrameContext, msg: anvil.contracts.BackendMsg) -> Vec<anvil.contracts.Effect> {
+    anvil.memory.receive(mut s, msg, frame)
+}
+
+pub fn booted(project: Option<str>, thread: Option<str>) -> (anvil.memory.State, anvil.contracts.FrameContext) {
+    let frame = frame_for(project, thread)
+    let state = anvil.memory.initial()
+    let _ = anvil.memory.update(mut state, .Navigate(.Memory), frame)
+    (state, frame)
+}
+
+pub fn open_with_snapshot(mut s: anvil.memory.State, frame: anvil.contracts.FrameContext, snapshot: anvil.contracts.MemoryInspectorSnapshot) {
+    let effects = activate(mut s, frame, "memory-inspector-open", "")
+    let cmd = dispatches(effects)[0].clone()
+    let _ = send(mut s, frame, memory_reply(cmd, snapshot))
+}
+
+pub fn profile_search(profile: anvil.contracts.UserProfile, domain: str) -> Option<anvil.contracts.ExpertiseLevel> {
+    profile.expertise_map.lookup(domain)
+}
+
+pub fn one_str_eq(values: Vec<str>, expected: str) -> bool {
+    values.len() == 1 && values[0] == expected
+}
+
+pub fn text_opt_eq(opt: Option<str>, expected: str) -> bool {
+    match opt {
+        .Some(value) => value == expected
+        .None => false
+    }
+}
+
+pub fn count_opt_eq(opt: Option<u64>, expected: u64) -> bool {
+    match opt {
+        .Some(value) => value == expected
+        .None => false
+    }
+}
+
+pub fn nullable_id_eq(id: anvil.contracts.NullableId, expected: str) -> bool {
+    match id {
+        .Id(value) => value == expected
+        _ => false
+    }
+}
+
+pub fn nullable_id_null(id: anvil.contracts.NullableId) -> bool {
+    match id {
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn nullable_id_omitted(id: anvil.contracts.NullableId) -> bool {
+    match id {
+        .Omitted => true
+        _ => false
+    }
+}
+
+pub fn nullable_text_eq(text: anvil.contracts.NullableText, expected: str) -> bool {
+    match text {
+        .Text(value) => value == expected
+        _ => false
+    }
+}
+
+pub fn nullable_text_null(text: anvil.contracts.NullableText) -> bool {
+    match text {
+        .Null => true
+        _ => false
+    }
+}
+
+pub fn load_failed_eq(phase: anvil.memory.LoadPhase, expected: str) -> bool {
+    match phase {
+        .Failed(message) => message == expected
+        _ => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless presentation harness
+// ---------------------------------------------------------------------------
+
+pub struct TestApp {
+    pub state: anvil.memory.State
+    pub frame: anvil.contracts.FrameContext
+    pub effects: Vec<anvil.contracts.Effect> = []
+}
+
+pub fn view_draw(app: TestApp, mut v: ui.View<anvil.contracts.Intent>) {
+    anvil.memory.view(app.state, app.frame, mut v)
+}
+
+pub fn view_on(mut app: TestApp, move msg: anvil.contracts.Intent, move cmds: ui.Cmds<anvil.contracts.Intent>) -> ui.Cmds<anvil.contracts.Intent> {
+    let effects = anvil.memory.update(mut app.state, msg, app.frame)
+    app.effects.append_move(move effects)
+    cmds
+}
+
+pub fn render(app: TestApp) -> ui.Scene<anvil.contracts.Intent> {
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    w
+}
+
+pub fn render_twice(app: TestApp) -> ui.Scene<anvil.contracts.Intent> {
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    w
+}

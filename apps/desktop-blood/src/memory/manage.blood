@@ -1,0 +1,355 @@
+namespace anvil.memory
+
+// 06.05 episodic summary deletion and memory feedback.
+
+fn set_episode_error(mut s: State, message: str) {
+    s.memory_manage.episode_error = .Some(message.clone())
+}
+
+fn clear_episode_error(mut s: State) {
+    s.memory_manage.episode_error = .None
+}
+
+fn set_feedback_error(mut s: State, message: str) {
+    s.memory_manage.feedback_error = .Some(message.clone())
+}
+
+fn clear_feedback_error(mut s: State) {
+    s.memory_manage.feedback_error = .None
+}
+
+fn remove_pending_episode_delete(mut s: State, request_id: u64) -> Option<PendingEpisodeDelete> {
+    for i in 0u64..s.pending_episode_deletes.len() {
+        if s.pending_episode_deletes[i].request_id == request_id {
+            let target = s.pending_episode_deletes[i].clone()
+            let _ = s.pending_episode_deletes.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn remove_pending_feedback(mut s: State, request_id: u64) -> Option<PendingFeedback> {
+    for i in 0u64..s.pending_memory_feedback.len() {
+        if s.pending_memory_feedback[i].request_id == request_id {
+            let target = s.pending_memory_feedback[i].clone()
+            let _ = s.pending_memory_feedback.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn remove_episode_from_snapshot(mut s: State, episode_id: str) {
+    let scope_key = memory_scope_key(s.effective_project)
+    match s.inspector_loaded_scope {
+        .Some(key) => {
+            if key != scope_key {
+                return
+            }
+        }
+        .None => return
+    }
+    let .Some(snapshot) = s.inspector_snapshot.clone() else { return }
+    let updated = snapshot.clone()
+    if index_of_episode(updated.episodes, episode_id) is .Some(i) {
+        let _ = updated.episodes.try_remove(i)
+        s.inspector_snapshot = .Some(updated)
+    }
+}
+
+fn record_feedback_in_snapshot(mut s: State, feedback: anvil.contracts.MemoryFeedback) {
+    let scope_key = memory_scope_key(s.effective_project)
+    match s.inspector_loaded_scope {
+        .Some(key) => {
+            if key != scope_key {
+                return
+            }
+        }
+        .None => return
+    }
+    let .Some(snapshot) = s.inspector_snapshot.clone() else { return }
+    let updated = snapshot.clone()
+    let replaced = false
+    for i in 0u64..updated.feedback.len() {
+        if updated.feedback[i].id == feedback.id {
+            updated.feedback[i] = feedback.clone()
+            replaced = true
+        }
+    }
+    if !replaced {
+        push_front(mut updated.feedback, feedback.clone())
+    }
+    s.inspector_snapshot = .Some(updated)
+}
+
+fn feedback_target_matches(a: FeedbackTarget, b: FeedbackTarget) -> bool {
+    a.scope_key == b.scope_key && a.memory_id == b.memory_id && opt_str_same(a.turn_id, b.turn_id)
+}
+
+fn match_verdict_key(control: str, turn_opt: Option<str>, memory_id: str) -> Option<anvil.contracts.MemoryFeedbackVerdict> {
+    if control == feedback_verdict_key(turn_opt.clone(), memory_id.clone(), .Helpful) {
+        return .Some(.Helpful)
+    }
+    if control == feedback_verdict_key(turn_opt.clone(), memory_id.clone(), .Unhelpful) {
+        return .Some(.Unhelpful)
+    }
+    if control == feedback_verdict_key(turn_opt.clone(), memory_id.clone(), .Wrong) {
+        return .Some(.Wrong)
+    }
+    if control == feedback_verdict_key(turn_opt.clone(), memory_id.clone(), .Creepy) {
+        return .Some(.Creepy)
+    }
+    .None
+}
+
+fn feedback_target_for_turn(s: State, control: str) -> Option<(str, Option<str>, anvil.contracts.MemoryFeedbackVerdict)> {
+    // Turn citations first (live, selected and archived turns keep their original memory ID).
+    let entries: Vec<TurnCitationsEntry> = []
+    for entry in s.turn_citations {
+        entries.push(entry.clone())
+    }
+    for entry in entries {
+        let turn_opt: Option<str> = .Some(entry.turn_id.clone())
+        for cit in entry.citations {
+            if match_verdict_key(control, turn_opt.clone(), cit.memory_id.clone()) is .Some(verdict) {
+                return .Some((cit.memory_id.clone(), turn_opt, verdict))
+            }
+        }
+    }
+    // Missing turn context: inspector records may be rated without a turn ID.
+    if memory_snapshot_for_scope(s) is .Some(snapshot) {
+        for fact in snapshot.facts {
+            if match_verdict_key(control, .None, fact.id.clone()) is .Some(verdict) {
+                return .Some((fact.id.clone(), .None, verdict))
+            }
+        }
+        for episode in snapshot.episodes {
+            if match_verdict_key(control, .None, episode.id.clone()) is .Some(verdict) {
+                return .Some((episode.id.clone(), .None, verdict))
+            }
+        }
+    }
+    .None
+}
+
+fn handle_manage_control(mut s: State, control: str, value: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if control == "memory-episode-delete" {
+        if episode_delete_in_flight_for(s, value) {
+            return []
+        }
+        if !current_snapshot_episode_exists(s, value) {
+            set_episode_error(mut s, "Episode is no longer available.".clone())
+            return []
+        }
+        s.memory_manage.confirming_delete_episode_id = .Some(value.clone())
+        clear_episode_error(mut s)
+        return [focus_effect(episode_delete_confirm_key(value.clone()))]
+    }
+    if control == "memory-episode-delete-cancel" {
+        if s.memory_manage.confirming_delete_episode_id.clone() is .Some(confirming) {
+            if episode_delete_in_flight_for(s, confirming) {
+                return []
+            }
+            s.memory_manage.confirming_delete_episode_id = .None
+            clear_episode_error(mut s)
+            return [focus_effect(episode_delete_key(confirming))]
+        }
+        return []
+    }
+    if control == "memory-episode-delete-confirm" {
+        let confirming = s.memory_manage.confirming_delete_episode_id.clone()
+        match confirming {
+            .Some(id) => {
+                if id != value {
+                    set_episode_error(mut s, "Confirm deletion before deleting this episode.".clone())
+                    return []
+                }
+            }
+            .None => {
+                set_episode_error(mut s, "Confirm deletion before deleting this episode.".clone())
+                return []
+            }
+        }
+        if episode_delete_in_flight_for(s, value) {
+            return []
+        }
+        if !current_snapshot_episode_exists(s, value) {
+            set_episode_error(mut s, "Episode is no longer available.".clone())
+            return []
+        }
+        let scope_key = memory_scope_key(s.effective_project)
+        let key = next_key(mut s, frame, OP_EPISODE_DELETE, value.clone())
+        let request_id = key.request_id
+        s.pending_episode_deletes.push(PendingEpisodeDelete {
+            request_id: request_id
+            scope_key: scope_key
+            episode_id: value.clone()
+        })
+        clear_episode_error(mut s)
+        // Shared contract has no dedicated DeleteEpisode variant; Operation.DeleteFact with
+        // RequestKey.operation OP_EPISODE_DELETE identifies the episode delete route.
+        return [dispatch_effect(key, .DeleteFact)]
+    }
+    if control == FEEDBACK_NOTE_CONTROL {
+        if !memory_feedback_in_flight(s) {
+            s.memory_manage.feedback_note = value.clone()
+        }
+        return []
+    }
+    if control == FEEDBACK_SUBMIT_CONTROL {
+        return submit_memory_feedback(mut s, frame)
+    }
+    if control.starts_with("memory-feedback-") {
+        let .Some(found) = feedback_target_for_turn(s, control) else { return [] }
+        let (memory_id, turn_id, verdict) = found
+        return select_feedback_verdict(mut s, memory_id, turn_id, verdict)
+    }
+    []
+}
+
+fn select_feedback_verdict(mut s: State, memory_id: str, turn_id: Option<str>, verdict: anvil.contracts.MemoryFeedbackVerdict) -> Vec<anvil.contracts.Effect> {
+    if memory_feedback_in_flight(s) {
+        return []
+    }
+    if memory_id.trim().is_empty() {
+        set_feedback_error(mut s, "Memory ID must not be empty.".clone())
+        return []
+    }
+    let normalized_turn: Option<str> = .None
+    if turn_id is .Some(id) {
+        let trimmed = id.trim()
+        if !trimmed.is_empty() {
+            normalized_turn = .Some(trimmed.clone())
+        }
+    }
+    let target = FeedbackTarget {
+        scope_key: memory_scope_key(s.effective_project)
+        memory_id: memory_id.clone()
+        turn_id: normalized_turn
+    }
+    let same_target = match s.memory_manage.feedback_target.clone() {
+        .Some(current) => feedback_target_matches(current, target.clone())
+        .None => false
+    }
+    if !same_target {
+        s.memory_manage.feedback_target = .Some(target)
+        s.memory_manage.feedback_note = ""
+    }
+    s.memory_manage.feedback_verdict = .Some(verdict)
+    clear_feedback_error(mut s)
+    []
+}
+
+fn submit_memory_feedback(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if memory_feedback_in_flight(s) {
+        return []
+    }
+    let .Some(target) = s.memory_manage.feedback_target.clone() else {
+        set_feedback_error(mut s, "Select a citation verdict before saving feedback.".clone())
+        return []
+    }
+    let current_scope = memory_scope_key(s.effective_project)
+    if target.scope_key != current_scope {
+        set_feedback_error(mut s, "Feedback target is not in the current memory scope.".clone())
+        return []
+    }
+    if target.memory_id.trim().is_empty() {
+        set_feedback_error(mut s, "Memory ID must not be empty.".clone())
+        return []
+    }
+    let .Some(verdict) = s.memory_manage.feedback_verdict else {
+        set_feedback_error(mut s, "Choose a helpful, unhelpful, wrong or creepy verdict.".clone())
+        return []
+    }
+    let note_text = s.memory_manage.feedback_note.trim().clone()
+    if std.text.char_count(note_text) > 500 {
+        set_feedback_error(mut s, "Note must be 500 characters or fewer.".clone())
+        return []
+    }
+    let turn_field = match target.turn_id.clone() {
+        .Some(id) => anvil.contracts.NullableId.Id(id)
+        .None => anvil.contracts.NullableId.Null
+    }
+    let note_field = if note_text.is_empty() {
+        anvil.contracts.NullableText.Null
+    } else {
+        anvil.contracts.NullableText.Text(note_text.clone())
+    }
+    let request = anvil.contracts.CreateMemoryFeedbackRequest {
+        memory_id: target.memory_id.clone()
+        turn_id: turn_field
+        verdict: verdict
+        note: note_field
+    }
+    let key = next_key(mut s, frame, OP_FEEDBACK_SUBMIT, target.memory_id.clone())
+    let request_id = key.request_id
+    s.pending_memory_feedback.push(PendingFeedback {
+        request_id: request_id
+        scope_key: target.scope_key.clone()
+        memory_id: target.memory_id.clone()
+        turn_id: target.turn_id.clone()
+        verdict: verdict
+    })
+    clear_feedback_error(mut s)
+    [dispatch_effect(key, .Feedback(request))]
+}
+
+fn apply_episode_delete_reply(mut s: State, request_id: u64, deleted: bool, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let .Some(target) = remove_pending_episode_delete(mut s, request_id) else { return [] }
+    if target.scope_key != memory_scope_key(s.effective_project) {
+        return []
+    }
+    if !deleted {
+        set_episode_error(mut s, "Could not delete episode: the server did not delete the episode.".clone())
+        return []
+    }
+    remove_episode_from_snapshot(mut s, target.episode_id.clone())
+    match s.memory_manage.confirming_delete_episode_id.clone() {
+        .Some(id) => {
+            if id == target.episode_id {
+                s.memory_manage.confirming_delete_episode_id = .None
+            }
+        }
+        .None => {}
+    }
+    clear_episode_error(mut s)
+    [dispatch_memory_snapshot(mut s, frame, false)]
+}
+
+fn fail_episode_delete(request_id: u64, message: str, scope_key: str, mut s: State) {
+    let .Some(target) = remove_pending_episode_delete(mut s, request_id) else { return }
+    if target.scope_key != scope_key {
+        return
+    }
+    let text = "Could not delete episode: $message"
+    set_episode_error(mut s, text)
+}
+
+fn apply_feedback_reply(mut s: State, request_id: u64, feedback: anvil.contracts.MemoryFeedback, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let .Some(target) = remove_pending_feedback(mut s, request_id) else { return [] }
+    if target.scope_key != memory_scope_key(s.effective_project) {
+        return []
+    }
+    if feedback.memory_id != target.memory_id {
+        set_feedback_error(mut s, "Could not save feedback: unexpected server response.".clone())
+        return []
+    }
+    record_feedback_in_snapshot(mut s, feedback)
+    if feedback_draft_targets(s, target.memory_id.clone(), target.turn_id.clone()) {
+        s.memory_manage.feedback_target = .None
+        s.memory_manage.feedback_verdict = .None
+        s.memory_manage.feedback_note = ""
+    }
+    clear_feedback_error(mut s)
+    [dispatch_memory_snapshot(mut s, frame, false)]
+}
+
+fn fail_feedback(request_id: u64, message: str, scope_key: str, mut s: State) {
+    let .Some(target) = remove_pending_feedback(mut s, request_id) else { return }
+    if target.scope_key != scope_key {
+        return
+    }
+    let text = "Could not save feedback: $message"
+    set_feedback_error(mut s, text)
+}

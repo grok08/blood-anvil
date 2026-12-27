@@ -1,0 +1,378 @@
+namespace anvil.tests.memory
+
+test "06.01 bootstrap dispatches project and thread loads with request keys" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.Some("p1"), .None)
+    let effects = anvil.memory.update(mut state, .Navigate(.Memory), frame)
+    let cmds = dispatches(effects)
+    assert cmds.len() == 2
+    let saw_projects = false
+    let saw_threads = false
+    for cmd in cmds {
+        assert cmd.owner == .Memory
+        assert cmd.key.scope.generation == 1
+        assert cmd.key.scope.server == "http://127.0.0.1:3001"
+        match cmd.op {
+            .Projects => {
+                saw_projects = true
+                assert cmd.key.operation == anvil.memory.OP_PROJECTS_LIST
+            }
+            .Threads => {
+                saw_threads = true
+                assert cmd.key.operation == anvil.memory.OP_THREADS_LIST
+            }
+            _ => assert false
+        }
+    }
+    assert saw_projects && saw_threads
+    assert state.projects_status is .Loading
+    assert state.threads_status is .Loading
+    // A second bootstrap while loading does not duplicate requests.
+    let again = anvil.memory.update(mut state, .Navigate(.Memory), frame)
+    assert dispatches(again).len() == 0
+}
+
+test "06.01 project create validates lengths, dispatches exact payload and adopts server record" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.None, .None)
+    let open = activate(mut state, frame, anvil.memory.PROJECT_NEW_OPEN_KEY, "")
+    assert state.project_editor is .Some(_)
+    assert focus_keys(open).len() == 1
+    // Empty name.
+    let effects = activate(mut state, frame, anvil.memory.PROJECT_CREATE_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(state.project_error, "Project name must not be empty.")
+    assert state.project_editor is .Some(_)
+    // Too-long name.
+    let long_name = "n".repeat(121)
+    let _ = activate(mut state, frame, anvil.memory.PROJECT_CREATE_NAME_KEY, long_name)
+    let effects = activate(mut state, frame, anvil.memory.PROJECT_CREATE_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(state.project_error, "Project name must be 120 characters or fewer.")
+    // Description too long.
+    let _ = activate(mut state, frame, anvil.memory.PROJECT_CREATE_NAME_KEY, "New Project")
+    let long_desc = "d".repeat(1001)
+    let _ = activate(mut state, frame, anvil.memory.PROJECT_CREATE_DESCRIPTION_KEY, long_desc)
+    let effects = activate(mut state, frame, anvil.memory.PROJECT_CREATE_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(state.project_error, "Description must be 1000 characters or fewer.")
+    // Instructions too long.
+    let _ = activate(mut state, frame, anvil.memory.PROJECT_CREATE_DESCRIPTION_KEY, "Draft description")
+    let long_instr = "i".repeat(4001)
+    let _ = activate(mut state, frame, anvil.memory.PROJECT_CREATE_INSTRUCTIONS_KEY, long_instr)
+    let effects = activate(mut state, frame, anvil.memory.PROJECT_CREATE_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(state.project_error, "Custom instructions must be 4000 characters or fewer.")
+    // Valid save trims and omits empty optional fields? Here both are provided.
+    let _ = activate(mut state, frame, anvil.memory.PROJECT_CREATE_NAME_KEY, "  New Project  ")
+    let _ = activate(mut state, frame, anvil.memory.PROJECT_CREATE_DESCRIPTION_KEY, "  Draft description  ")
+    let _ = activate(mut state, frame, anvil.memory.PROJECT_CREATE_INSTRUCTIONS_KEY, "  Draft instructions  ")
+    let effects = activate(mut state, frame, anvil.memory.PROJECT_CREATE_SAVE_KEY, "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.owner == .Memory
+    assert cmd.key.operation == anvil.memory.OP_PROJECT_CREATE
+    match cmd.op {
+        .CreateProject(req) => {
+            assert req.name == "New Project"
+            assert req.description == .Some("Draft description")
+            assert req.custom_instructions == .Some("Draft instructions")
+        }
+        _ => assert false
+    }
+    assert anvil.memory.project_create_in_flight(state)
+    // Server-normalized record wins over draft text.
+    let server_project = project_record("proj-new", "New Project", "Server description", "Server instructions")
+    let effects = send(mut state, frame, project_reply(cmd, server_project))
+    assert state.projects.len() == 1
+    assert state.projects[0].description == "Server description"
+    assert state.projects[0].custom_instructions == "Server instructions"
+    assert state.project_editor is .None
+    assert state.project_error is .None
+    assert state.effective_project == .Some("proj-new")
+    assert one_str_eq(routed_values(effects, .Shell, anvil.memory.ROUTE_SHELL_PROJECT_FILTER), "proj-new")
+    assert nullable_id_eq(anvil.memory.create_thread_request_for_new_chat(state, frame).project_id, "proj-new")
+}
+
+test "06.01 project edit applies server record and failure preserves editor input" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "Old", "Old instr"), project_record("p2", "Beta", "B", "I")]
+    state.effective_project = .Some("p2")
+    state.projects_loaded = true
+    state.projects_status = .Ready
+    let frame = frame_for(.Some("p2"), .None)
+    let _ = activate(mut state, frame, "project-edit-open", "p2")
+    assert state.project_editor is .Some(_)
+    assert state.project_editor.clone().unwrap_or(anvil.memory.ProjectEditor {}).name == "Beta"
+    let _ = activate(mut state, frame, "project-edit-name", "  Beta Renamed  ")
+    let _ = activate(mut state, frame, "project-edit-description", "   ")
+    let _ = activate(mut state, frame, "project-edit-instructions", "  Cite sources  ")
+    let effects = activate(mut state, frame, "project-edit-save", "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.key.operation == anvil.memory.OP_PROJECT_UPDATE
+    assert cmd.key.entity == "p2"
+    match cmd.op {
+        .UpdateProject(req) => {
+            assert req.name == .Some("Beta Renamed")
+            assert req.description == .Some("")
+            assert req.custom_instructions == .Some("Cite sources")
+        }
+        _ => assert false
+    }
+    // Failed edit keeps editor open and input intact, list unchanged.
+    let _ = send(mut state, frame, failed_reply(cmd.clone(), "simulated edit refusal"))
+    assert state.projects[1].name == "Beta"
+    assert state.project_editor is .Some(_)
+    assert state.project_editor.clone().unwrap_or(anvil.memory.ProjectEditor {}).name == "  Beta Renamed  "
+    assert text_opt_eq(state.project_error, "Could not save project: simulated edit refusal")
+    // Retry with success applies server record; empty description preserved.
+    let effects = activate(mut state, frame, "project-edit-save", "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd2 = cmds[0].clone()
+    let updated = project_record("p2", "Beta Renamed (server)", "", "Server instructions")
+    let _ = send(mut state, frame, project_reply(cmd2, updated))
+    assert state.projects[1].name == "Beta Renamed (server)"
+    assert state.projects[1].description == ""
+    assert state.project_editor is .None
+    assert state.project_error is .None
+    assert state.effective_project == .Some("p2")
+}
+
+test "06.01 confirmed project delete requires confirmation, failure preserves state and success reconciles" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Beta", "B", "J")]
+    state.projects_loaded = true
+    state.projects_status = .Ready
+    state.threads = [thread_record("t1", "Alpha conversation", .Some("p1"), .Full)]
+    state.threads_status = .Ready
+    state.effective_project = .Some("p1")
+    state.new_chat_modes = [anvil.memory.ModeEntry { key: "new|http://127.0.0.1:3001|1|project:p1", mode: .Incognito }]
+    state.local_incognito_scopes = ["new|http://127.0.0.1:3001|1|project:p1"]
+    let frame = frame_for(.Some("p1"), .Some("t1"))
+    // Confirmation is required before dispatching a delete.
+    let _ = activate(mut state, frame, "project-delete-confirm", "p1")
+    assert text_opt_eq(state.project_error, "Project is no longer available.")
+    let _ = activate(mut state, frame, "project-edit-open", "p1")
+    let _ = activate(mut state, frame, "project-delete-open", "p1")
+    let editor = state.project_editor.clone().unwrap_or(anvil.memory.ProjectEditor {})
+    assert editor.confirming_delete
+    assert dispatches(activate(mut state, frame, "project-delete-open", "p1")).len() == 0
+    // Failure keeps project, editor, confirmation and selection.
+    let effects = activate(mut state, frame, "project-delete-confirm", "p1")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.op is .DeleteProject
+    assert cmd.key.operation == anvil.memory.OP_PROJECT_DELETE
+    assert cmd.key.entity == "p1"
+    let _ = send(mut state, frame, failed_reply(cmd.clone(), "simulated delete refusal"))
+    assert state.projects.len() == 2
+    assert state.effective_project == .Some("p1")
+    assert state.project_editor is .Some(_)
+    assert state.project_editor.clone().unwrap_or(anvil.memory.ProjectEditor {}).confirming_delete
+    assert text_opt_eq(state.project_error, "Could not delete project: simulated delete refusal")
+    assert state.threads[0].project_id == .Some("p1")
+    // Cancel returns to the editor content, keeping the project.
+    let _ = activate(mut state, frame, "project-delete-cancel", "p1")
+    assert state.project_editor is .Some(_)
+    assert !state.project_editor.clone().unwrap_or(anvil.memory.ProjectEditor {}).confirming_delete
+    assert state.effective_project == .Some("p1")
+    // Confirm again and succeed: project removed, selection cleared, threads refreshed and snapshot refreshed.
+    let _ = activate(mut state, frame, "project-delete-open", "p1")
+    let effects = activate(mut state, frame, "project-delete-confirm", "p1")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd2 = cmds[0].clone()
+    let effects = send(mut state, frame, flag_reply(cmd2, true))
+    assert state.projects.len() == 1
+    assert state.projects[0].id == "p2"
+    assert state.effective_project is .None
+    assert state.project_editor is .None
+    assert state.new_chat_modes.len() == 0
+    assert state.local_incognito_scopes.len() == 0
+    let cmds = dispatches(effects)
+    assert cmds.len() == 2
+    let saw_threads = false
+    let saw_snapshot = false
+    for refresh in cmds {
+        match refresh.op {
+            .Threads => saw_threads = true
+            .Snapshot => {
+                saw_snapshot = true
+                assert refresh.key.entity == "t1"
+            }
+            _ => assert false
+        }
+    }
+    assert saw_threads && saw_snapshot
+    assert one_str_eq(routed_values(effects.clone(), .Shell, anvil.memory.ROUTE_SHELL_PROJECT_FILTER), "")
+    assert one_str_eq(routed_values(effects, .Composer, anvil.memory.ROUTE_COMPOSER_DRAFT_RETIRE_PROJECT), "p1")
+    // Authoritative thread refresh unassigns the surviving conversation.
+    let thread_cmd = cmds[0].clone()
+    let _ = send(mut state, frame, threads_reply(thread_cmd, [thread_record("t1", "Alpha conversation", .None, .Full)]))
+    assert state.threads[0].project_id is .None
+}
+
+test "06.01 authoritative projects refresh reconciles deleted project editor and selection" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Beta", "B", "J")]
+    state.projects_loaded = true
+    state.projects_status = .Ready
+    state.effective_project = .Some("p1")
+    state.new_chat_modes = [anvil.memory.ModeEntry { key: "new|http://127.0.0.1:3001|1|project:p1", mode: .Full }]
+    let frame = frame_for(.Some("p1"), .None)
+    let _ = activate(mut state, frame, "project-edit-open", "p1")
+    assert state.project_editor is .Some(_)
+    let cmd = anvil.contracts.Command {
+        key: anvil.contracts.RequestKey {
+            scope: frame.scope.clone()
+            request_id: 7
+            operation: anvil.memory.OP_PROJECTS_LIST
+            entity: ""
+        }
+        owner: .Memory
+        op: .Projects
+    }
+    let effects = send(mut state, frame, projects_reply(cmd, [project_record("p2", "Beta", "B", "J")]))
+    assert state.projects.len() == 1
+    assert state.projects[0].id == "p2"
+    assert state.effective_project is .None
+    assert state.project_editor is .None
+    assert state.new_chat_modes.len() == 0
+    // Missing project forces a threads refresh and a composer draft retirement.
+    let cmds = dispatches(effects.clone())
+    let saw_threads = false
+    for refresh in cmds {
+        match refresh.op {
+            .Threads => saw_threads = true
+            _ => {}
+        }
+    }
+    assert saw_threads
+    assert one_str_eq(routed_values(effects, .Composer, anvil.memory.ROUTE_COMPOSER_DRAFT_RETIRE_PROJECT), "p1")
+}
+
+test "06.01 thread project membership assign clear and failure" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Beta", "B", "J")]
+    state.projects_loaded = true
+    state.projects_status = .Ready
+    state.threads = [thread_record("t1", "Conversation", .None, .Full)]
+    state.threads_status = .Ready
+    let frame = frame_for(.None, .Some("t1"))
+    // Unknown thread cannot open the picker.
+    let _ = activate(mut state, frame, "thread-project-open", "missing")
+    assert state.thread_project_menu is .None
+    let _ = activate(mut state, frame, "thread-project-open", "t1")
+    assert state.thread_project_menu == .Some("t1")
+    // Invalid project id keeps the picker open and records an actionable error.
+    let _ = activate(mut state, frame, "thread-project-option", "missing-project")
+    assert state.thread_project_menu == .Some("t1")
+    assert text_opt_eq(anvil.memory.thread_project_error(state, "t1"), "Could not assign project: project is no longer available.")
+    // Assign p1 -> exact PATCH payload and reply updates membership.
+    let effects = activate(mut state, frame, "thread-project-option", "p1")
+    assert state.thread_project_menu is .None
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.key.operation == anvil.memory.OP_THREAD_PROJECT
+    assert cmd.key.entity == "t1"
+    assert cmd.key.scope.thread_id == .Some("t1")
+    match cmd.op {
+        .UpdateThread(req) => {
+            assert req.title is .None
+            assert req.memory_mode is .None
+            assert nullable_id_eq(req.project_id, "p1")
+        }
+        _ => assert false
+    }
+    let updated = thread_record("t1", "Conversation", .Some("p1"), .Full)
+    let _ = send(mut state, frame, thread_reply(cmd, updated))
+    assert state.threads[0].project_id == .Some("p1")
+    assert anvil.memory.thread_project_error(state, "t1") is .None
+    // Assign another project fails and preserves the previous membership.
+    let _ = activate(mut state, frame, "thread-project-open", "t1")
+    let effects = activate(mut state, frame, "thread-project-option", "p2")
+    let cmd2 = dispatches(effects)[0].clone()
+    let _ = send(mut state, frame, failed_reply(cmd2, "simulated assignment refusal"))
+    assert state.threads[0].project_id == .Some("p1")
+    assert text_opt_eq(anvil.memory.thread_project_error(state, "t1"), "Could not assign project: simulated assignment refusal")
+    // Clear membership sends JSON null via NullableId.Null.
+    let _ = activate(mut state, frame, "thread-project-open", "t1")
+    let effects = activate(mut state, frame, "thread-project-option", "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd3 = cmds[0].clone()
+    match cmd3.op {
+        .UpdateThread(req) => {
+            assert req.project_id is .Null
+        }
+        _ => assert false
+    }
+    let _ = send(mut state, frame, thread_reply(cmd3, thread_record("t1", "Conversation", .None, .Full)))
+    assert state.threads[0].project_id is .None
+    // Selecting the current project closes the picker without a request.
+    let _ = activate(mut state, frame, "thread-project-open", "t1")
+    let effects = activate(mut state, frame, "thread-project-option", "")
+    assert dispatches(effects).len() == 0
+    assert state.thread_project_menu is .None
+}
+
+test "06.01 project drafts and new-chat creation stay apart per project" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Beta", "B", "J")]
+    state.projects_loaded = true
+    state.projects_status = .Ready
+    state.effective_project = .Some("p1")
+    let frame1 = frame_for(.Some("p1"), .None)
+    // New-chat mode scope is project-qualified.
+    let _ = activate(mut state, frame1, "memory-mode-option", "read_only")
+    let key_p1 = anvil.memory.new_chat_scope_key(state, frame1)
+    assert key_p1.ends_with("project:p1")
+    let req = anvil.memory.create_thread_request_for_new_chat(state, frame1)
+    assert nullable_id_eq(req.project_id, "p1")
+    assert req.memory_mode == .Some(.ReadOnly)
+    // Switch to project p2 through the filter; mode scope is distinct.
+    let effects = activate(mut state, frame1, "project-select", "p2")
+    assert state.effective_project == .Some("p2")
+    assert one_str_eq(routed_values(effects, .Shell, anvil.memory.ROUTE_SHELL_PROJECT_FILTER), "p2")
+    let frame2 = frame_for(.Some("p2"), .None)
+    let key_p2 = anvil.memory.new_chat_scope_key(state, frame2)
+    assert key_p2.ends_with("project:p2")
+    assert key_p1 != key_p2
+    assert anvil.memory.active_memory_mode(state, frame2) == .Full
+    // Global scope request carries explicit null project.
+    let frame_global = frame_for(.None, .None)
+    let _ = activate(mut state, frame_global, "project-select", "")
+    assert state.effective_project is .None
+    let req_global = anvil.memory.create_thread_request_for_new_chat(state, frame_global)
+    assert req_global.project_id is .Null
+    assert req_global.memory_mode == .Some(.Full)
+}
+
+test "06.01 stale generation replies and missing resources are rejected" {
+    let state = anvil.memory.initial()
+    let frame1 = frame_gen("http://127.0.0.1:3001", 1, .None, .None)
+    let effects = activate(mut state, frame1, "project-new-open", "")
+    assert dispatches(effects).len() == 0
+    let _ = activate(mut state, frame1, anvil.memory.PROJECT_CREATE_NAME_KEY, "Project One")
+    let effects = activate(mut state, frame1, anvil.memory.PROJECT_CREATE_SAVE_KEY, "")
+    let cmd = dispatches(effects)[0].clone()
+    // Server generation advances before the old reply arrives.
+    let frame2 = frame_gen("http://127.0.0.1:3001", 2, .None, .None)
+    let more = send(mut state, frame2, project_reply(cmd, project_record("p1", "Project One", "", "")))
+    assert dispatches(more).len() == 0
+    assert state.projects.len() == 0
+    // Generation change retired pending project mutations and editor state.
+    assert !anvil.memory.project_create_in_flight(state)
+    assert state.project_editor is .None
+    // Invalid edit targets set errors without panicking.
+    let _ = activate(mut state, frame2, "project-edit-open", "missing")
+    assert text_opt_eq(state.project_error, "Project is no longer available.")
+    let _ = activate(mut state, frame2, "project-delete-confirm", "missing")
+    assert text_opt_eq(state.project_error, "Project is no longer available.")
+}

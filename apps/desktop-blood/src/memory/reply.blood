@@ -1,0 +1,134 @@
+namespace anvil.memory
+
+// Incoming backend replies for the memory lane. Every reply is matched against
+// pending lane work; stale generations and unknown request IDs are ignored.
+
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects = sync_scope(mut s, frame)
+    if msg.owner != .Memory {
+        return effects
+    }
+    if msg.key.scope.generation != frame.scope.generation || msg.key.scope.server != frame.scope.server {
+        return effects
+    }
+    let request_id = msg.key.request_id
+    let key_entity = msg.key.entity.clone()
+    let key_op = msg.key.operation.clone()
+    let current_scope = memory_scope_key(s.effective_project)
+    match msg.reply {
+        .Projects(resp) => {
+            let more = apply_projects_reply(mut s, resp.projects.clone(), frame)
+            effects.append_move(move more)
+        }
+        .Project(resp) => {
+            let more = apply_project_success(mut s, request_id, resp.project.clone(), frame)
+            effects.append_move(move more)
+        }
+        .Threads(resp) => {
+            apply_threads_reply(mut s, resp.threads.clone())
+        }
+        .Thread(resp) => {
+            let more = apply_thread_success(mut s, request_id, resp.thread.clone(), frame)
+            effects.append_move(move more)
+        }
+        .Snapshot(snapshot) => {
+            let matches_entity = key_entity == snapshot.thread.id || key_entity == ""
+            if matches_entity {
+                apply_snapshot_reply(mut s, snapshot.clone())
+            }
+        }
+        .Memory(snapshot) => {
+            let more = apply_memory_snapshot_reply(mut s, request_id, snapshot.clone())
+            effects.append_move(move more)
+        }
+        .Profile(profile) => {
+            let more = apply_profile_reply(mut s, request_id, profile.clone(), frame)
+            effects.append_move(move more)
+        }
+        .Fact(fact) => {
+            let more = if pending_fact_update_exists(s, request_id) {
+                apply_fact_update_reply(mut s, request_id, fact.clone(), frame)
+            } else {
+                apply_fact_create_reply(mut s, request_id, fact.clone(), frame)
+            }
+            effects.append_move(move more)
+        }
+        .Feedback(feedback) => {
+            let more = apply_feedback_reply(mut s, request_id, feedback.clone(), frame)
+            effects.append_move(move more)
+        }
+        .Flag(flag) => {
+            let more = if key_op == OP_PROJECT_DELETE {
+                apply_project_delete_reply(mut s, request_id, flag, frame)
+            } else if key_op == OP_FACT_DELETE {
+                apply_fact_delete_reply(mut s, request_id, flag, frame)
+            } else if key_op == OP_EPISODE_DELETE {
+                apply_episode_delete_reply(mut s, request_id, flag, frame)
+            } else {
+                []
+            }
+            effects.append_move(move more)
+        }
+        .Failed(fault) => {
+            let message = fault.message.clone()
+            let more = handle_failure(mut s, request_id, key_op, message, current_scope, frame)
+            effects.append_move(move more)
+        }
+        _ => {}
+    }
+    effects
+}
+
+fn handle_failure(mut s: State, request_id: u64, key_op: str, message: str, current_scope: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if key_op == OP_PROJECT_CREATE || key_op == OP_PROJECT_UPDATE || key_op == OP_PROJECT_DELETE {
+        if key_op == OP_PROJECT_DELETE {
+            if remove_pending_project_delete(mut s, request_id) is .Some(_) {
+                let text = "Could not delete project: $message"
+                set_project_error(mut s, text)
+            }
+            return []
+        }
+        apply_project_update_failure(mut s, request_id, message)
+        return []
+    }
+    if key_op == OP_PROJECTS_LIST {
+        apply_projects_failure(mut s, message)
+        return []
+    }
+    if key_op == OP_THREADS_LIST || key_op == OP_PROJECTS_REFRESH {
+        apply_threads_failure(mut s, message)
+        return []
+    }
+    if key_op == OP_THREAD_PROJECT || key_op == OP_THREAD_MEMORY_MODE {
+        return apply_thread_error(mut s, request_id, message, frame)
+    }
+    if key_op == OP_MEMORY_READ || key_op == OP_MEMORY_REFRESH {
+        fail_memory_snapshot(mut s, request_id, message)
+        return []
+    }
+    if key_op == OP_PROFILE_UPDATE {
+        fail_profile(request_id, message, current_scope, mut s)
+        return []
+    }
+    if key_op == OP_FACT_CREATE {
+        fail_fact_create(request_id, message, current_scope, mut s)
+        return []
+    }
+    if key_op == OP_FACT_UPDATE {
+        fail_fact_update(request_id, message, current_scope, mut s)
+        return []
+    }
+    if key_op == OP_FACT_DELETE {
+        fail_fact_delete(request_id, message, current_scope, mut s)
+        return []
+    }
+    if key_op == OP_EPISODE_DELETE {
+        fail_episode_delete(request_id, message, current_scope, mut s)
+        return []
+    }
+    if key_op == OP_FEEDBACK_SUBMIT {
+        fail_feedback(request_id, message, current_scope, mut s)
+        return []
+    }
+    []
+}

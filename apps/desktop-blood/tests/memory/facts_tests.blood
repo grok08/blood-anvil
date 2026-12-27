@@ -1,0 +1,439 @@
+namespace anvil.tests.memory
+
+fn profile_full_two_projects_a() -> anvil.contracts.UserProfile {
+    let map = Map.new<str, anvil.contracts.ExpertiseLevel>()
+    map.insert("rust", .Expert)
+    map.insert("typescript", .Intermediate)
+    anvil.contracts.UserProfile {
+        user_id: "local"
+        custom_instructions: "Old instructions"
+        expertise_map: move map
+        style_preferences: anvil.contracts.StylePreferences {
+            conciseness: .Terse
+            code_first: true
+            tone: "direct"
+            units: .Metric
+        }
+        updated_at: "2026-12-16T09:00:00.000Z"
+    }
+}
+
+test "06.04 dirty profile draft merges refreshed fields and saves only user edits" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.Some("p1"), .None)
+    let initial = memory_snapshot_record(.Some("p1"), profile_full_two_projects_a(), [], [], [])
+    open_with_snapshot(mut state, frame, initial)
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_OPEN_KEY, "")
+    assert state.memory_facts.profile_editing
+    assert one_str_eq(focus_keys(effects), "memory-profile-instructions-input")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_INSTRUCTIONS_KEY, "My unsaved instructions")
+    let _ = activate(mut state, frame, "memory-profile-units", "imperial")
+    // A refresh arrives with server-side changes in untouched fields.
+    let refreshed_map = Map.new<str, anvil.contracts.ExpertiseLevel>()
+    refreshed_map.insert("go", .Intermediate)
+    refreshed_map.insert("rust", .Expert)
+    let refreshed_profile = anvil.contracts.UserProfile {
+        user_id: "local"
+        custom_instructions: "Old instructions"
+        expertise_map: move refreshed_map
+        style_preferences: anvil.contracts.StylePreferences {
+            conciseness: .Detailed
+            code_first: false
+            tone: "friendly"
+            units: .Metric
+        }
+        updated_at: "2026-12-16T10:00:00.000Z"
+    }
+    let refreshed = memory_snapshot_record(.Some("p1"), refreshed_profile.clone(), [], [], [])
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_INSPECTOR_REFRESH_KEY, "")
+    let refresh_cmd = dispatches(effects)[0].clone()
+    assert refresh_cmd.key.operation == anvil.memory.OP_MEMORY_REFRESH
+    let _ = send(mut state, frame, memory_reply(refresh_cmd, refreshed))
+    // Edited fields survive; untouched fields adopt server values.
+    assert state.memory_facts.profile.custom_instructions == "My unsaved instructions"
+    assert state.memory_facts.profile.units == .Imperial
+    assert state.memory_facts.profile.tone == "friendly"
+    assert state.memory_facts.profile.conciseness == .Detailed
+    assert state.memory_facts.profile.code_first == false
+    assert state.memory_facts.profile.expertise.len() == 2
+    // Saving sends only changed mutable fields.
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_SAVE_KEY, "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.key.operation == anvil.memory.OP_PROFILE_UPDATE
+    assert cmd.key.entity == "profile"
+    match cmd.op {
+        .Profile(req) => {
+            assert req.custom_instructions == .Some("My unsaved instructions")
+            assert req.expertise_map is .None
+            assert req.style_preferences is .Some(_)
+            match req.style_preferences {
+                .Some(style) => {
+                    assert style.conciseness is .None
+                    assert style.code_first is .None
+                    assert style.tone is .None
+                    assert style.units == .Some(.Imperial)
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert anvil.memory.profile_update_in_flight(state)
+    // Success applies the returned profile and refetches the matching scope.
+    let saved_profile = refreshed_profile.clone()
+    saved_profile.custom_instructions = "My unsaved instructions"
+    saved_profile.style_preferences.units = .Imperial
+    let effects = send(mut state, frame, profile_reply(cmd, saved_profile.clone()))
+    assert anvil.memory.profile_update_in_flight(state) == false
+    assert state.memory_facts.profile.custom_instructions == "My unsaved instructions"
+    assert state.memory_facts.profile.units == .Imperial
+    assert anvil.memory.profile_error(state) is .None
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    assert cmds[0].key.operation == anvil.memory.OP_MEMORY_READ
+    match state.inspector_snapshot {
+        .Some(snapshot) => {
+            assert snapshot.profile.custom_instructions == "My unsaved instructions"
+            assert snapshot.profile.style_preferences.units == .Imperial
+        }
+        .None => assert false
+    }
+}
+
+test "06.04 profile validation, save failure and cancel preserve draft input" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.Some("p1"), .None)
+    let initial = memory_snapshot_record(.Some("p1"), profile_record("Old instructions"), [], [], [])
+    open_with_snapshot(mut state, frame, initial)
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_OPEN_KEY, "")
+    let too_long = "x".repeat(4001)
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_INSTRUCTIONS_KEY, too_long)
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.profile_error(state), "Custom instructions must be 4000 characters or fewer.")
+    assert state.memory_facts.profile.custom_instructions.len() == 4001
+    assert state.memory_facts.profile_editing
+    // Valid edit dispatches; server refusal preserves input and editor.
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_INSTRUCTIONS_KEY, "Prefer tables.")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_TONE_KEY, "direct")
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_SAVE_KEY, "")
+    let cmd = dispatches(effects)[0].clone()
+    let effects = send(mut state, frame, failed_reply(cmd, "simulated profile refusal"))
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.profile_error(state), "Could not save profile: simulated profile refusal")
+    assert state.memory_facts.profile.custom_instructions == "Prefer tables."
+    assert state.memory_facts.profile.tone == "direct"
+    assert state.memory_facts.profile_editing
+    // Cancel restores saved values and returns focus to the open control.
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_PROFILE_CANCEL_KEY, "")
+    assert !state.memory_facts.profile_editing
+    assert state.memory_facts.profile.custom_instructions == "Old instructions"
+    assert state.memory_facts.profile.tone == "neutral"
+    assert anvil.memory.profile_error(state) is .None
+    assert one_str_eq(focus_keys(effects), "memory-profile-edit-open")
+}
+
+test "06.04 profile reactions are discarded after a project switch mid-save" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Recall", "B", "J")]
+    state.projects_loaded = true
+    let frame1 = frame_for(.Some("p1"), .None)
+    let initial = memory_snapshot_record(.Some("p1"), profile_record("Project one profile"), [], [], [])
+    open_with_snapshot(mut state, frame1, initial)
+    let _ = activate(mut state, frame1, anvil.memory.MEMORY_PROFILE_OPEN_KEY, "")
+    let _ = activate(mut state, frame1, anvil.memory.MEMORY_PROFILE_INSTRUCTIONS_KEY, "Mid-save edit")
+    let effects = activate(mut state, frame1, anvil.memory.MEMORY_PROFILE_SAVE_KEY, "")
+    let stale_cmd = dispatches(effects)[0].clone()
+    // Switch to project 2; the lane requests the new scope snapshot.
+    let frame2 = frame_for(.Some("p2"), .None)
+    let effects = anvil.memory.update(mut state, .Tick(0.0), frame2)
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let p2_cmd = cmds[0].clone()
+    assert p2_cmd.key.scope.project_id == .Some("p2")
+    let p2_snapshot = memory_snapshot_record(.Some("p2"), profile_record("Project two profile"), [], [], [])
+    let _ = send(mut state, frame2, memory_reply(p2_cmd, p2_snapshot))
+    assert state.memory_facts.profile.custom_instructions == "Project two profile"
+    // Stale profile reply from project 1 must not touch project 2 or refetch.
+    let stale_profile = profile_record("Stale project one profile")
+    stale_profile.style_preferences.units = .Imperial
+    let effects = send(mut state, frame2, profile_reply(stale_cmd, stale_profile))
+    assert dispatches(effects).len() == 0
+    assert state.memory_facts.profile.custom_instructions == "Project two profile"
+    assert anvil.memory.profile_error(state) is .None
+    match state.inspector_snapshot {
+        .Some(snapshot) => assert snapshot.profile.custom_instructions == "Project two profile"
+        .None => assert false
+    }
+}
+
+test "06.04 fact creation validates lengths, sends project context and preserves input on failure" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.Some("p1"), .None)
+    let initial = memory_snapshot_record(.Some("p1"), profile_record(""), [], [], [])
+    open_with_snapshot(mut state, frame, initial)
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_OPEN_KEY, "")
+    assert state.memory_facts.new_fact_open
+    assert one_str_eq(focus_keys(effects), "memory-fact-new-entity")
+    // Empty and oversized entity.
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_ENTITY_KEY, "   ")
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.fact_error(state), "Entity must not be empty.")
+    let long_entity = "e".repeat(121)
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_ENTITY_KEY, long_entity)
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_STATEMENT_KEY, "Statement")
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.fact_error(state), "Entity must be 120 characters or fewer.")
+    // Empty and oversized statement.
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_ENTITY_KEY, "editor")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_STATEMENT_KEY, "  ")
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.fact_error(state), "Statement must not be empty.")
+    let long_statement = "s".repeat(1001)
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_STATEMENT_KEY, long_statement)
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_SAVE_KEY, "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.fact_error(state), "Statement must be 1000 characters or fewer.")
+    // Valid creation trims inputs and includes project context.
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_ENTITY_KEY, "  editor  ")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_STATEMENT_KEY, "  Uses Zed.  ")
+    let _ = activate(mut state, frame, "memory-fact-new-bucket", "general")
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_SAVE_KEY, "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.key.operation == anvil.memory.OP_FACT_CREATE
+    match cmd.op {
+        .CreateFact(req) => {
+            assert req.bucket == .GeneralMemory
+            assert nullable_id_eq(req.project_id, "p1")
+            assert req.entity == "editor"
+            assert req.statement == "Uses Zed."
+            assert req.confidence == 0.95
+            assert req.pinned == true
+        }
+        _ => assert false
+    }
+    // Failure keeps form open and inputs intact; no refetch.
+    let effects = send(mut state, frame, failed_reply(cmd, "simulated fact refusal"))
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.fact_error(state), "Could not save fact: simulated fact refusal")
+    assert state.memory_facts.new_fact_open
+    assert state.memory_facts.new_entity == "  editor  "
+    assert state.memory_facts.new_statement == "  Uses Zed.  "
+    assert state.memory_facts.new_bucket == .GeneralMemory
+    // Retry success inserts the server fact and refetches the scope.
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_SAVE_KEY, "")
+    let cmd2 = dispatches(effects)[0].clone()
+    let created = fact_record("fact-new", .Some("p1"), .GeneralMemory, "editor", "Uses Zed.", true, .None, .None)
+    let effects = send(mut state, frame, fact_reply(cmd2, created))
+    assert !state.memory_facts.new_fact_open
+    assert state.memory_facts.new_entity == ""
+    assert state.memory_facts.new_statement == ""
+    assert state.memory_facts.new_bucket == .SavedMemory
+    assert state.memory_facts.new_pinned == true
+    assert anvil.memory.fact_error(state) is .None
+    match state.inspector_snapshot {
+        .Some(snapshot) => assert snapshot.facts[0].id == "fact-new"
+        .None => assert false
+    }
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    assert cmds[0].key.operation == anvil.memory.OP_MEMORY_READ
+}
+
+test "06.04 global fact creation sends explicit null project and its chosen bucket/pin" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.None, .None)
+    let initial = memory_snapshot_record(.None, profile_record(""), [], [], [])
+    open_with_snapshot(mut state, frame, initial)
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_OPEN_KEY, "")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_ENTITY_KEY, "units")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_STATEMENT_KEY, "Uses metric")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_PIN_KEY, "")
+    assert state.memory_facts.new_pinned == false
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_FACT_NEW_SAVE_KEY, "")
+    let cmd = dispatches(effects)[0].clone()
+    match cmd.op {
+        .CreateFact(req) => {
+            assert req.project_id is .Null
+            assert req.bucket == .SavedMemory
+            assert req.pinned == false
+            assert req.confidence == 0.95
+        }
+        _ => assert false
+    }
+}
+
+test "06.04 fact edit, pin, archive, confirmed delete and stale replies follow exact PATCH payloads" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Recall", "B", "J")]
+    state.projects_loaded = true
+    let frame = frame_for(.Some("p1"), .None)
+    let active = fact_record("fact-a", .Some("p1"), .SavedMemory, "editor", "Original statement", false, .None, .None)
+    let archived = fact_record("fact-arch", .Some("p1"), .SavedMemory, "old", "Archived fact", false, .Some("2026-12-13T00:00:00.000Z"), .None)
+    let initial = memory_snapshot_record(.Some("p1"), profile_record(""), [active.clone(), archived.clone()], [], [])
+    open_with_snapshot(mut state, frame, initial)
+    // Edit statement.
+    let effects = activate(mut state, frame, "memory-fact-edit", "fact-a")
+    assert state.memory_facts.editing_fact_id == .Some("fact-a")
+    assert state.memory_facts.editing_statement == "Original statement"
+    assert one_str_eq(focus_keys(effects), "memory-fact-edit-input")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_EDIT_INPUT_KEY, "  Updated statement  ")
+    // Invalid edit keeps editor and reports error.
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_EDIT_INPUT_KEY, "   ")
+    let effects = activate(mut state, frame, "memory-fact-edit-save", "")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.fact_error(state), "Statement must not be empty.")
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_FACT_EDIT_INPUT_KEY, "  Updated statement  ")
+    let effects = activate(mut state, frame, "memory-fact-edit-save", "")
+    let edit_cmd = dispatches(effects)[0].clone()
+    assert edit_cmd.key.operation == anvil.memory.OP_FACT_UPDATE
+    assert edit_cmd.key.entity == "fact-a"
+    match edit_cmd.op {
+        .UpdateFact(req) => {
+            assert req.statement == .Some("Updated statement")
+            assert req.bucket is .None
+            assert req.entity is .None
+            assert req.confidence is .None
+            assert req.pinned is .None
+            assert req.archived is .None
+        }
+        _ => assert false
+    }
+    let updated = active.clone()
+    updated.statement = "Updated statement"
+    let effects = send(mut state, frame, fact_reply(edit_cmd, updated.clone()))
+    assert state.memory_facts.editing_fact_id is .None
+    assert state.memory_facts.editing_statement == ""
+    assert anvil.memory.fact_error(state) is .None
+    assert dispatches(effects)[0].key.operation == anvil.memory.OP_MEMORY_READ
+    // Pin toggle sends only pinned.
+    let effects = activate(mut state, frame, "memory-fact-pin", "fact-a")
+    let pin_cmd = dispatches(effects)[0].clone()
+    match pin_cmd.op {
+        .UpdateFact(req) => {
+            assert req.pinned == .Some(true)
+            assert req.statement is .None
+            assert req.archived is .None
+            assert req.confidence is .None
+        }
+        _ => assert false
+    }
+    let pinned = updated.clone()
+    pinned.pinned = true
+    let effects = send(mut state, frame, fact_reply(pin_cmd, pinned.clone()))
+    assert dispatches(effects).len() == 1
+    // Archived facts cannot be archived again.
+    let effects = activate(mut state, frame, "memory-fact-archive", "fact-arch")
+    assert dispatches(effects).len() == 0
+    // Archive active fact sends only archived: true.
+    let effects = activate(mut state, frame, "memory-fact-archive", "fact-a")
+    let archive_cmd = dispatches(effects)[0].clone()
+    match archive_cmd.op {
+        .UpdateFact(req) => {
+            assert req.archived == .Some(true)
+            assert req.pinned is .None
+            assert req.statement is .None
+        }
+        _ => assert false
+    }
+    let archived_now = pinned.clone()
+    archived_now.valid_to = .Some("2026-12-17T11:00:00.000Z")
+    let _ = send(mut state, frame, fact_reply(archive_cmd, archived_now))
+    // Confirmed delete: failure keeps confirmation; retry succeeds and removes fact.
+    let effects = activate(mut state, frame, "memory-fact-delete", "fact-a")
+    assert state.memory_facts.confirming_delete_fact_id == .Some("fact-a")
+    assert one_str_eq(focus_keys(effects), "memory-fact-delete-confirm-fact-a")
+    let effects = activate(mut state, frame, "memory-fact-delete-confirm", "fact-a")
+    let delete_cmd = dispatches(effects)[0].clone()
+    assert delete_cmd.op is .DeleteFact
+    assert delete_cmd.key.operation == anvil.memory.OP_FACT_DELETE
+    assert delete_cmd.key.entity == "fact-a"
+    let effects = send(mut state, frame, failed_reply(delete_cmd.clone(), "simulated delete refusal"))
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.fact_error(state), "Could not delete fact: simulated delete refusal")
+    assert state.memory_facts.confirming_delete_fact_id == .Some("fact-a")
+    assert anvil.memory.fact_delete_in_flight_for(state, "fact-a") == false
+    let effects = activate(mut state, frame, "memory-fact-delete-confirm", "fact-a")
+    let retry_delete = dispatches(effects)[0].clone()
+    let effects = send(mut state, frame, flag_reply(retry_delete, true))
+    assert state.memory_facts.confirming_delete_fact_id is .None
+    assert anvil.memory.fact_error(state) is .None
+    match state.inspector_snapshot {
+        .Some(snapshot) => {
+            assert snapshot.facts.len() == 1
+            assert snapshot.facts[0].id == "fact-arch"
+        }
+        .None => assert false
+    }
+    assert dispatches(effects)[0].key.operation == anvil.memory.OP_MEMORY_READ
+    // Confirm without an open confirmation is rejected.
+    let effects = activate(mut state, frame, "memory-fact-delete-confirm", "fact-arch")
+    assert dispatches(effects).len() == 0
+    assert text_opt_eq(anvil.memory.fact_error(state), "Confirm deletion before deleting this fact.")
+    // A failed server flag keeps the confirmation open.
+    let _ = activate(mut state, frame, "memory-fact-delete", "fact-arch")
+    let effects = activate(mut state, frame, "memory-fact-delete-confirm", "fact-arch")
+    let cmd_false = dispatches(effects)[0].clone()
+    let _ = send(mut state, frame, flag_reply(cmd_false, false))
+    assert text_opt_eq(anvil.memory.fact_error(state), "Could not delete fact: the server did not delete the fact.")
+    assert state.memory_facts.confirming_delete_fact_id == .Some("fact-arch")
+}
+
+test "06.04 stale fact update after a project switch does not reload the new scope" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Recall", "B", "J")]
+    state.projects_loaded = true
+    let frame1 = frame_for(.Some("p1"), .None)
+    let active = fact_record("fact-a", .Some("p1"), .SavedMemory, "editor", "Project one fact", false, .None, .None)
+    let initial = memory_snapshot_record(.Some("p1"), profile_record(""), [active.clone()], [], [])
+    open_with_snapshot(mut state, frame1, initial)
+    let effects = activate(mut state, frame1, "memory-fact-pin", "fact-a")
+    let pin_cmd = dispatches(effects)[0].clone()
+    let frame2 = frame_for(.Some("p2"), .None)
+    let effects = anvil.memory.update(mut state, .Tick(0.0), frame2)
+    let p2_cmd = dispatches(effects)[0].clone()
+    let p2_snapshot = memory_snapshot_record(
+        .Some("p2")
+        profile_record("")
+        [fact_record("fact-b", .Some("p2"), .GeneralMemory, "shell", "Project two fact", false, .None, .None)]
+        []
+        []
+    )
+    let _ = send(mut state, frame2, memory_reply(p2_cmd, p2_snapshot))
+    assert anvil.memory.fact_update_in_flight_for(state, "fact-a") == false
+    let stale = active.clone()
+    stale.pinned = true
+    let effects = send(mut state, frame2, fact_reply(pin_cmd, stale))
+    assert dispatches(effects).len() == 0
+    assert anvil.memory.fact_error(state) is .None
+    match state.inspector_snapshot {
+        .Some(snapshot) => {
+            assert snapshot.facts.len() == 1
+            assert snapshot.facts[0].id == "fact-b"
+            assert snapshot.facts[0].pinned == false
+        }
+        .None => assert false
+    }
+    // Reloaded pinned state is preserved in the snapshot.
+    let reloaded = memory_snapshot_record(
+        .Some("p2")
+        profile_record("")
+        [fact_record("fact-b", .Some("p2"), .GeneralMemory, "shell", "Project two fact", true, .None, .None)]
+        []
+        []
+    )
+    let effects = activate(mut state, frame2, anvil.memory.MEMORY_INSPECTOR_REFRESH_KEY, "")
+    let refresh = dispatches(effects)[0].clone()
+    let _ = send(mut state, frame2, memory_reply(refresh, reloaded))
+    match state.inspector_snapshot {
+        .Some(snapshot) => assert snapshot.facts[0].pinned == true
+        .None => assert false
+    }
+}

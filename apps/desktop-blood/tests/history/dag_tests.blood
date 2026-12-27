@@ -1,0 +1,136 @@
+﻿namespace anvil.tests.history
+
+fn dag_turn_ids(turns: Vec<anvil.contracts.TurnRecord>) -> Vec<str> {
+    let ids: Vec<str> = []
+    for turn in turns { ids.push(turn.id.clone()) }
+    ids
+}
+
+fn dag_snapshot(thread_id: str, turns: Vec<anvil.contracts.TurnRecord>, active: Vec<str>) -> anvil.contracts.ThreadSnapshot {
+    let sum = summary(thread_id, "Test", "2026-12-16T10:00:00.000Z", .None)
+    snapshot_with(sum, turns, active)
+}
+
+test "05.01 web dag fixture computes active path, sibling counts and leaves without mutating snapshot" {
+    let t1 = make_turn("thr_1", "t1", .None, "Prompt t1", "Answer t1")
+    let t2a = make_turn("thr_1", "t2a", .Some("t1"), "Prompt t2a", "Answer t2a")
+    let t2b = make_turn("thr_1", "t2b", .Some("t1"), "Prompt t2b", "Answer t2b")
+    let t3a = make_turn("thr_1", "t3a", .Some("t2a"), "Prompt t3a", "Answer t3a")
+    let turns: Vec<anvil.contracts.TurnRecord> = [t1.clone(), t2a.clone(), t2b.clone(), t3a.clone()]
+    let snap = dag_snapshot("thr_1", turns.clone(), ["t1", "t2b"])
+    let before_count = snap.turns.len()
+    let before_ids = dag_turn_ids(snap.turns)
+    assert dag_turn_ids(anvil.history.active_turns(.Some(snap.clone()))) == ["t1", "t2b"]
+    let info = anvil.history.branch_info(.Some(snap.clone()), snap.turns[2].clone())
+    assert info.index == 1u64
+    assert info.count == 2u64
+    assert info.sibling_turn_ids == ["t2a", "t2b"]
+    assert anvil.history.latest_leaf_in_subtree(snap.turns, "t2a") == "t3a"
+    assert anvil.history.latest_leaf_in_subtree(snap.turns, "t2b") == "t2b"
+    assert snap.turns.len() == before_count
+    assert dag_turn_ids(snap.turns) == before_ids
+}
+
+test "05.01 null selection yields empty active turns and single-sibling fallback" {
+    let solo = make_turn("thr_1", "solo", .None, "Prompt solo", "Answer solo")
+    assert anvil.history.active_turns(.None).len() == 0u64
+    let info = anvil.history.branch_info(.None, solo)
+    assert info.index == 0u64
+    assert info.count == 1u64
+    assert info.sibling_turn_ids == ["solo"]
+}
+
+test "05.01 missing path ids are skipped while server order is preserved" {
+    let t1 = make_turn("thr_1", "t1", .None, "Prompt t1", "Answer t1")
+    let t2 = make_turn("thr_1", "t2", .Some("t1"), "Prompt t2", "Answer t2")
+    let snap = dag_snapshot("thr_1", [t1, t2], ["t2", "ghost", "t1", "missing"])
+    assert dag_turn_ids(anvil.history.active_turns(.Some(snap.clone()))) == ["t2", "t1"]
+    assert anvil.history.latest_leaf_in_subtree(snap.turns, "missing-root") == "missing-root"
+}
+
+test "05.01 multiple roots share null-parent siblings and keep independent leaves" {
+    let r1 = make_turn("thr_1", "r1", .None, "Prompt r1", "Answer r1")
+    let r2 = make_turn("thr_1", "r2", .None, "Prompt r2", "Answer r2")
+    let r1_child = make_turn("thr_1", "r1_child", .Some("r1"), "Prompt r1c", "Answer r1c")
+    let r2_child = make_turn("thr_1", "r2_child", .Some("r2"), "Prompt r2c", "Answer r2c")
+    let turns: Vec<anvil.contracts.TurnRecord> = [r1, r2, r1_child, r2_child]
+    let snap = dag_snapshot("thr_1", turns.clone(), ["r1"])
+    let info = anvil.history.branch_info(.Some(snap), turns[1].clone())
+    assert info.index == 1u64
+    assert info.count == 2u64
+    assert info.sibling_turn_ids == ["r1", "r2"]
+    assert anvil.history.latest_leaf_in_subtree(turns, "r1") == "r1_child"
+    assert anvil.history.latest_leaf_in_subtree(turns, "r2") == "r2_child"
+}
+
+test "05.01 three siblings report zero-based index, count and unlisted fallback" {
+    let parent = make_turn("thr_1", "p", .None, "Prompt p", "Answer p")
+    let s1 = make_turn("thr_1", "s1", .Some("p"), "Prompt s1", "Answer s1")
+    let s2 = make_turn("thr_1", "s2", .Some("p"), "Prompt s2", "Answer s2")
+    let s3 = make_turn("thr_1", "s3", .Some("p"), "Prompt s3", "Answer s3")
+    let turns: Vec<anvil.contracts.TurnRecord> = [parent, s1, s2, s3]
+    let snap = dag_snapshot("thr_1", turns.clone(), ["p", "s2"])
+    for i in 0..3u64 {
+        let info = anvil.history.branch_info(.Some(snap.clone()), snap.turns[i + 1u64].clone())
+        assert info.index == i
+        assert info.count == 3u64
+        assert info.sibling_turn_ids == ["s1", "s2", "s3"]
+    }
+    let unlisted = make_turn("thr_1", "unlisted", .Some("p"), "Prompt u", "Answer u")
+    let fallback = anvil.history.branch_info(.Some(snap.clone()), unlisted)
+    assert fallback.index == 0u64
+    assert fallback.count == 3u64
+    assert fallback.sibling_turn_ids == ["s1", "s2", "s3"]
+    assert anvil.history.latest_leaf_in_subtree(snap.turns, "p") == "s3"
+}
+
+test "05.01 nested descendants follow last child to latest reachable leaf" {
+    let root = make_turn("thr_1", "root", .None, "Prompt root", "Answer root")
+    let a1 = make_turn("thr_1", "a1", .Some("root"), "Prompt a1", "Answer a1")
+    let a2 = make_turn("thr_1", "a2", .Some("root"), "Prompt a2", "Answer a2")
+    let a2_b1 = make_turn("thr_1", "a2_b1", .Some("a2"), "Prompt b1", "Answer b1")
+    let a2_b2 = make_turn("thr_1", "a2_b2", .Some("a2"), "Prompt b2", "Answer b2")
+    let a2_b2_c1 = make_turn("thr_1", "a2_b2_c1", .Some("a2_b2"), "Prompt c1", "Answer c1")
+    let a2_b2_c2 = make_turn("thr_1", "a2_b2_c2", .Some("a2_b2"), "Prompt c2", "Answer c2")
+    let turns: Vec<anvil.contracts.TurnRecord> = [root, a1, a2, a2_b1, a2_b2, a2_b2_c1, a2_b2_c2]
+    let snap = dag_snapshot("thr_1", turns.clone(), ["root"])
+    let info = anvil.history.branch_info(.Some(snap), turns[2].clone())
+    assert info.index == 1u64
+    assert info.count == 2u64
+    assert info.sibling_turn_ids == ["a1", "a2"]
+    assert anvil.history.latest_leaf_in_subtree(turns, "root") == "a2_b2_c2"
+    assert anvil.history.latest_leaf_in_subtree(turns, "a2_b1") == "a2_b1"
+    assert anvil.history.latest_leaf_in_subtree(turns, "a2_b2_c1") == "a2_b2_c1"
+}
+
+test "05.01 parent cycles are finite and deterministic" {
+    let a = make_turn("thr_1", "a", .Some("b"), "Prompt a", "Answer a")
+    let b = make_turn("thr_1", "b", .Some("a"), "Prompt b", "Answer b")
+    let self_loop = make_turn("thr_1", "s", .Some("s"), "Prompt s", "Answer s")
+    let turns: Vec<anvil.contracts.TurnRecord> = [a, b, self_loop]
+    assert anvil.history.latest_leaf_in_subtree(turns, "a") == "a"
+    assert anvil.history.latest_leaf_in_subtree(turns, "b") == "b"
+    assert anvil.history.latest_leaf_in_subtree(turns, "s") == "s"
+    assert anvil.history.latest_leaf_in_subtree(turns, "a") == "a"
+    let snap = dag_snapshot("thr_1", turns, ["a", "b", "s"])
+    assert dag_turn_ids(anvil.history.active_turns(.Some(snap))) == ["a", "b", "s"]
+}
+
+test "05.01 labels, sibling leaf targets and comparison projections" {
+    let (sum, turns) = branch_tree("thread-branch-a", "Branch switch review")
+    let snap = snapshot_with(sum, turns, [ROOT.clone(), A.clone(), A1.clone()])
+    let info = anvil.history.branch_info_in(snap.clone(), A.clone())
+    let .Some(a_info) = info else { assert false; return }
+    assert anvil.history.branch_group_label(a_info.clone()) == "Branch 1 of 2"
+    assert anvil.history.branch_counter_text(a_info.clone()) == "1 / 2"
+    assert a_info.sibling_turn_ids == [A.clone(), B.clone()]
+    assert anvil.history.sibling_leaf_ids(snap.clone(), A.clone()) == [A2.clone(), D1.clone()]
+    assert anvil.history.previous_sibling_leaf(snap.clone(), A.clone()) is .None
+    assert anvil.history.next_sibling_leaf(snap.clone(), A.clone()) == .Some(D1.clone())
+    assert anvil.history.previous_sibling_leaf(snap.clone(), B.clone()) == .Some(A2.clone())
+    assert anvil.history.next_sibling_leaf(snap.clone(), B.clone()) is .None
+    assert anvil.history.turn_on_active_path(snap.clone(), A1.clone())
+    assert !anvil.history.turn_on_active_path(snap.clone(), B.clone())
+    assert anvil.history.find_turn(snap.clone(), "ghost") is .None
+    assert !(anvil.history.find_turn(snap, D1.clone()) is .None)
+}

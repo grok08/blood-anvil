@@ -1,0 +1,261 @@
+﻿namespace anvil.tests.history
+
+const SERVER: str = "http://127.0.0.1:3001"
+
+pub fn frame_with(thread: Option<str>, generation: u64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: SERVER, generation: generation, thread_id: thread.clone() }
+        now_seconds: 0.0
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+pub fn frame(thread: Option<str>) -> anvil.contracts.FrameContext {
+    frame_with(thread, 1u64)
+}
+
+pub fn base_state() -> anvil.history.State {
+    let s = anvil.history.initial()
+    s.server = SERVER
+    s.generation = 1u64
+    s
+}
+
+pub fn summary(id: str, title: str, updated_at: str, active_leaf: Option<str>) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone()
+        user_id: "local"
+        project_id: .Some("project-1")
+        title: title.clone()
+        memory_mode: .Full
+        active_leaf_turn_id: active_leaf.clone()
+        created_at: "2026-12-16T09:00:00.000Z"
+        updated_at: updated_at.clone()
+    }
+}
+
+pub fn make_turn(thread_id: str, turn_id: str, parent: Option<str>, prompt: str, answer: str) -> anvil.contracts.TurnRecord {
+    anvil.contracts.TurnRecord {
+        id: turn_id.clone()
+        thread_id: thread_id.clone()
+        parent_turn_id: parent.clone()
+        client_message_id: "client-${turn_id}"
+        user_text: prompt.clone()
+        status: .Completed
+        route: .None
+        model_id: "opencode-go/deepseek-v4.1-flash"
+        usage: .None
+        error: .None
+        created_at: "2026-12-16T10:00:00.000Z"
+        completed_at: .Some("2026-12-16T10:00:05.000Z")
+        items: []
+        sources: []
+        memory_citations: []
+        attachments: []
+    }
+}
+
+pub fn snapshot_with(sum: anvil.contracts.ThreadSummary, turns: Vec<anvil.contracts.TurnRecord>, active: Vec<str>) -> anvil.contracts.ThreadSnapshot {
+    let s = sum.clone()
+    if active.len() > 0u64 {
+        s.active_leaf_turn_id = .Some(active[active.len() - 1u64].clone())
+    } else {
+        s.active_leaf_turn_id = .None
+    }
+    anvil.contracts.ThreadSnapshot {
+        thread: s
+        turns: turns.clone()
+        active_path_turn_ids: active.clone()
+    }
+}
+
+pub const ROOT: str = "turn-branch-root"
+pub const A: str = "turn-branch-a"
+pub const A1: str = "turn-branch-a1"
+pub const A2: str = "turn-branch-a2"
+pub const B: str = "turn-branch-b"
+pub const B1: str = "turn-branch-b1"
+pub const C: str = "turn-branch-c"
+pub const D: str = "turn-branch-d"
+pub const D1: str = "turn-branch-d1"
+
+pub fn branch_tree(thread_id: str, title: str) -> (anvil.contracts.ThreadSummary, Vec<anvil.contracts.TurnRecord>) {
+    let sum = summary(thread_id, title, "2026-12-16T10:00:00.000Z", .Some(A1))
+    let turns: Vec<anvil.contracts.TurnRecord> = [
+        make_turn(thread_id, ROOT, .None, "Root branch prompt", "Root answer."),
+        make_turn(thread_id, A, .Some(ROOT.clone()), "First sibling prompt", "Branch A answer."),
+        make_turn(thread_id, A1, .Some(A.clone()), "First sibling leaf prompt", "Branch A leaf answer."),
+        make_turn(thread_id, A2, .Some(A.clone()), "Alternative nested sibling prompt", "Branch A2 answer."),
+        make_turn(thread_id, B, .Some(ROOT.clone()), "Second sibling prompt", "Branch B answer."),
+        make_turn(thread_id, B1, .Some(B.clone()), "Second sibling child prompt", "Branch B1 answer."),
+        make_turn(thread_id, C, .Some(B1.clone()), "Nested first sibling prompt", "Branch C leaf answer."),
+        make_turn(thread_id, D, .Some(B1.clone()), "Nested second sibling prompt", "Branch D answer."),
+        make_turn(thread_id, D1, .Some(D.clone()), "Nested second sibling leaf prompt", "Branch D1 latest leaf answer."),
+    ]
+    (sum, turns)
+}
+
+pub fn branch_state(thread_id: str, title: str, active: Vec<str>) -> anvil.history.State {
+    let s = base_state()
+    let (sum, turns) = branch_tree(thread_id, title)
+    let snap = snapshot_with(sum, turns, active)
+    anvil.history.attach_snapshot(mut s, snap)
+    s.selected_thread_id = .Some(thread_id.clone())
+    s
+}
+
+pub fn add_other_thread(mut s: anvil.history.State, thread_id: str, title: str, turn_id: str) -> anvil.contracts.ThreadSnapshot {
+    let sum = summary(thread_id, title, "2026-12-16T11:00:00.000Z", .Some(turn_id.clone()))
+    let turns: Vec<anvil.contracts.TurnRecord> = [make_turn(thread_id, turn_id.clone(), .None, "Other prompt", "Other answer.")]
+    let snap = snapshot_with(sum, turns, [turn_id.clone()])
+    anvil.history.attach_snapshot(mut s, snap.clone())
+    snap
+}
+
+pub fn first_command(effects: Vec<anvil.contracts.Effect>) -> anvil.contracts.Command {
+    for e in effects {
+        match e {
+            .Dispatch(c) => return c.clone(),
+            _ => {}
+        }
+    }
+    assert false
+    anvil.contracts.Command {
+        key: anvil.contracts.RequestKey {
+            scope: anvil.contracts.Scope { server: "", generation: 0u64 }
+            request_id: 0u64
+            operation: ""
+            entity: ""
+        }
+        owner: .History
+        op: .DeleteThread
+    }
+}
+
+pub fn command_count(effects: Vec<anvil.contracts.Effect>) -> u64 {
+    let count = 0u64
+    for e in effects {
+        match e {
+            .Dispatch(_) => count += 1u64
+            _ => {}
+        }
+    }
+    count
+}
+
+pub fn cancel_count(effects: Vec<anvil.contracts.Effect>) -> u64 {
+    let count = 0u64
+    for e in effects {
+        match e {
+            .Cancel(_) => count += 1u64
+            _ => {}
+        }
+    }
+    count
+}
+
+pub fn first_route(effects: Vec<anvil.contracts.Effect>) -> Option<anvil.contracts.Intent> {
+    for e in effects {
+        match e {
+            .Route(i) => return .Some(i.clone()),
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn route_count(effects: Vec<anvil.contracts.Effect>) -> u64 {
+    let count = 0u64
+    for e in effects {
+        match e {
+            .Route(_) => count += 1u64
+            _ => {}
+        }
+    }
+    count
+}
+
+pub fn backend(cmd: anvil.contracts.Command, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg { key: cmd.key.clone(), owner: cmd.owner, reply: reply.clone() }
+}
+
+pub fn same_snapshot(a: Option<anvil.contracts.ThreadSnapshot>, b: Option<anvil.contracts.ThreadSnapshot>) -> bool {
+    match (a.clone(), b.clone()) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => {
+            if x.thread.id != y.thread.id || x.thread.title != y.thread.title || x.thread.updated_at != y.thread.updated_at || x.thread.active_leaf_turn_id != y.thread.active_leaf_turn_id {
+                return false
+            }
+            if x.turns.len() != y.turns.len() || x.active_path_turn_ids.len() != y.active_path_turn_ids.len() {
+                return false
+            }
+            for i in 0..x.turns.len() {
+                if x.turns[i].id != y.turns[i].id || x.turns[i].parent_turn_id != y.turns[i].parent_turn_id || x.turns[i].user_text != y.turns[i].user_text {
+                    return false
+                }
+            }
+            for i in 0..x.active_path_turn_ids.len() {
+                if x.active_path_turn_ids[i] != y.active_path_turn_ids[i] { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn same_summary(a: anvil.contracts.ThreadSummary, b: anvil.contracts.ThreadSummary) -> bool {
+    a.id == b.id && a.title == b.title && a.updated_at == b.updated_at && a.active_leaf_turn_id == b.active_leaf_turn_id && a.memory_mode == b.memory_mode && a.project_id == b.project_id
+}
+
+pub fn expect_turn_parent(parent: anvil.contracts.ParentTurnId, turn_id: str) -> bool {
+    match parent {
+        .Turn(id) => id == turn_id
+        _ => false
+    }
+}
+
+pub fn fault(kind: anvil.contracts.FaultKind, message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: kind, message: message.clone() }
+}
+
+pub fn http_fault(status: u16, message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Http, message: message.clone(), http_status: .Some(status) }
+}
+
+pub fn review_frame() -> anvil.contracts.FrameContext {
+    frame(.Some("thread-branch-a"))
+}
+
+pub fn turn_col_id(thread_id: str, turn_id: str) -> ui.Id {
+    ui.Id.root().child("history-root").child("history-scroll").child("history-selected").child("history-turn-${turn_id}")
+}
+
+pub fn branch_nav_id(thread_id: str, turn_id: str) -> ui.Id {
+    turn_col_id(thread_id, turn_id).child("history-branch-nav-${thread_id}-${turn_id}")
+}
+
+pub fn thread_row_id(thread_id: str) -> ui.Id {
+    ui.Id.root().child("history-root").child("history-scroll").child("history-threads").child("history-thread-${thread_id}").child(anvil.history.thread_row_key(thread_id))
+}
+
+pub fn thread_actions_id(thread_id: str) -> ui.Id {
+    ui.Id.root().child("history-root").child("history-scroll").child("history-threads").child("history-thread-${thread_id}").child(anvil.history.thread_actions_key(thread_id))
+}
+
+pub fn thread_menu_id(thread_id: str) -> ui.Id {
+    ui.Id.root().child("history-root").child("history-scroll").child("history-threads").child(anvil.history.thread_menu_key(thread_id))
+}
+
+pub fn rename_panel_id(thread_id: str) -> ui.Id {
+    ui.Id.root().child("history-root").child("history-scroll").child("history-threads").child(anvil.history.thread_rename_panel_key(thread_id))
+}
+
+pub fn delete_panel_id(thread_id: str) -> ui.Id {
+    ui.Id.root().child("history-root").child("history-scroll").child("history-threads").child(anvil.history.thread_delete_panel_key(thread_id))
+}
+
+pub fn selected_id() -> ui.Id {
+    ui.Id.root().child("history-root").child("history-scroll").child("history-selected")
+}

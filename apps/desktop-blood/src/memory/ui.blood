@@ -1,0 +1,786 @@
+namespace anvil.memory
+
+// Native view for the memory lane: memory mode control, projects and membership,
+// memory inspector (profile, facts, episodes, applied-turn citations) and the
+// inspected forms. All actions use shared typed Intents with stable control keys.
+
+fn ui_activate(control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: anvil.contracts.Feature.Memory
+        control: control.clone()
+        value: value.clone()
+    }
+}
+
+fn fact_is_active(fact: anvil.contracts.TemporalFact) -> bool {
+    fact.valid_to.is_none() && fact.superseded_by_id.is_none()
+}
+
+fn profile_is_empty(profile: anvil.contracts.UserProfile) -> bool {
+    profile.custom_instructions.trim().is_empty() && profile.expertise_map.len() == 0
+}
+
+fn snapshot_has_record(snapshot: anvil.contracts.MemoryInspectorSnapshot, memory_id: str) -> bool {
+    snapshot_contains_memory(snapshot, memory_id)
+}
+
+fn count_active_facts(facts: Vec<anvil.contracts.TemporalFact>) -> u64 {
+    let count: u64 = 0
+    for fact in facts {
+        if fact.valid_to.is_none() && fact.superseded_by_id.is_none() {
+            count += 1
+        }
+    }
+    count
+}
+
+fn confidence_text(confidence: f64) -> str {
+    let pct = (confidence * 100.0 + 0.5).to_i64()
+    "$pct%"
+}
+
+fn style_summary_text(profile: anvil.contracts.UserProfile) -> str {
+    let style = profile.style_preferences
+    let code_mode = if style.code_first { "code-first" } else { "prose-first" }
+    "Style: ${conciseness_wire_lower(style.conciseness)} - ${style.tone} - $code_mode - units ${units_wire_lower(style.units)}"
+}
+
+fn expertise_summary_text(profile: anvil.contracts.UserProfile) -> str {
+    if profile.expertise_map.len() == 0 {
+        return "Expertise: none recorded".clone()
+    }
+    let out = "Expertise: ".clone()
+    let pairs = profile.expertise_map.entries()
+    let first = true
+    for pair in move pairs {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(pair.0)
+        out.push(" (")
+        out.push(expertise_wire(pair.1))
+        out.push(")")
+    }
+    out
+}
+
+fn instructions_summary_text(profile: anvil.contracts.UserProfile) -> str {
+    let trimmed = profile.custom_instructions.trim()
+    if trimmed.is_empty() {
+        return "Custom instructions: None".clone()
+    }
+    "Custom instructions: ${profile.custom_instructions}"
+}
+
+fn scope_for_fact(s: State, fact: anvil.contracts.TemporalFact) -> str {
+    match fact.project_id {
+        .Some(id) => project_name(s, id)
+        .None => "Global".clone()
+    }
+}
+
+fn add_text_node(mut v: ui.View<anvil.contracts.Intent>, key: str, text: str) {
+    v.text(key, text, ui.StyleId.none())
+}
+
+fn add_heading(mut v: ui.View<anvil.contracts.Intent>, key: str, text: str) {
+    v.text(key, text, ui.StyleId.none())
+    v.describe_heading()
+}
+
+fn add_action(mut v: ui.View<anvil.contracts.Intent>, key: str, label: str, control: str, value: str) {
+    v.button(key, label, ui_activate(control, value))
+}
+
+// ---------------------------------------------------------------------------
+// Memory mode
+// ---------------------------------------------------------------------------
+
+fn draw_mode_control(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let mode = active_memory_mode(s, frame)
+    let label = mode_label(mode)
+    let g = v.open_col("memory-mode-bar", ui.Box { gap: 4.0 })
+    let row = v.open_row("memory-mode-row", ui.Box { gap: 8.0, align: .Center })
+    v.button(MEMORY_MODE_TRIGGER_KEY, "Memory mode: $label", ui_activate(MEMORY_MODE_TRIGGER_KEY, ""))
+    add_text_node(mut v, "memory-mode-trigger-label", label)
+    v.end(move row)
+    if memory_mode_pending_for_selected(s, frame) is .Some(pending) {
+        add_text_node(mut v, MEMORY_MODE_STATUS_KEY, "Updating memory mode to ${mode_label(pending)}...")
+    }
+    if memory_mode_error(s, frame) is .Some(err) {
+        add_text_node(mut v, MEMORY_MODE_ERROR_KEY, err)
+    }
+    if mode == .Incognito {
+        add_text_node(mut v, "memory-mode-incognito-note", "Incognito draft - kept in memory only - server history is separate")
+    }
+    if s.memory_mode_menu_open {
+        let menu = v.open_col(MEMORY_MODE_MENU_KEY, ui.Box { gap: 6.0 })
+        add_text_node(mut v, "memory-mode-heading", "Memory for this chat")
+        add_text_node(mut v, "memory-mode-scope", "Scope: ${scope_label(s)}")
+        add_text_node(mut v, MEMORY_MODE_NOTE_KEY, "Incognito drafts are kept in memory only and any saved copy is removed. Server chat history is separate and stays on the server.")
+        let options = [
+            anvil.contracts.ThreadMemoryMode.Full,
+            anvil.contracts.ThreadMemoryMode.ReadOnly,
+            anvil.contracts.ThreadMemoryMode.Incognito,
+        ]
+        for option in options {
+            let selected = mode == option
+            let key = memory_mode_option_key(option)
+            let title = if selected { "${mode_label(option)} - Selected" } else { mode_label(option) }
+            let card = v.open_col("${key}-card", ui.Box { gap: 2.0 })
+            v.button(key.clone(), title, ui_activate("memory-mode-option", mode_wire(option)))
+            if selected {
+                v.describe(ui.SELECTED, "Selected")
+                add_text_node(mut v, "${key}-selected", "Selected")
+            }
+            add_text_node(mut v, "${key}-title", title)
+            add_text_node(mut v, "${key}-description", mode_description(option))
+            v.end(move card)
+        }
+        v.end(move menu)
+    }
+    v.end(move g)
+}
+
+// ---------------------------------------------------------------------------
+// Projects and thread membership
+// ---------------------------------------------------------------------------
+
+fn draw_project_editor(s: State, editor: ProjectEditor, mut v: ui.View<anvil.contracts.Intent>) {
+    let creating = editor.project_id.is_none()
+    let project_id = match editor.project_id.clone() {
+        .Some(id) => id.clone()
+        .None => "".clone()
+    }
+    let panel_key = if creating { PROJECT_CREATE_PANEL_KEY.clone() } else { project_edit_panel_key(project_id.clone()) }
+    let panel = v.open_col(panel_key, ui.Box { gap: 4.0 })
+    add_heading(mut v, if creating { "project-create-heading" } else { "project-edit-heading" }, if creating { "New project" } else { "Edit project" })
+    if creating {
+        v.field(PROJECT_CREATE_NAME_KEY, "Project name", editor.name, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "project-create-name", value: move value }
+        })
+        v.field(PROJECT_CREATE_DESCRIPTION_KEY, "Project description", editor.description, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "project-create-description", value: move value }
+        })
+        v.field(PROJECT_CREATE_INSTRUCTIONS_KEY, "Project custom instructions", editor.custom_instructions, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "project-create-instructions", value: move value }
+        })
+    } else {
+        v.field("project-edit-name", "Project name", editor.name, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "project-edit-name", value: move value }
+        })
+        v.field("project-edit-description", "Project description", editor.description, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "project-edit-description", value: move value }
+        })
+        v.field("project-edit-instructions", "Project custom instructions", editor.custom_instructions, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "project-edit-instructions", value: move value }
+        })
+    }
+    let pending = if creating {
+        project_create_in_flight(s)
+    } else {
+        project_update_in_flight_for(s, project_id.clone()) || project_delete_in_flight_for(s, project_id.clone())
+    }
+    if pending {
+        add_text_node(mut v, PROJECT_PENDING_KEY, "Saving project...")
+    }
+    let actions = v.open_row("project-editor-actions", ui.Box { gap: 6.0 })
+    if creating {
+        add_action(mut v, PROJECT_CREATE_CANCEL_KEY, "Cancel", PROJECT_CREATE_CANCEL_KEY, "")
+        add_action(mut v, PROJECT_CREATE_SAVE_KEY, "Create", PROJECT_CREATE_SAVE_KEY, "")
+    } else {
+        add_action(mut v, project_delete_open_key(project_id.clone()), "Delete", "project-delete-open", project_id.clone())
+        add_action(mut v, "project-edit-save-$project_id", "Save", "project-edit-save", project_id.clone())
+        add_action(mut v, "project-edit-cancel-$project_id", "Cancel", "project-edit-cancel", project_id.clone())
+    }
+    v.end(move actions)
+    if !creating && editor.confirming_delete {
+        let display_name = project_name(s, project_id.clone())
+        let confirm_panel = v.open_col(project_delete_panel_key(project_id.clone()), ui.Box { gap: 3.0 })
+        add_text_node(mut v, project_delete_prompt_key(project_id.clone()), "Delete \"$display_name\"?")
+        add_text_node(mut v, "project-delete-detail", "Conversations in this project are kept and become unassigned.")
+        if project_delete_blocked_reason(s, project_id.clone()) is .Some(reason) {
+            if !project_delete_in_flight_for(s, project_id.clone()) {
+                add_text_node(mut v, "project-delete-reason-$project_id", reason)
+            }
+        }
+        if project_delete_in_flight_for(s, project_id.clone()) {
+            add_text_node(mut v, "project-delete-pending-$project_id", "Deleting project...")
+        }
+        let row = v.open_row("project-delete-actions", ui.Box { gap: 6.0 })
+        add_action(mut v, project_delete_cancel_key(project_id.clone()), "Cancel", "project-delete-cancel", project_id.clone())
+        add_action(mut v, project_delete_confirm_key(project_id.clone()), "Delete project", "project-delete-confirm", project_id.clone())
+        v.end(move row)
+        v.end(move confirm_panel)
+    }
+    v.end(move panel)
+}
+
+fn draw_projects(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let _ = frame
+    let g = v.open_col("project-section", ui.Box { gap: 4.0 })
+    let header = v.open_row("project-filters-header", ui.Box { gap: 6.0, align: .Center })
+    add_heading(mut v, "project-filters-heading", "Projects")
+    add_action(mut v, PROJECT_NEW_OPEN_KEY, "New project", PROJECT_NEW_OPEN_KEY, "")
+    v.end(move header)
+    let all_selected = s.effective_project.is_none()
+    let all_label = if all_selected { "[x] All threads (${s.threads.len()})" } else { "All threads (${s.threads.len()})" }
+    v.button("project-filter-all", all_label, ui_activate("project-select", ""))
+    if all_selected {
+        v.describe(ui.SELECTED, "Selected filter")
+    }
+    if s.projects_loaded && s.projects.len() == 0 {
+        add_text_node(mut v, "project-empty", "No projects yet.")
+    } else if !s.projects_loaded {
+        match s.projects_status {
+            .Failed(message) => add_text_node(mut v, "project-empty", "Projects unavailable: $message")
+            .Loading => add_text_node(mut v, "project-empty", "Loading projects...")
+            .Idle | .Ready => add_text_node(mut v, "project-empty", "No projects yet.")
+        }
+    }
+    for pi in 0u64..s.projects.len() {
+        let project = s.projects[pi].clone()
+        let count: u64 = 0
+        for thread in s.threads {
+            if opt_str_same(thread.project_id, .Some(project.id.clone())) {
+                count += 1
+            }
+        }
+        let selected = opt_str_same(s.effective_project, .Some(project.id.clone()))
+        let label = if selected { "[x] ${project.name} ($count)" } else { "${project.name} ($count)" }
+        let row = v.open_row("project-filter-row-${project.id}", ui.Box { gap: 4.0, align: .Center })
+        v.button("project-filter-${project.id}", label, ui_activate("project-select", project.id.clone()))
+        if selected {
+            v.describe(ui.SELECTED, "Selected filter")
+        }
+        add_action(mut v, project_edit_open_key(project.id.clone()), "Edit", "project-edit-open", project.id.clone())
+        v.end(move row)
+    }
+    if s.project_editor is .Some(editor) {
+        draw_project_editor(s, editor, mut v)
+    }
+    if s.project_error is .Some(err) {
+        add_text_node(mut v, PROJECT_ERROR_KEY, err)
+    }
+    // Thread membership picker.
+    for ti in 0u64..s.threads.len() {
+        let thread = s.threads[ti].clone()
+        let row = v.open_row("thread-membership-row-${thread.id}", ui.Box { gap: 4.0, align: .Center })
+        add_text_node(mut v, "thread-membership-title-${thread.id}", thread.title.clone())
+        let project_text = match thread.project_id.clone() {
+            .Some(id) => project_name(s, id)
+            .None => "No project".clone()
+        }
+        add_action(mut v, thread_project_open_key(thread.id.clone()), "Project: $project_text", "thread-project-open", thread.id.clone())
+        v.end(move row)
+        if s.thread_project_menu is .Some(open_id) {
+            if open_id == thread.id {
+                let panel = v.open_col(thread_project_panel_key(thread.id.clone()), ui.Box { gap: 3.0 })
+                add_text_node(mut v, "thread-project-heading", "Move to project")
+                let current = thread.project_id.clone()
+                let none_selected = current.is_none()
+                let none_label = if none_selected { "[x] No project" } else { "No project" }
+                add_action(mut v, thread_project_option_key(thread.id.clone(), .None), none_label, "thread-project-option", "")
+                if none_selected {
+                    v.describe(ui.SELECTED, "Selected project")
+                }
+                for pj in 0u64..s.projects.len() {
+                    let project = s.projects[pj].clone()
+                    let selected = opt_str_same(current, .Some(project.id.clone()))
+                    let label = if selected { "[x] ${project.name}" } else { project.name.clone() }
+                    add_action(mut v, thread_project_option_key(thread.id.clone(), .Some(project.id.clone())), label, "thread-project-option", project.id.clone())
+                    if selected {
+                        v.describe(ui.SELECTED, "Selected project")
+                    }
+                }
+                if thread_project_in_flight_for(s, thread.id.clone()) {
+                    add_text_node(mut v, "thread-project-pending", "Updating project...")
+                }
+                add_action(mut v, thread_project_cancel_key(thread.id.clone()), "Cancel", "thread-project-cancel", "")
+                v.end(move panel)
+            }
+        }
+        if thread_project_error(s, thread.id.clone()) is .Some(err) {
+            add_text_node(mut v, "thread-project-error-${thread.id}", err)
+        }
+    }
+    v.end(move g)
+}
+
+// ---------------------------------------------------------------------------
+// Profile and facts forms
+// ---------------------------------------------------------------------------
+
+fn draw_profile_editor(s: State, mut v: ui.View<anvil.contracts.Intent>) {
+    let g = v.open_col("memory-profile-editor", ui.Box { gap: 4.0 })
+    if !s.memory_facts.profile_editing {
+        add_action(mut v, MEMORY_PROFILE_OPEN_KEY, "Edit profile", MEMORY_PROFILE_OPEN_KEY, "")
+    } else {
+        let pending = profile_update_in_flight(s)
+        v.field(MEMORY_PROFILE_INSTRUCTIONS_KEY, "Profile custom instructions", s.memory_facts.profile.custom_instructions, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "memory-profile-instructions-input", value: move value }
+        })
+        v.field(MEMORY_PROFILE_TONE_KEY, "Profile tone", s.memory_facts.profile.tone, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "memory-profile-tone", value: move value }
+        })
+        add_text_node(mut v, "memory-profile-conciseness-label", "Conciseness")
+        let conc_row = v.open_row("memory-profile-conciseness-options", ui.Box { gap: 4.0 })
+        for value in [anvil.contracts.Conciseness.Terse, anvil.contracts.Conciseness.Balanced, anvil.contracts.Conciseness.Detailed] {
+            let selected = s.memory_facts.profile.conciseness == value
+            let label = if selected { "[x] ${conciseness_label(value)}" } else { conciseness_label(value) }
+            v.button(memory_profile_conciseness_key(value), label, ui_activate("memory-profile-conciseness", conciseness_wire_lower(value)))
+            if selected {
+                v.describe(ui.SELECTED, "Selected")
+            }
+        }
+        v.end(move conc_row)
+        add_text_node(mut v, "memory-profile-units-label", "Units")
+        let units_row = v.open_row("memory-profile-units-options", ui.Box { gap: 4.0 })
+        for value in [anvil.contracts.UnitSystem.Auto, anvil.contracts.UnitSystem.Metric, anvil.contracts.UnitSystem.Imperial] {
+            let selected = s.memory_facts.profile.units == value
+            let label = if selected { "[x] ${units_label(value)}" } else { units_label(value) }
+            v.button(memory_profile_units_key(value), label, ui_activate("memory-profile-units", units_wire_lower(value)))
+            if selected {
+                v.describe(ui.SELECTED, "Selected")
+            }
+        }
+        v.end(move units_row)
+        let code_label = if s.memory_facts.profile.code_first { "Code-first: On" } else { "Code-first: Off" }
+        v.button(MEMORY_PROFILE_CODE_FIRST_KEY, code_label, ui_activate(MEMORY_PROFILE_CODE_FIRST_KEY, ""))
+        if s.memory_facts.profile.code_first {
+            v.describe(ui.CHECKED, "On")
+        }
+        add_text_node(mut v, "memory-profile-expertise-label", "Expertise map")
+        if s.memory_facts.profile.expertise.len() == 0 {
+            add_text_node(mut v, "memory-profile-expertise-empty", "No expertise recorded.")
+        } else {
+            for entry in s.memory_facts.profile.expertise {
+                let chip = v.open_row(memory_profile_expertise_chip_key(entry.domain.clone()), ui.Box { gap: 4.0, align: .Center })
+                add_text_node(mut v, "memory-profile-expertise-label-${sanitize_key(entry.domain.clone())}", "${entry.domain} (${expertise_wire(entry.level)})")
+                add_action(mut v, memory_profile_remove_domain_key(entry.domain.clone()), "Remove", "memory-profile-remove-domain", entry.domain.clone())
+                v.end(move chip)
+            }
+        }
+        v.field(MEMORY_PROFILE_NEW_DOMAIN_KEY, "New expertise domain", s.memory_facts.profile.new_domain, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "memory-profile-new-domain", value: move value }
+        })
+        let level_row = v.open_row("memory-profile-level-options", ui.Box { gap: 4.0 })
+        for level in [anvil.contracts.ExpertiseLevel.Beginner, anvil.contracts.ExpertiseLevel.Intermediate, anvil.contracts.ExpertiseLevel.Expert] {
+            let selected = s.memory_facts.profile.new_level == level
+            let label = if selected { "[x] ${expertise_label(level)}" } else { expertise_label(level) }
+            v.button(memory_profile_level_key(level), label, ui_activate("memory-profile-level", expertise_wire(level)))
+            if selected {
+                v.describe(ui.SELECTED, "Selected")
+            }
+        }
+        v.end(move level_row)
+        add_action(mut v, MEMORY_PROFILE_ADD_DOMAIN_KEY, "Add expertise", MEMORY_PROFILE_ADD_DOMAIN_KEY, "")
+        let actions = v.open_row("memory-profile-actions", ui.Box { gap: 4.0 })
+        add_action(mut v, MEMORY_PROFILE_CANCEL_KEY, "Cancel", MEMORY_PROFILE_CANCEL_KEY, "")
+        add_action(mut v, MEMORY_PROFILE_SAVE_KEY, "Save profile", MEMORY_PROFILE_SAVE_KEY, "")
+        v.end(move actions)
+        if pending {
+            add_text_node(mut v, MEMORY_PROFILE_PENDING_KEY, "Saving profile...")
+        }
+    }
+    if s.profile_error is .Some(err) {
+        add_text_node(mut v, MEMORY_PROFILE_ERROR_KEY, err)
+    }
+    v.end(move g)
+}
+
+fn draw_new_fact_form(s: State, mut v: ui.View<anvil.contracts.Intent>) {
+    let g = v.open_col(MEMORY_FACT_NEW_PANEL_KEY, ui.Box { gap: 4.0 })
+    add_heading(mut v, "memory-fact-new-heading", "New temporal fact")
+    v.field(MEMORY_FACT_NEW_ENTITY_KEY, "Fact entity", s.memory_facts.new_entity, ui.FieldSpec {}, |move value| {
+        anvil.contracts.Intent.Activate { owner: .Memory, control: "memory-fact-new-entity", value: move value }
+    })
+    v.field(MEMORY_FACT_NEW_STATEMENT_KEY, "Fact statement", s.memory_facts.new_statement, ui.FieldSpec {}, |move value| {
+        anvil.contracts.Intent.Activate { owner: .Memory, control: "memory-fact-new-statement", value: move value }
+    })
+    add_text_node(mut v, "memory-fact-new-bucket-label", "Bucket")
+    let buckets = v.open_row("memory-fact-new-buckets", ui.Box { gap: 4.0 })
+    for bucket in [anvil.contracts.FactBucket.SavedMemory, anvil.contracts.FactBucket.GeneralMemory] {
+        let selected = s.memory_facts.new_bucket == bucket
+        let label = if selected { "[x] ${fact_bucket_label(bucket)}" } else { fact_bucket_label(bucket) }
+        let wire = if bucket == .SavedMemory { "saved" } else { "general" }
+        v.button(memory_fact_new_bucket_key(bucket), label, ui_activate("memory-fact-new-bucket", wire))
+        if selected {
+            v.describe(ui.SELECTED, "Selected")
+        }
+    }
+    v.end(move buckets)
+    add_text_node(mut v, MEMORY_FACT_NEW_SCOPE_KEY, "Scope: ${scope_label(s)}")
+    let pin_label = if s.memory_facts.new_pinned { "Pin fact: On" } else { "Pin fact: Off" }
+    v.button(MEMORY_FACT_NEW_PIN_KEY, pin_label, ui_activate(MEMORY_FACT_NEW_PIN_KEY, ""))
+    if s.memory_facts.new_pinned {
+        v.describe(ui.CHECKED, "On")
+    }
+    if fact_create_in_flight(s) {
+        add_text_node(mut v, MEMORY_FACT_NEW_PENDING_KEY, "Saving fact...")
+    }
+    let actions = v.open_row("memory-fact-new-actions", ui.Box { gap: 4.0 })
+    add_action(mut v, MEMORY_FACT_NEW_CANCEL_KEY, "Cancel", MEMORY_FACT_NEW_CANCEL_KEY, "")
+    add_action(mut v, MEMORY_FACT_NEW_SAVE_KEY, "Save fact", MEMORY_FACT_NEW_SAVE_KEY, "")
+    v.end(move actions)
+    v.end(move g)
+}
+
+fn draw_fact_card(s: State, fact: anvil.contracts.TemporalFact, highlighted: Option<str>, mut v: ui.View<anvil.contracts.Intent>) {
+    let active = fact_is_active(fact)
+    let superseded = fact.superseded_by_id.is_some()
+    let archived = !active && !superseded
+    let is_highlighted = opt_str_same(highlighted, .Some(fact.id.clone()))
+    let card = v.open_col(memory_fact_key(fact.id.clone()), ui.Box { gap: 3.0 })
+    let header = v.open_row("${memory_fact_key(fact.id.clone())}-header", ui.Box { gap: 5.0, align: .Center })
+    add_text_node(mut v, "${memory_fact_key(fact.id.clone())}-bucket", fact_bucket_label(fact.bucket))
+    add_text_node(mut v, "${memory_fact_key(fact.id.clone())}-entity", fact.entity.clone())
+    if fact.pinned {
+        add_text_node(mut v, "${memory_fact_key(fact.id.clone())}-pinned", "Pinned")
+    }
+    if is_highlighted {
+        add_text_node(mut v, "${memory_fact_key(fact.id.clone())}-cited", "Cited")
+    }
+    if superseded {
+        add_text_node(mut v, "${memory_fact_key(fact.id.clone())}-superseded", "Superseded")
+    } else if archived {
+        add_text_node(mut v, "${memory_fact_key(fact.id.clone())}-archived", "Archived")
+    }
+    v.end(move header)
+    add_text_node(mut v, "${memory_fact_key(fact.id.clone())}-statement", fact.statement.clone())
+    let meta = "Confidence ${confidence_text(fact.confidence)} - since ${short_date(fact.valid_from)} - ${scope_for_fact(s, fact)}"
+    add_text_node(mut v, "${memory_fact_key(fact.id.clone())}-meta", meta)
+    let actions = v.open_row("memory-fact-actions-${sanitize_key(fact.id.clone())}", ui.Box { gap: 4.0 })
+    if active {
+        let pin_label = if fact.pinned { "Unpin" } else { "Pin" }
+        add_action(mut v, memory_fact_pin_key(fact.id.clone()), pin_label, "memory-fact-pin", fact.id.clone())
+        add_action(mut v, memory_fact_edit_key(fact.id.clone()), "Edit", "memory-fact-edit", fact.id.clone())
+        add_action(mut v, memory_fact_archive_key(fact.id.clone()), "Archive", "memory-fact-archive", fact.id.clone())
+    }
+    add_action(mut v, memory_fact_delete_key(fact.id.clone()), "Delete", "memory-fact-delete", fact.id.clone())
+    v.end(move actions)
+    if opt_str_same(s.memory_facts.editing_fact_id, .Some(fact.id.clone())) {
+        let panel = v.open_col(memory_fact_edit_panel_key(fact.id.clone()), ui.Box { gap: 4.0 })
+        add_text_node(mut v, "memory-fact-edit-heading-${sanitize_key(fact.id.clone())}", "Edit statement")
+        v.field(MEMORY_FACT_EDIT_INPUT_KEY, "Edit fact statement", s.memory_facts.editing_statement, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "memory-fact-edit-input", value: move value }
+        })
+        let row = v.open_row("memory-fact-edit-actions-${sanitize_key(fact.id.clone())}", ui.Box { gap: 4.0 })
+        add_action(mut v, memory_fact_edit_cancel_key(fact.id.clone()), "Cancel", "memory-fact-edit-cancel", fact.id.clone())
+        add_action(mut v, memory_fact_edit_save_key(fact.id.clone()), "Save", "memory-fact-edit-save", fact.id.clone())
+        v.end(move row)
+        v.end(move panel)
+    }
+    if opt_str_same(s.memory_facts.confirming_delete_fact_id, .Some(fact.id.clone())) {
+        let panel = v.open_col(memory_fact_delete_panel_key(fact.id.clone()), ui.Box { gap: 4.0 })
+        add_text_node(mut v, memory_fact_delete_prompt_key(fact.id.clone()), "Delete \"${fact.entity}\"?")
+        add_text_node(mut v, "memory-fact-delete-detail-${sanitize_key(fact.id.clone())}", "This permanently deletes the fact. Archive keeps it in history instead.")
+        if fact_delete_in_flight_for(s, fact.id.clone()) {
+            add_text_node(mut v, "memory-fact-delete-pending-${sanitize_key(fact.id.clone())}", "Deleting fact...")
+        }
+        let row = v.open_row("memory-fact-delete-actions-${sanitize_key(fact.id.clone())}", ui.Box { gap: 4.0 })
+        add_action(mut v, memory_fact_delete_cancel_key(fact.id.clone()), "Cancel", "memory-fact-delete-cancel", fact.id.clone())
+        add_action(mut v, memory_fact_delete_confirm_key(fact.id.clone()), "Delete fact", "memory-fact-delete-confirm", fact.id.clone())
+        v.end(move row)
+        v.end(move panel)
+    }
+    v.end(move card)
+}
+
+fn draw_facts_section(s: State, snapshot: anvil.contracts.MemoryInspectorSnapshot, highlighted: Option<str>, mut v: ui.View<anvil.contracts.Intent>) {
+    let active_count = count_active_facts(snapshot.facts)
+    let g = v.open_col(MEMORY_INSPECTOR_FACTS_KEY, ui.Box { gap: 4.0 })
+    add_heading(mut v, "memory-facts-heading", "Facts ($active_count)")
+    add_action(mut v, MEMORY_FACT_NEW_OPEN_KEY, if s.memory_facts.new_fact_open { "Close form" } else { "Add fact" }, MEMORY_FACT_NEW_OPEN_KEY, "")
+    if s.memory_facts.new_fact_open {
+        draw_new_fact_form(s, mut v)
+    }
+    if s.fact_error is .Some(err) {
+        add_text_node(mut v, MEMORY_FACTS_ERROR_KEY, err)
+    }
+    if snapshot.facts.len() == 0 {
+        add_text_node(mut v, "memory-facts-empty", "No temporal facts stored for this scope.")
+    } else {
+        let facts = snapshot.facts.clone()
+        for fact in facts {
+            draw_fact_card(s, fact, highlighted.clone(), mut v)
+        }
+    }
+    v.end(move g)
+}
+
+fn draw_episodes_section(s: State, snapshot: anvil.contracts.MemoryInspectorSnapshot, highlighted: Option<str>, mut v: ui.View<anvil.contracts.Intent>) {
+    let g = v.open_col(MEMORY_INSPECTOR_EPISODES_KEY, ui.Box { gap: 4.0 })
+    add_heading(mut v, "memory-episodes-heading", "Episodic summaries (${snapshot.episodes.len()})")
+    if s.memory_manage.episode_error is .Some(err) {
+        add_text_node(mut v, MEMORY_EPISODE_ERROR_KEY, err)
+    }
+    if snapshot.episodes.len() == 0 {
+        add_text_node(mut v, "memory-episodes-empty", "No episodic summaries stored yet.")
+    } else {
+        let episodes = snapshot.episodes.clone()
+        for episode in episodes {
+            let is_highlighted = opt_str_same(highlighted, .Some(episode.id.clone()))
+            let pending_delete = episode_delete_in_flight_for(s, episode.id.clone())
+            let card = v.open_col(memory_episode_key(episode.id.clone()), ui.Box { gap: 3.0 })
+            let header = v.open_row("${memory_episode_key(episode.id.clone())}-header", ui.Box { gap: 5.0, align: .Center })
+            add_text_node(mut v, "${memory_episode_key(episode.id.clone())}-date", short_date(episode.created_at))
+            if is_highlighted {
+                add_text_node(mut v, "${memory_episode_key(episode.id.clone())}-cited", "Cited")
+            }
+            add_action(mut v, episode_delete_key(episode.id.clone()), "Delete", "memory-episode-delete", episode.id.clone())
+            v.end(move header)
+            add_text_node(mut v, "${memory_episode_key(episode.id.clone())}-summary", episode.summary.clone())
+            if episode.topic_tags.len() > 0 {
+                let tags: str = ""
+                for tag in episode.topic_tags {
+                    if !tags.is_empty() {
+                        tags.push(" ")
+                    }
+                    tags.push("#")
+                    tags.push(tag.clone())
+                }
+                add_text_node(mut v, "${memory_episode_key(episode.id.clone())}-tags", tags)
+            }
+            if opt_str_same(s.memory_manage.confirming_delete_episode_id, .Some(episode.id.clone())) {
+                let panel = v.open_col(episode_delete_panel_key(episode.id.clone()), ui.Box { gap: 4.0 })
+                add_text_node(mut v, "memory-episode-delete-prompt-${sanitize_key(episode.id.clone())}", "Delete episode from ${short_date(episode.created_at)}?")
+                add_text_node(mut v, "memory-episode-delete-detail-${sanitize_key(episode.id.clone())}", "This permanently deletes the episodic summary. Historic citations stay readable but point to a missing record.")
+                if pending_delete {
+                    add_text_node(mut v, episode_delete_pending_key(episode.id.clone()), "Deleting episode...")
+                }
+                let row = v.open_row("memory-episode-delete-actions-${sanitize_key(episode.id.clone())}", ui.Box { gap: 4.0 })
+                add_action(mut v, episode_delete_cancel_key(episode.id.clone()), "Cancel", "memory-episode-delete-cancel", episode.id.clone())
+                add_action(mut v, episode_delete_confirm_key(episode.id.clone()), "Delete episode", "memory-episode-delete-confirm", episode.id.clone())
+                v.end(move row)
+                v.end(move panel)
+            }
+            v.end(move card)
+        }
+    }
+    v.end(move g)
+}
+
+fn draw_feedback_controls(s: State, turn_id: Option<str>, citation: anvil.contracts.MemoryCitation, mut v: ui.View<anvil.contracts.Intent>) {
+    let memory_id = citation.memory_id.clone()
+    let pending = memory_feedback_in_flight(s)
+    let draft_active = feedback_draft_targets(s, memory_id.clone(), turn_id.clone())
+    let recorded = recorded_feedback_verdict_for(s, memory_id.clone(), turn_id.clone())
+    let selected = if draft_active { s.memory_manage.feedback_verdict } else { recorded }
+    let group = v.open_col(feedback_group_key(turn_id.clone(), memory_id.clone()), ui.Box { gap: 2.0 })
+    add_text_node(mut v, "memory-feedback-question", "Was this memory useful on this turn?")
+    let turn_context = match turn_id.clone() {
+        .Some(id) => "Turn context: $id (sent with feedback)"
+        .None => "Turn context: none (optional; sent as null)".clone()
+    }
+    add_text_node(mut v, feedback_turn_context_key(turn_id.clone(), memory_id.clone()), turn_context)
+    let verdicts = v.open_row("memory-feedback-verdicts-${sanitize_key(memory_id.clone())}", ui.Box { gap: 4.0 })
+    for verdict in [
+        anvil.contracts.MemoryFeedbackVerdict.Helpful,
+        anvil.contracts.MemoryFeedbackVerdict.Unhelpful,
+        anvil.contracts.MemoryFeedbackVerdict.Wrong,
+        anvil.contracts.MemoryFeedbackVerdict.Creepy,
+    ] {
+        let is_selected = match selected {
+            .Some(current) => current == verdict
+            .None => false
+        }
+        let label = if is_selected { "[x] ${verdict_label(verdict)}" } else { verdict_label(verdict) }
+        let key = feedback_verdict_key(turn_id.clone(), memory_id.clone(), verdict)
+        v.button(key.clone(), label, ui_activate(key, ""))
+        if is_selected {
+            v.describe(ui.SELECTED, "Selected")
+        }
+    }
+    v.end(move verdicts)
+    if recorded is .Some(verdict) {
+        add_text_node(mut v, feedback_saved_key(turn_id.clone(), memory_id.clone()), "Saved feedback: ${verdict_label(verdict)}")
+    }
+    if draft_active {
+        v.field(feedback_note_key(turn_id.clone(), memory_id.clone()), "Feedback note", s.memory_manage.feedback_note, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .Memory, control: "memory-feedback-note", value: move value }
+        })
+        let submit_key = feedback_submit_key(turn_id.clone(), memory_id.clone())
+        add_action(mut v, "memory-feedback-submit-button-${sanitize_key(memory_id.clone())}", "Save feedback", FEEDBACK_SUBMIT_CONTROL, "")
+        let _ = submit_key
+        if pending {
+            add_text_node(mut v, feedback_pending_key(turn_id.clone(), memory_id.clone()), "Saving feedback...")
+        }
+        if s.memory_manage.feedback_error is .Some(err) {
+            add_text_node(mut v, feedback_error_key(turn_id.clone(), memory_id.clone()), err)
+        }
+    }
+    v.end(move group)
+}
+
+fn draw_turn_section(s: State, frame: anvil.contracts.FrameContext, highlighted: Option<str>, mut v: ui.View<anvil.contracts.Intent>) {
+    let (turn_id, citations, is_latest) = selected_turn_citations(s, frame)
+    let title = if is_latest { "Applied on latest turn" } else { "Applied on selected turn" }
+    let g = v.open_col(MEMORY_INSPECTOR_TURN_KEY, ui.Box { gap: 4.0 })
+    add_heading(mut v, "memory-turn-heading", title)
+    if citations.len() == 0 {
+        add_text_node(mut v, MEMORY_INSPECTOR_TURN_EMPTY_KEY, "No personal memories were injected on this turn.")
+    } else {
+        let prefix = match turn_id.clone() {
+            .Some(id) => sanitize_key(id)
+            .None => "turn".clone()
+        }
+        for i in 0u64..citations.len() {
+            let citation = citations[i].clone()
+            let cited = opt_str_same(highlighted, .Some(citation.memory_id.clone()))
+            let key = "memory-turn-citation-$prefix-$i"
+            let card = v.open_col(key.clone(), ui.Box { gap: 3.0 })
+            let header = v.open_row("$key-header", ui.Box { gap: 5.0, align: .Center })
+            add_text_node(mut v, "$key-bucket", bucket_label(citation.bucket))
+            add_text_node(mut v, "$key-confidence", "${confidence_text(citation.confidence)} confidence")
+            v.end(move header)
+            add_text_node(mut v, "$key-summary", citation.summary.clone())
+            if cited {
+                add_text_node(mut v, "$key-cited", "Cited")
+            }
+            draw_feedback_controls(s, turn_id.clone(), citation, mut v)
+            v.end(move card)
+        }
+    }
+    v.end(move g)
+}
+
+fn draw_inspector(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let panel = v.open_col(MEMORY_INSPECTOR_PANEL_KEY, ui.Box { gap: 6.0 })
+    let header = v.open_row("memory-inspector-header", ui.Box { gap: 6.0, align: .Center })
+    add_heading(mut v, "memory-inspector-title", "Memory inspector")
+    add_action(mut v, MEMORY_INSPECTOR_CLOSE_KEY, "Close", MEMORY_INSPECTOR_CLOSE_KEY, "")
+    add_action(mut v, MEMORY_INSPECTOR_REFRESH_KEY, "Refresh", MEMORY_INSPECTOR_REFRESH_KEY, "")
+    v.end(move header)
+    add_text_node(mut v, MEMORY_INSPECTOR_SCOPE_KEY, "Scope: ${scope_label(s)}")
+    let snapshot = memory_snapshot_for_scope(s)
+    let status = memory_status_for_scope(s)
+    let saved_label = match snapshot.clone() {
+        .Some(snap) => {
+            let active = count_active_facts(snap.facts.clone())
+            "Saved facts: $active"
+        }
+        .None => "Saved facts: -".clone()
+    }
+    add_text_node(mut v, MEMORY_INSPECTOR_SAVED_COUNT_KEY, saved_label)
+    add_text_node(mut v, "memory-inspector-intro", "Personal memory you control. Change whether this chat reads or saves memory from the Memory control in the header.")
+    match status.clone() {
+        .Loading => {
+            let message = if snapshot.is_some() { "Refreshing memory..." } else { "Loading memory..." }
+            add_text_node(mut v, MEMORY_INSPECTOR_LOADING_KEY, message)
+        }
+        .Failed(message) => {
+            add_text_node(mut v, MEMORY_INSPECTOR_ERROR_KEY, "Could not load memory: $message")
+            add_action(mut v, MEMORY_INSPECTOR_RETRY_KEY, "Retry", MEMORY_INSPECTOR_RETRY_KEY, "")
+        }
+        .Idle | .Ready => {}
+    }
+    if snapshot.clone() is .Some(snap_view) {
+        let snap = snap_view.clone()
+        let highlighted = s.inspector_highlighted_memory.clone()
+        if snap.facts.len() == 0 && snap.episodes.len() == 0 && profile_is_empty(snap.profile.clone()) {
+            add_text_node(mut v, MEMORY_INSPECTOR_EMPTY_KEY, "No personal memory saved for this scope yet.")
+        }
+        if highlighted is .Some(memory_id) {
+            if !snapshot_has_record(snap.clone(), memory_id.clone()) {
+                add_text_node(mut v, MEMORY_INSPECTOR_MISSING_KEY, "Cited memory \"$memory_id\" is not present in this scope.")
+            }
+        }
+        // Profile section.
+        let profile_highlighted = match highlighted {
+            .Some(id) => id.starts_with("profile:")
+            .None => false
+        }
+        let profile_panel = v.open_col(MEMORY_INSPECTOR_PROFILE_KEY, ui.Box { gap: 3.0 })
+        let profile_header = v.open_row("memory-profile-heading-row", ui.Box { gap: 5.0, align: .Center })
+        add_heading(mut v, "memory-profile-heading", "Profile")
+        if profile_highlighted {
+            add_text_node(mut v, "memory-profile-cited", "Cited")
+        }
+        v.end(move profile_header)
+        add_text_node(mut v, "memory-profile-instructions", instructions_summary_text(snap.profile.clone()))
+        add_text_node(mut v, "memory-profile-expertise", expertise_summary_text(snap.profile.clone()))
+        add_text_node(mut v, "memory-profile-style", style_summary_text(snap.profile.clone()))
+        draw_profile_editor(s, mut v)
+        v.end(move profile_panel)
+        draw_facts_section(s, snap.clone(), highlighted.clone(), mut v)
+        draw_episodes_section(s, snap.clone(), highlighted.clone(), mut v)
+        draw_turn_section(s, frame, highlighted, mut v)
+    } else if status is .Idle {
+        add_text_node(mut v, "memory-inspector-idle", "Memory has not been loaded for this scope yet.")
+    }
+    v.end(move panel)
+}
+
+fn draw_citation_pills(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let .Some(thread_id) = frame.scope.thread_id else { return }
+    for entry in s.turn_citations {
+        if entry.thread_id == thread_id && entry.citations.len() > 0 {
+            let group_key = turn_citations_group_key(entry.thread_id.clone(), entry.turn_id.clone())
+            let g = v.open_col(group_key.clone(), ui.Box { gap: 3.0 })
+            add_text_node(mut v, "${group_key}-label", "Memory applied:")
+            let row = v.open_row("${group_key}-pills", ui.Box { gap: 4.0 })
+            for i in 0u64..entry.citations.len() {
+                let citation = entry.citations[i].clone()
+                let key = turn_citation_pill_key(entry.thread_id.clone(), entry.turn_id.clone(), i)
+                let label = "${bucket_label(citation.bucket)}: ${citation.summary}"
+                v.button(key.clone(), label, ui_activate(key, ""))
+            }
+            v.end(move row)
+            v.end(move g)
+        }
+    }
+}
+
+fn draw_inspector_trigger(s: State, mut v: ui.View<anvil.contracts.Intent>) {
+    let row = v.open_row("memory-inspector-trigger-row", ui.Box { gap: 6.0, align: .Center })
+    let count_opt = active_memory_count(s)
+    let trigger_label = match count_opt {
+        .Some(count) => "Open memory inspector: $count saved facts"
+        .None => "Open memory inspector".clone()
+    }
+    add_action(mut v, MEMORY_INSPECTOR_TRIGGER_KEY, trigger_label, "memory-inspector-open", "")
+    let badge = match count_opt {
+        .Some(count) => "Memory - $count"
+        .None => "Memory".clone()
+    }
+    add_text_node(mut v, "memory-inspector-trigger-label", badge)
+    v.end(move row)
+}
+
+// ---------------------------------------------------------------------------
+// Public view
+// ---------------------------------------------------------------------------
+
+fn view_body(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    if s.inspector_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ui_activate("memory-inspector-escape", ""))
+    } else if s.memory_mode_menu_open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, ui_activate("memory-mode-escape", ""))
+    }
+    draw_mode_control(s, frame, mut v)
+    draw_projects(s, frame, mut v)
+    draw_inspector_trigger(s, mut v)
+    draw_citation_pills(s, frame, mut v)
+    if s.inspector_open {
+        draw_inspector(s, frame, mut v)
+    }
+}
+
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let theme = if frame.dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let root_style = v.style(ui.Style {
+        pad: ui.Insets.all(8.0)
+        bg: .Some(theme.bg)
+        color: .Some(theme.text)
+    })
+    let body_style = v.style(ui.Style {
+        pad: ui.Insets.all(4.0)
+    })
+    let root = v.open_col(MEMORY_ROOT_KEY, ui.Box { h: ui.Sizing.Fill, style: root_style })
+    let scroll = v.open_scroll("memory-body", ui.Box { h: ui.Sizing.Fill, style: body_style })
+    view_body(s, frame, mut v)
+    v.end(move scroll)
+    v.end(move root)
+}

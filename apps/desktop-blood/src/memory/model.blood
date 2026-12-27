@@ -1,0 +1,1024 @@
+namespace anvil.memory
+
+// Memory lane (behavioral IDs 06.01-06.05): projects and thread membership,
+// thread memory mode, memory inspector and citations, profile and temporal
+// facts, episodic summaries and memory feedback. Owner: memory lane.
+//
+// This file holds the lane-local data model, constants, pure validation and
+// formatting helpers. Dispatch lives in logic.blood and rendering in ui.blood.
+
+// ---------------------------------------------------------------------------
+// Stable node/control keys (same family as the reference desktop client)
+// ---------------------------------------------------------------------------
+
+pub const MEMORY_ROOT_KEY: str = "memory-root"
+pub const MEMORY_MODE_TRIGGER_KEY: str = "memory-mode-trigger"
+pub const MEMORY_MODE_MENU_KEY: str = "memory-mode-menu"
+pub const MEMORY_MODE_NOTE_KEY: str = "memory-mode-note"
+pub const MEMORY_MODE_STATUS_KEY: str = "memory-mode-status"
+pub const MEMORY_MODE_ERROR_KEY: str = "memory-mode-error"
+pub const MEMORY_INSPECTOR_TRIGGER_KEY: str = "memory-inspector-trigger"
+pub const MEMORY_INSPECTOR_PANEL_KEY: str = "memory-inspector"
+pub const MEMORY_INSPECTOR_CLOSE_KEY: str = "memory-inspector-close"
+pub const MEMORY_INSPECTOR_REFRESH_KEY: str = "memory-inspector-refresh"
+pub const MEMORY_INSPECTOR_RETRY_KEY: str = "memory-inspector-retry"
+pub const MEMORY_INSPECTOR_LOADING_KEY: str = "memory-inspector-loading"
+pub const MEMORY_INSPECTOR_ERROR_KEY: str = "memory-inspector-error"
+pub const MEMORY_INSPECTOR_EMPTY_KEY: str = "memory-inspector-empty"
+pub const MEMORY_INSPECTOR_MISSING_KEY: str = "memory-inspector-missing"
+pub const MEMORY_INSPECTOR_SCOPE_KEY: str = "memory-inspector-scope"
+pub const MEMORY_INSPECTOR_SAVED_COUNT_KEY: str = "memory-inspector-saved-count"
+pub const MEMORY_INSPECTOR_FACTS_KEY: str = "memory-inspector-facts"
+pub const MEMORY_INSPECTOR_PROFILE_KEY: str = "memory-inspector-profile"
+pub const MEMORY_INSPECTOR_EPISODES_KEY: str = "memory-inspector-episodes"
+pub const MEMORY_INSPECTOR_TURN_KEY: str = "memory-inspector-turn"
+pub const MEMORY_INSPECTOR_TURN_EMPTY_KEY: str = "memory-inspector-turn-empty"
+
+pub const PROJECT_NEW_OPEN_KEY: str = "project-new-open"
+pub const PROJECT_CREATE_PANEL_KEY: str = "project-create-panel"
+pub const PROJECT_CREATE_NAME_KEY: str = "project-create-name"
+pub const PROJECT_CREATE_DESCRIPTION_KEY: str = "project-create-description"
+pub const PROJECT_CREATE_INSTRUCTIONS_KEY: str = "project-create-instructions"
+pub const PROJECT_CREATE_SAVE_KEY: str = "project-create-save"
+pub const PROJECT_CREATE_CANCEL_KEY: str = "project-create-cancel"
+pub const PROJECT_ERROR_KEY: str = "project-error"
+pub const PROJECT_PENDING_KEY: str = "project-pending"
+
+pub const MEMORY_PROFILE_OPEN_KEY: str = "memory-profile-edit-open"
+pub const MEMORY_PROFILE_CANCEL_KEY: str = "memory-profile-edit-cancel"
+pub const MEMORY_PROFILE_SAVE_KEY: str = "memory-profile-save"
+pub const MEMORY_PROFILE_ERROR_KEY: str = "memory-profile-error"
+pub const MEMORY_PROFILE_PENDING_KEY: str = "memory-profile-pending"
+pub const MEMORY_PROFILE_INSTRUCTIONS_KEY: str = "memory-profile-instructions-input"
+pub const MEMORY_PROFILE_TONE_KEY: str = "memory-profile-tone"
+pub const MEMORY_PROFILE_CODE_FIRST_KEY: str = "memory-profile-code-first"
+pub const MEMORY_PROFILE_NEW_DOMAIN_KEY: str = "memory-profile-new-domain"
+pub const MEMORY_PROFILE_ADD_DOMAIN_KEY: str = "memory-profile-add-domain"
+
+pub const MEMORY_FACT_NEW_OPEN_KEY: str = "memory-fact-new-open"
+pub const MEMORY_FACT_NEW_PANEL_KEY: str = "memory-fact-new-panel"
+pub const MEMORY_FACT_NEW_ENTITY_KEY: str = "memory-fact-new-entity"
+pub const MEMORY_FACT_NEW_STATEMENT_KEY: str = "memory-fact-new-statement"
+pub const MEMORY_FACT_NEW_SCOPE_KEY: str = "memory-fact-new-scope"
+pub const MEMORY_FACT_NEW_PIN_KEY: str = "memory-fact-new-pin"
+pub const MEMORY_FACT_NEW_SAVE_KEY: str = "memory-fact-new-save"
+pub const MEMORY_FACT_NEW_CANCEL_KEY: str = "memory-fact-new-cancel"
+pub const MEMORY_FACT_NEW_PENDING_KEY: str = "memory-fact-new-pending"
+pub const MEMORY_FACTS_ERROR_KEY: str = "memory-facts-error"
+pub const MEMORY_FACT_EDIT_INPUT_KEY: str = "memory-fact-edit-input"
+pub const MEMORY_EPISODE_ERROR_KEY: str = "memory-episode-error"
+
+pub const FEEDBACK_NOTE_CONTROL: str = "memory-feedback-note"
+pub const FEEDBACK_SUBMIT_CONTROL: str = "memory-feedback-submit"
+
+// Operation names carried in RequestKey.operation for the lead's adapters.
+pub const OP_PROJECTS_LIST: str = "projects.list"
+pub const OP_PROJECT_CREATE: str = "projects.create"
+pub const OP_PROJECT_UPDATE: str = "projects.update"
+pub const OP_PROJECT_DELETE: str = "projects.delete"
+pub const OP_THREADS_LIST: str = "threads.list"
+pub const OP_THREAD_PROJECT: str = "thread.project"
+pub const OP_THREAD_MEMORY_MODE: str = "thread.memory_mode"
+pub const OP_MEMORY_READ: str = "memory.read"
+pub const OP_MEMORY_REFRESH: str = "memory.refresh"
+pub const OP_PROFILE_UPDATE: str = "memory.profile"
+pub const OP_FACT_CREATE: str = "memory.fact.create"
+pub const OP_FACT_UPDATE: str = "memory.fact.update"
+pub const OP_FACT_DELETE: str = "memory.fact.delete"
+pub const OP_EPISODE_DELETE: str = "memory.episode.delete"
+pub const OP_FEEDBACK_SUBMIT: str = "memory.feedback"
+pub const OP_PROJECTS_REFRESH: str = "projects.refresh_threads"
+pub const OP_SELECTED_SNAPSHOT: str = "projects.refresh_snapshot"
+
+// Cross-lane routing controls requested from the lead/composer/shell.
+pub const ROUTE_SHELL_PROJECT_FILTER: str = "project-filter"
+pub const ROUTE_COMPOSER_DRAFT_INCOGNITO_ON: str = "draft-incognito-on"
+pub const ROUTE_COMPOSER_DRAFT_INCOGNITO_OFF: str = "draft-incognito-off"
+pub const ROUTE_COMPOSER_DRAFT_RETIRE_PROJECT: str = "draft-retire-project"
+
+// ---------------------------------------------------------------------------
+// Pure key helpers
+// ---------------------------------------------------------------------------
+
+pub fn sanitize_key(value: str) -> str {
+    let out: str = ""
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        let is_alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if is_alnum {
+            out.push(std.text.from_scalar(b.to_u32()))
+        } else if !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    out.trim_matches("-")
+}
+
+pub fn memory_scope_key(project_id: Option<str>) -> str {
+    match project_id {
+        .Some(id) => "project:$id"
+        .None => "global".clone()
+    }
+}
+
+pub fn turn_citations_group_key(thread_id: str, turn_id: str) -> str {
+    "memory-citations-${sanitize_key(thread_id)}-${sanitize_key(turn_id)}"
+}
+
+pub fn turn_citation_pill_key(thread_id: str, turn_id: str, index: u64) -> str {
+    "${turn_citations_group_key(thread_id, turn_id)}-pill-$index"
+}
+
+pub fn memory_fact_key(fact_id: str) -> str {
+    "memory-fact-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_episode_key(episode_id: str) -> str {
+    "memory-episode-${sanitize_key(episode_id)}"
+}
+
+pub fn episode_delete_key(episode_id: str) -> str {
+    "memory-episode-delete-${sanitize_key(episode_id)}"
+}
+
+pub fn episode_delete_panel_key(episode_id: str) -> str {
+    "memory-episode-delete-panel-${sanitize_key(episode_id)}"
+}
+
+pub fn episode_delete_confirm_key(episode_id: str) -> str {
+    "memory-episode-delete-confirm-${sanitize_key(episode_id)}"
+}
+
+pub fn episode_delete_cancel_key(episode_id: str) -> str {
+    "memory-episode-delete-cancel-${sanitize_key(episode_id)}"
+}
+
+pub fn episode_delete_pending_key(episode_id: str) -> str {
+    "memory-episode-delete-pending-${sanitize_key(episode_id)}"
+}
+
+fn feedback_context_key(turn_id: Option<str>, memory_id: str) -> str {
+    let turn_key: str = "no-turn"
+    if turn_id is .Some(id) {
+        if !id.trim().is_empty() {
+            turn_key = sanitize_key(id)
+        }
+    }
+    "memory-feedback-${sanitize_key(memory_id)}-$turn_key"
+}
+
+pub fn feedback_group_key(turn_id: Option<str>, memory_id: str) -> str {
+    "${feedback_context_key(turn_id, memory_id)}-group"
+}
+
+pub fn feedback_verdict_key(turn_id: Option<str>, memory_id: str, verdict: anvil.contracts.MemoryFeedbackVerdict) -> str {
+    "${feedback_context_key(turn_id, memory_id)}-verdict-${verdict_wire(verdict)}"
+}
+
+pub fn feedback_note_key(turn_id: Option<str>, memory_id: str) -> str {
+    "${feedback_context_key(turn_id, memory_id)}-note"
+}
+
+pub fn feedback_submit_key(turn_id: Option<str>, memory_id: str) -> str {
+    "${feedback_context_key(turn_id, memory_id)}-submit"
+}
+
+pub fn feedback_error_key(turn_id: Option<str>, memory_id: str) -> str {
+    "${feedback_context_key(turn_id, memory_id)}-error"
+}
+
+pub fn feedback_saved_key(turn_id: Option<str>, memory_id: str) -> str {
+    "${feedback_context_key(turn_id, memory_id)}-saved"
+}
+
+pub fn feedback_turn_context_key(turn_id: Option<str>, memory_id: str) -> str {
+    "${feedback_context_key(turn_id, memory_id)}-turn-context"
+}
+
+pub fn feedback_pending_key(turn_id: Option<str>, memory_id: str) -> str {
+    "${feedback_context_key(turn_id, memory_id)}-pending"
+}
+
+pub fn project_edit_open_key(project_id: str) -> str {
+    "project-edit-open-$project_id"
+}
+
+pub fn project_edit_panel_key(project_id: str) -> str {
+    "project-edit-panel-$project_id"
+}
+
+pub fn project_delete_open_key(project_id: str) -> str {
+    "project-delete-open-$project_id"
+}
+
+pub fn project_delete_panel_key(project_id: str) -> str {
+    "project-delete-panel-$project_id"
+}
+
+pub fn project_delete_prompt_key(project_id: str) -> str {
+    "project-delete-prompt-$project_id"
+}
+
+pub fn project_delete_confirm_key(project_id: str) -> str {
+    "project-delete-confirm-$project_id"
+}
+
+pub fn project_delete_cancel_key(project_id: str) -> str {
+    "project-delete-cancel-$project_id"
+}
+
+pub fn thread_project_open_key(thread_id: str) -> str {
+    "thread-project-open-$thread_id"
+}
+
+pub fn thread_project_panel_key(thread_id: str) -> str {
+    "thread-project-panel-$thread_id"
+}
+
+pub fn thread_project_option_key(thread_id: str, project_id: Option<str>) -> str {
+    match project_id {
+        .Some(id) => "thread-project-option-$thread_id-$id"
+        .None => "thread-project-option-$thread_id-none"
+    }
+}
+
+pub fn thread_project_cancel_key(thread_id: str) -> str {
+    "thread-project-cancel-$thread_id"
+}
+
+pub fn memory_mode_option_key(mode: anvil.contracts.ThreadMemoryMode) -> str {
+    "memory-mode-option-${mode_wire(mode)}"
+}
+
+pub fn memory_profile_conciseness_key(value: anvil.contracts.Conciseness) -> str {
+    let wire = match value {
+        .Terse => "terse"
+        .Balanced => "balanced"
+        .Detailed => "detailed"
+    }
+    "memory-profile-conciseness-$wire"
+}
+
+pub fn memory_profile_units_key(value: anvil.contracts.UnitSystem) -> str {
+    let wire = match value {
+        .Auto => "auto"
+        .Metric => "metric"
+        .Imperial => "imperial"
+    }
+    "memory-profile-units-$wire"
+}
+
+pub fn memory_profile_level_key(value: anvil.contracts.ExpertiseLevel) -> str {
+    "memory-profile-level-${expertise_wire(value)}"
+}
+
+pub fn memory_profile_expertise_chip_key(domain: str) -> str {
+    "memory-profile-expertise-chip-${sanitize_key(domain)}"
+}
+
+pub fn memory_profile_remove_domain_key(domain: str) -> str {
+    "memory-profile-remove-${sanitize_key(domain)}"
+}
+
+pub fn memory_fact_new_bucket_key(bucket: anvil.contracts.FactBucket) -> str {
+    let wire = match bucket {
+        .SavedMemory => "saved"
+        .GeneralMemory => "general"
+    }
+    "memory-fact-new-bucket-$wire"
+}
+
+pub fn memory_fact_pin_key(fact_id: str) -> str {
+    "memory-fact-pin-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_edit_key(fact_id: str) -> str {
+    "memory-fact-edit-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_edit_panel_key(fact_id: str) -> str {
+    "memory-fact-edit-panel-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_edit_save_key(fact_id: str) -> str {
+    "memory-fact-edit-save-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_edit_cancel_key(fact_id: str) -> str {
+    "memory-fact-edit-cancel-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_archive_key(fact_id: str) -> str {
+    "memory-fact-archive-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_delete_key(fact_id: str) -> str {
+    "memory-fact-delete-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_delete_panel_key(fact_id: str) -> str {
+    "memory-fact-delete-panel-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_delete_prompt_key(fact_id: str) -> str {
+    "memory-fact-delete-prompt-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_delete_confirm_key(fact_id: str) -> str {
+    "memory-fact-delete-confirm-${sanitize_key(fact_id)}"
+}
+
+pub fn memory_fact_delete_cancel_key(fact_id: str) -> str {
+    "memory-fact-delete-cancel-${sanitize_key(fact_id)}"
+}
+
+// ---------------------------------------------------------------------------
+// Labels and wire spellings
+// ---------------------------------------------------------------------------
+
+pub fn mode_wire(mode: anvil.contracts.ThreadMemoryMode) -> str {
+    match mode {
+        .Full => "full"
+        .ReadOnly => "read_only"
+        .Incognito => "incognito"
+    }
+}
+
+pub fn mode_label(mode: anvil.contracts.ThreadMemoryMode) -> str {
+    match mode {
+        .Full => "Memory on"
+        .ReadOnly => "Read-only"
+        .Incognito => "Incognito"
+    }
+}
+
+pub fn mode_description(mode: anvil.contracts.ThreadMemoryMode) -> str {
+    match mode {
+        .Full => "Uses relevant memories here and learns updates from this chat."
+        .ReadOnly => "Uses existing memory, but never saves anything new."
+        .Incognito => "No personal memory is read or saved. Incognito drafts stay in memory only and any saved copy is removed; server chat history is separate."
+    }
+}
+
+pub fn mode_from_wire(value: str) -> Option<anvil.contracts.ThreadMemoryMode> {
+    if value == "full" {
+        return .Some(.Full)
+    }
+    if value == "read_only" {
+        return .Some(.ReadOnly)
+    }
+    if value == "incognito" {
+        return .Some(.Incognito)
+    }
+    .None
+}
+
+pub fn bucket_label(bucket: anvil.contracts.MemoryBucket) -> str {
+    match bucket {
+        .SavedMemory => "Saved"
+        .GeneralMemory => "Memory"
+        .PastConversation => "Past chat"
+        .CustomInstructions => "Profile"
+    }
+}
+
+pub fn bucket_wire(bucket: anvil.contracts.MemoryBucket) -> str {
+    match bucket {
+        .SavedMemory => "SAVED_MEMORY"
+        .GeneralMemory => "GENERAL_MEMORY"
+        .PastConversation => "PAST_CONVERSATION"
+        .CustomInstructions => "CUSTOM_INSTRUCTIONS"
+    }
+}
+
+pub fn fact_bucket_label(bucket: anvil.contracts.FactBucket) -> str {
+    match bucket {
+        .SavedMemory => "Saved"
+        .GeneralMemory => "General"
+    }
+}
+
+pub fn fact_bucket_wire(bucket: anvil.contracts.FactBucket) -> str {
+    match bucket {
+        .SavedMemory => "SAVED_MEMORY"
+        .GeneralMemory => "GENERAL_MEMORY"
+    }
+}
+
+pub fn verdict_label(verdict: anvil.contracts.MemoryFeedbackVerdict) -> str {
+    match verdict {
+        .Helpful => "Helpful"
+        .Unhelpful => "Unhelpful"
+        .Wrong => "Wrong"
+        .Creepy => "Creepy"
+    }
+}
+
+pub fn verdict_wire(verdict: anvil.contracts.MemoryFeedbackVerdict) -> str {
+    match verdict {
+        .Helpful => "helpful"
+        .Unhelpful => "unhelpful"
+        .Wrong => "wrong"
+        .Creepy => "creepy"
+    }
+}
+
+pub fn conciseness_label(value: anvil.contracts.Conciseness) -> str {
+    match value {
+        .Terse => "Terse"
+        .Balanced => "Balanced"
+        .Detailed => "Detailed"
+    }
+}
+
+pub fn conciseness_wire_lower(value: anvil.contracts.Conciseness) -> str {
+    match value {
+        .Terse => "terse"
+        .Balanced => "balanced"
+        .Detailed => "detailed"
+    }
+}
+
+pub fn units_label(value: anvil.contracts.UnitSystem) -> str {
+    match value {
+        .Auto => "Auto"
+        .Metric => "Metric"
+        .Imperial => "Imperial"
+    }
+}
+
+pub fn units_wire_lower(value: anvil.contracts.UnitSystem) -> str {
+    match value {
+        .Auto => "auto"
+        .Metric => "metric"
+        .Imperial => "imperial"
+    }
+}
+
+pub fn expertise_label(value: anvil.contracts.ExpertiseLevel) -> str {
+    match value {
+        .Beginner => "Beginner"
+        .Intermediate => "Intermediate"
+        .Expert => "Expert"
+    }
+}
+
+pub fn expertise_wire(value: anvil.contracts.ExpertiseLevel) -> str {
+    match value {
+        .Beginner => "beginner"
+        .Intermediate => "intermediate"
+        .Expert => "expert"
+    }
+}
+
+pub fn snapshot_contains_memory(snapshot: anvil.contracts.MemoryInspectorSnapshot, memory_id: str) -> bool {
+    if memory_id.starts_with("profile:") {
+        return true
+    }
+    if index_of_fact(snapshot.facts, memory_id).is_some() {
+        return true
+    }
+    index_of_episode(snapshot.episodes, memory_id).is_some()
+}
+
+pub fn short_date(iso: str) -> str {
+    if iso.len() >= 10 {
+        if iso.is_char_boundary(10) {
+            let head: view str = iso[0..10]
+            return head.to_owned()
+        }
+    }
+    iso.clone()
+}
+
+pub fn fault_message(f: anvil.contracts.Fault) -> str {
+    f.message.clone()
+}
+
+// ---------------------------------------------------------------------------
+// Pure validation and normalization
+// ---------------------------------------------------------------------------
+
+pub fn normalize_project_name(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("Project name must not be empty.")
+    }
+    if std.text.char_count(trimmed) > 120 {
+        return .Err("Project name must be 120 characters or fewer.")
+    }
+    .Ok(trimmed.clone())
+}
+
+pub fn normalize_project_description(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if std.text.char_count(trimmed) > 1000 {
+        return .Err("Description must be 1000 characters or fewer.")
+    }
+    .Ok(trimmed.clone())
+}
+
+pub fn normalize_project_instructions(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim()
+    if std.text.char_count(trimmed) > 4000 {
+        return .Err("Custom instructions must be 4000 characters or fewer.")
+    }
+    .Ok(trimmed.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Lane-local UI models
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum LoadPhase {
+    Idle
+    Loading
+    Ready
+    Failed(str)
+}
+
+pub struct ProjectEditor {
+    // None creates a new project; .Some(id) edits an existing project.
+    pub project_id: Option<str> = .None
+    pub name: str = ""
+    pub description: str = ""
+    pub custom_instructions: str = ""
+    pub confirming_delete: bool = false
+}
+
+pub struct ThreadProjectError {
+    pub thread_id: str = ""
+    pub message: str = ""
+}
+
+pub struct ModeEntry {
+    pub key: str = ""
+    pub mode: anvil.contracts.ThreadMemoryMode = .Full
+}
+
+pub struct ModeError {
+    pub thread_id: str = ""
+    pub message: str = ""
+}
+
+pub struct PendingProjectCreate {
+    pub request_id: u64 = 0
+}
+
+pub struct PendingProjectUpdate {
+    pub request_id: u64 = 0
+    pub project_id: str = ""
+}
+
+pub struct PendingProjectDelete {
+    pub request_id: u64 = 0
+    pub project_id: str = ""
+}
+
+pub struct PendingThreadProject {
+    pub request_id: u64 = 0
+    pub thread_id: str = ""
+    pub project_id: Option<str> = .None
+}
+
+pub struct PendingMemoryMode {
+    pub request_id: u64 = 0
+    pub thread_id: str = ""
+    pub mode: anvil.contracts.ThreadMemoryMode = .Full
+    pub order: u64 = 0
+}
+
+pub struct QueuedMode {
+    pub thread_id: str = ""
+    pub mode: anvil.contracts.ThreadMemoryMode = .Full
+}
+
+pub struct PendingMemorySnapshot {
+    pub request_id: u64 = 0
+    pub scope_key: str = ""
+    pub generation: u64 = 0
+}
+
+pub struct TurnCitationsEntry {
+    pub thread_id: str = ""
+    pub turn_id: str = ""
+    pub citations: Vec<anvil.contracts.MemoryCitation> = []
+}
+
+pub struct ExpertiseEntry {
+    pub domain: str = ""
+    pub level: anvil.contracts.ExpertiseLevel = .Intermediate
+}
+
+pub struct ProfileValues {
+    pub custom_instructions: str = ""
+    pub expertise: Vec<ExpertiseEntry> = []
+    pub conciseness: anvil.contracts.Conciseness = .Balanced
+    pub code_first: bool = false
+    pub tone: str = ""
+    pub units: anvil.contracts.UnitSystem = .Auto
+}
+
+pub struct ProfileDraft {
+    pub custom_instructions: str = ""
+    pub tone: str = ""
+    pub conciseness: anvil.contracts.Conciseness = .Balanced
+    pub code_first: bool = false
+    pub units: anvil.contracts.UnitSystem = .Auto
+    pub expertise: Vec<ExpertiseEntry> = []
+    pub new_domain: str = ""
+    pub new_level: anvil.contracts.ExpertiseLevel = .Intermediate
+}
+
+pub struct FactsUi {
+    pub scope_key: Option<str> = .None
+    pub profile: ProfileDraft = ProfileDraft {}
+    pub profile_baseline: Option<ProfileValues> = .None
+    pub profile_editing: bool = false
+    pub new_fact_open: bool = false
+    pub new_entity: str = ""
+    pub new_statement: str = ""
+    pub new_bucket: anvil.contracts.FactBucket = .SavedMemory
+    pub new_pinned: bool = true
+    pub editing_fact_id: Option<str> = .None
+    pub editing_statement: str = ""
+    pub confirming_delete_fact_id: Option<str> = .None
+}
+
+pub struct PendingProfileUpdate {
+    pub request_id: u64 = 0
+    pub scope_key: str = ""
+    pub submitted: ProfileValues = ProfileValues {}
+}
+
+pub struct PendingFactCreate {
+    pub request_id: u64 = 0
+    pub scope_key: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum FactUpdateKind { Statement, Pinned, Archived }
+
+pub struct PendingFactUpdate {
+    pub request_id: u64 = 0
+    pub scope_key: str = ""
+    pub fact_id: str = ""
+    pub kind: FactUpdateKind = .Statement
+}
+
+pub struct PendingFactDelete {
+    pub request_id: u64 = 0
+    pub scope_key: str = ""
+    pub fact_id: str = ""
+}
+
+pub struct FeedbackTarget {
+    pub scope_key: str = ""
+    pub memory_id: str = ""
+    pub turn_id: Option<str> = .None
+}
+
+pub struct PendingEpisodeDelete {
+    pub request_id: u64 = 0
+    pub scope_key: str = ""
+    pub episode_id: str = ""
+}
+
+pub struct PendingFeedback {
+    pub request_id: u64 = 0
+    pub scope_key: str = ""
+    pub memory_id: str = ""
+    pub turn_id: Option<str> = .None
+    pub verdict: anvil.contracts.MemoryFeedbackVerdict = .Helpful
+}
+
+pub struct ManageUi {
+    pub confirming_delete_episode_id: Option<str> = .None
+    pub episode_error: Option<str> = .None
+    pub feedback_target: Option<FeedbackTarget> = .None
+    pub feedback_verdict: Option<anvil.contracts.MemoryFeedbackVerdict> = .None
+    pub feedback_note: str = ""
+    pub feedback_error: Option<str> = .None
+}
+
+pub struct State {
+    // Last external scope observed from FrameContext.
+    pub frame_server: str = ""
+    pub frame_generation: u64 = 0
+    pub frame_project: Option<str> = .None
+    pub frame_thread: Option<str> = .None
+    pub frame_private: bool = false
+    // Effective project selected for memory scopes (adopts external changes).
+    pub effective_project: Option<str> = .None
+    pub request_seq: u64 = 0
+    pub order_seq: u64 = 0
+
+    // 06.01 projects and thread membership.
+    pub projects: Vec<anvil.contracts.Project> = []
+    pub projects_loaded: bool = false
+    pub projects_status: LoadPhase = .Idle
+    pub project_editor: Option<ProjectEditor> = .None
+    pub project_error: Option<str> = .None
+    pub pending_project_creates: Vec<PendingProjectCreate> = []
+    pub pending_project_updates: Vec<PendingProjectUpdate> = []
+    pub pending_project_deletes: Vec<PendingProjectDelete> = []
+    pub threads: Vec<anvil.contracts.ThreadSummary> = []
+    pub threads_status: LoadPhase = .Idle
+    pub thread_project_menu: Option<str> = .None
+    pub pending_thread_projects: Vec<PendingThreadProject> = []
+    pub thread_errors: Vec<ThreadProjectError> = []
+    pub stored_snapshot: Option<anvil.contracts.ThreadSnapshot> = .None
+    pub reconcile_threads_requested: bool = false
+
+    // 06.02 memory mode.
+    pub memory_mode_menu_open: bool = false
+    pub thread_memory_modes: Vec<ModeEntry> = []
+    pub new_chat_modes: Vec<ModeEntry> = []
+    pub pending_memory_modes: Vec<PendingMemoryMode> = []
+    pub queued_memory_modes: Vec<QueuedMode> = []
+    pub memory_mode_errors: Vec<ModeError> = []
+    pub local_incognito_scopes: Vec<str> = []
+
+    // 06.03 memory inspector and citations.
+    pub inspector_open: bool = false
+    pub inspector_trigger_scope: Option<str> = .None
+    pub inspector_trigger_key: Option<str> = .None
+    pub inspector_highlighted_memory: Option<str> = .None
+    pub inspector_inspected_turn: Option<str> = .None
+    pub inspector_status: LoadPhase = .Idle
+    pub inspector_status_scope: Option<str> = .None
+    pub inspector_loaded_scope: Option<str> = .None
+    pub inspector_snapshot: Option<anvil.contracts.MemoryInspectorSnapshot> = .None
+    pub inspector_generation: u64 = 0
+    pub pending_memory_snapshots: Vec<PendingMemorySnapshot> = []
+    pub turn_citations: Vec<TurnCitationsEntry> = []
+
+    // 06.04 profile and temporal facts.
+    pub memory_facts: FactsUi = FactsUi {}
+    pub profile_error: Option<str> = .None
+    pub fact_error: Option<str> = .None
+    pub pending_profile_updates: Vec<PendingProfileUpdate> = []
+    pub pending_fact_creates: Vec<PendingFactCreate> = []
+    pub pending_fact_updates: Vec<PendingFactUpdate> = []
+    pub pending_fact_deletes: Vec<PendingFactDelete> = []
+
+    // 06.05 episodes and feedback.
+    pub memory_manage: ManageUi = ManageUi {}
+    pub pending_episode_deletes: Vec<PendingEpisodeDelete> = []
+    pub pending_memory_feedback: Vec<PendingFeedback> = []
+}
+
+pub fn initial() -> State {
+    State {}
+}
+
+// ---------------------------------------------------------------------------
+// Small collection helpers (avoid fallible Vec insert/remove edge cases)
+// ---------------------------------------------------------------------------
+
+pub fn push_front<T: ?Discard>(mut v: Vec<T>, move x: T) {
+    let n = v.len()
+    v.push(move x)
+    let i = n
+    while i > 0 {
+        v.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+pub fn bool_in_str_vec(v: Vec<str>, item: str) -> bool {
+    for entry in v {
+        if entry == item {
+            return true
+        }
+    }
+    false
+}
+
+pub fn opt_str_same(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => x == y
+            .None => false
+        }
+        .None => match b {
+            .None => true
+            .Some(_) => false
+        }
+    }
+}
+
+pub fn str_in_vec(v: Vec<str>, item: str) -> bool {
+    for entry in v {
+        if entry == item {
+            return true
+        }
+    }
+    false
+}
+
+pub fn index_of_project(projects: Vec<anvil.contracts.Project>, project_id: str) -> Option<u64> {
+    for i in 0u64..projects.len() {
+        if projects[i].id == project_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn index_of_thread(threads: Vec<anvil.contracts.ThreadSummary>, thread_id: str) -> Option<u64> {
+    for i in 0u64..threads.len() {
+        if threads[i].id == thread_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn index_of_fact(facts: Vec<anvil.contracts.TemporalFact>, fact_id: str) -> Option<u64> {
+    for i in 0u64..facts.len() {
+        if facts[i].id == fact_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn index_of_episode(episodes: Vec<anvil.contracts.EpisodicSummaryMeta>, episode_id: str) -> Option<u64> {
+    for i in 0u64..episodes.len() {
+        if episodes[i].id == episode_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn index_of_mode(entries: Vec<ModeEntry>, key: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn index_of_mode_error(entries: Vec<ModeError>, thread_id: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].thread_id == thread_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn index_of_thread_error(entries: Vec<ThreadProjectError>, thread_id: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].thread_id == thread_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn expertise_find(entries: Vec<ExpertiseEntry>, domain: str) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].domain == domain {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn expertise_set(move entries: Vec<ExpertiseEntry>, domain: str, level: anvil.contracts.ExpertiseLevel) -> Vec<ExpertiseEntry> {
+    if expertise_find(entries, domain) is .Some(i) {
+        entries[i].level = level
+        return entries
+    }
+    let out: Vec<ExpertiseEntry> = []
+    let inserted = false
+    for entry in move entries {
+        if !inserted && domain < entry.domain {
+            out.push(ExpertiseEntry { domain: domain.clone(), level: level })
+            inserted = true
+        }
+        out.push(entry)
+    }
+    if !inserted {
+        out.push(ExpertiseEntry { domain: domain.clone(), level: level })
+    }
+    out
+}
+
+pub fn expertise_remove(entries: Vec<ExpertiseEntry>, domain: str) -> Vec<ExpertiseEntry> {
+    let out: Vec<ExpertiseEntry> = []
+    for entry in entries {
+        if entry.domain != domain {
+            out.push(ExpertiseEntry { domain: entry.domain.clone(), level: entry.level })
+        }
+    }
+    out
+}
+
+pub fn expertise_equal(a: Vec<ExpertiseEntry>, b: Vec<ExpertiseEntry>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i].domain != b[i].domain || a[i].level != b[i].level {
+            return false
+        }
+    }
+    true
+}
+
+pub fn profile_from_user(profile: anvil.contracts.UserProfile) -> ProfileValues {
+    let entries: Vec<ExpertiseEntry> = []
+    let pairs = profile.expertise_map.entries()
+    for pair in move pairs {
+        entries = expertise_set(move entries, pair.0, pair.1)
+    }
+    ProfileValues {
+        custom_instructions: profile.custom_instructions.clone()
+        expertise: move entries
+        conciseness: profile.style_preferences.conciseness
+        code_first: profile.style_preferences.code_first
+        tone: profile.style_preferences.tone.clone()
+        units: profile.style_preferences.units
+    }
+}
+
+pub fn profile_values_equal(a: ProfileValues, b: ProfileValues) -> bool {
+    a.custom_instructions == b.custom_instructions
+        && expertise_equal(a.expertise, b.expertise)
+        && a.conciseness == b.conciseness
+        && a.code_first == b.code_first
+        && a.tone == b.tone
+        && a.units == b.units
+}
+
+pub fn draft_values(draft: ProfileDraft) -> ProfileValues {
+    ProfileValues {
+        custom_instructions: draft.custom_instructions.clone()
+        expertise: draft.expertise.clone()
+        conciseness: draft.conciseness
+        code_first: draft.code_first
+        tone: draft.tone.clone()
+        units: draft.units
+    }
+}
+
+pub fn draft_from_values(values: ProfileValues) -> ProfileDraft {
+    ProfileDraft {
+        custom_instructions: values.custom_instructions.clone()
+        tone: values.tone.clone()
+        conciseness: values.conciseness
+        code_first: values.code_first
+        units: values.units
+        expertise: values.expertise.clone()
+        new_domain: ""
+        new_level: .Intermediate
+    }
+}
+
+pub fn facts_ui_for(scope_key: str, profile: anvil.contracts.UserProfile) -> FactsUi {
+    let values = profile_from_user(profile)
+    FactsUi {
+        scope_key: .Some(scope_key.clone())
+        profile: draft_from_values(values.clone())
+        profile_baseline: .Some(values)
+    }
+}
+
+// Three-way merge for a dirty profile draft against a refreshed server snapshot:
+// keep fields the user changed relative to `baseline`; adopt server fields the
+// draft never touched.
+pub fn merge_profile_values(draft: ProfileValues, baseline: ProfileValues, server: ProfileValues) -> ProfileValues {
+    let merged = ProfileValues {
+        custom_instructions: draft.custom_instructions.clone()
+        expertise: draft.expertise.clone()
+        conciseness: draft.conciseness
+        code_first: draft.code_first
+        tone: draft.tone.clone()
+        units: draft.units
+    }
+    if draft.custom_instructions == baseline.custom_instructions {
+        merged.custom_instructions = server.custom_instructions.clone()
+    }
+    if draft.conciseness == baseline.conciseness {
+        merged.conciseness = server.conciseness
+    }
+    if draft.code_first == baseline.code_first {
+        merged.code_first = server.code_first
+    }
+    if draft.tone == baseline.tone {
+        merged.tone = server.tone.clone()
+    }
+    if draft.units == baseline.units {
+        merged.units = server.units
+    }
+    if expertise_equal(draft.expertise, baseline.expertise) {
+        merged.expertise = server.expertise.clone()
+    }
+    merged
+}

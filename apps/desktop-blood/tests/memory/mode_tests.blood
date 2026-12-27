@@ -1,0 +1,234 @@
+namespace anvil.tests.memory
+
+fn mode_request_of(cmd: anvil.contracts.Command) -> Option<anvil.contracts.ThreadMemoryMode> {
+    match cmd.op {
+        .UpdateThread(request) => match request.memory_mode {
+            .Some(mode) => .Some(mode)
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+test "06.02 new chat modes are local, carried on create, and incognito protects drafts" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.None, .None)
+    assert anvil.memory.active_memory_mode(state, frame) == .Full
+    assert !anvil.memory.is_draft_incognito(state, frame)
+    // Read-only is stored locally with no request and no thread creation.
+    let effects = activate(mut state, frame, "memory-mode-option", "read_only")
+    assert dispatches(effects).len() == 0
+    assert state.memory_mode_menu_open == false
+    assert anvil.memory.active_memory_mode(state, frame) == .ReadOnly
+    assert !anvil.memory.is_draft_incognito(state, frame)
+    let request = anvil.memory.create_thread_request_for_new_chat(state, frame)
+    assert request.memory_mode == .Some(.ReadOnly)
+    assert request.project_id is .Null
+    // Incognito protects drafts and carries on the create request.
+    let effects = activate(mut state, frame, "memory-mode-option", "incognito")
+    assert dispatches(effects).len() == 0
+    assert anvil.memory.active_memory_mode(state, frame) == .Incognito
+    assert anvil.memory.is_draft_incognito(state, frame)
+    let request2 = anvil.memory.create_thread_request_for_new_chat(state, frame)
+    assert request2.memory_mode == .Some(.Incognito)
+    // Returning to full clears the incognito protection.
+    let _ = activate(mut state, frame, "memory-mode-option", "full")
+    assert anvil.memory.active_memory_mode(state, frame) == .Full
+    assert !anvil.memory.is_draft_incognito(state, frame)
+    let request3 = anvil.memory.create_thread_request_for_new_chat(state, frame)
+    assert request3.memory_mode == .Some(.Full)
+    // Invalid option values and Escape restore focus without changing the mode.
+    let effects = activate(mut state, frame, "memory-mode-option", "bogus")
+    assert dispatches(effects).len() == 0
+    assert anvil.memory.active_memory_mode(state, frame) == .Full
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_MODE_TRIGGER_KEY, "")
+    assert state.memory_mode_menu_open
+    let effects = activate(mut state, frame, "memory-mode-escape", "")
+    assert !state.memory_mode_menu_open
+    assert one_str_eq(focus_keys(effects), "memory-mode-trigger")
+}
+
+test "06.02 existing thread modes use memory-mode route and apply acknowledgement to its scope" {
+    let state = anvil.memory.initial()
+    let a = thread_record("ta", "Memory review", .None, .Full)
+    let b = thread_record("tb", "Other thread", .None, .Full)
+    state.threads = [a.clone(), b.clone()]
+    state.threads_status = .Ready
+    state.stored_snapshot = .Some(thread_snapshot_record(a.clone()))
+    let frame = frame_for(.None, .Some("ta"))
+    let _ = anvil.memory.update(mut state, .Navigate(.Memory), frame)
+    assert anvil.memory.active_memory_mode(state, frame) == .Full
+    // Select read-only: label stays acknowledged until reply; focus returns to trigger.
+    let effects = activate(mut state, frame, "memory-mode-option", "read_only")
+    let cmds = dispatches(effects.clone())
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.owner == .Memory
+    assert cmd.key.operation == anvil.memory.OP_THREAD_MEMORY_MODE
+    assert cmd.key.entity == "ta"
+    assert cmd.key.scope.thread_id == .Some("ta")
+    assert mode_request_of(cmd.clone()) == .Some(.ReadOnly)
+    assert one_str_eq(focus_keys(effects), "memory-mode-trigger")
+    assert anvil.memory.active_memory_mode(state, frame) == .Full
+    assert anvil.memory.memory_mode_pending_for_selected(state, frame) == .Some(.ReadOnly)
+    let updated = a.clone()
+    updated.memory_mode = .ReadOnly
+    let effects = send(mut state, frame, thread_reply(cmd, updated))
+    assert anvil.memory.active_memory_mode(state, frame) == .ReadOnly
+    assert anvil.memory.memory_mode_pending_for_selected(state, frame) is .None
+    assert state.threads[0].memory_mode == .ReadOnly
+    assert state.threads[1].memory_mode == .Full
+    assert state.stored_snapshot is .Some(_)
+    match state.stored_snapshot {
+        .Some(snapshot) => assert snapshot.thread.memory_mode == .ReadOnly
+        .None => assert false
+    }
+    assert one_str_eq(routed_controls(effects, .Composer), anvil.memory.ROUTE_COMPOSER_DRAFT_INCOGNITO_OFF)
+    // Full and incognito all route the same way.
+    let effects = activate(mut state, frame, "memory-mode-option", "incognito")
+    let cmd2 = dispatches(effects)[0].clone()
+    assert mode_request_of(cmd2.clone()) == .Some(.Incognito)
+    let updated2 = a.clone()
+    updated2.memory_mode = .Incognito
+    let effects = send(mut state, frame, thread_reply(cmd2, updated2))
+    assert anvil.memory.active_memory_mode(state, frame) == .Incognito
+    assert anvil.memory.is_draft_incognito(state, frame)
+    assert one_str_eq(routed_controls(effects, .Composer), anvil.memory.ROUTE_COMPOSER_DRAFT_INCOGNITO_ON)
+    let effects = activate(mut state, frame, "memory-mode-option", "full")
+    let cmd3 = dispatches(effects)[0].clone()
+    assert mode_request_of(cmd3.clone()) == .Some(.Full)
+    let updated3 = a.clone()
+    updated3.memory_mode = .Full
+    let _ = send(mut state, frame, thread_reply(cmd3, updated3))
+    assert anvil.memory.active_memory_mode(state, frame) == .Full
+    assert !anvil.memory.is_draft_incognito(state, frame)
+    // Selecting the already acknowledged mode clears any error without a request.
+    let effects = activate(mut state, frame, "memory-mode-option", "full")
+    assert dispatches(effects).len() == 0
+    // Unknown thread is rejected without dispatch.
+    let frame_unknown = frame_for(.None, .Some("missing"))
+    let effects = activate(mut state, frame_unknown, "memory-mode-option", "read_only")
+    assert dispatches(effects).len() == 0
+}
+
+test "06.02 rejected mode change preserves label, summary and draft and retry succeeds" {
+    let state = anvil.memory.initial()
+    let a = thread_record("ta", "Memory review", .None, .Full)
+    state.threads = [a.clone()]
+    state.stored_snapshot = .Some(thread_snapshot_record(a.clone()))
+    let frame = frame_for(.None, .Some("ta"))
+    let effects = activate(mut state, frame, "memory-mode-option", "incognito")
+    let cmd = dispatches(effects)[0].clone()
+    let _ = send(mut state, frame, failed_reply(cmd, "simulated memory mode refusal"))
+    assert anvil.memory.active_memory_mode(state, frame) == .Full
+    assert anvil.memory.is_draft_incognito(state, frame) == false
+    assert state.threads[0].memory_mode == .Full
+    assert text_opt_eq(anvil.memory.memory_mode_error(state, frame), "Could not change memory mode: simulated memory mode refusal")
+    assert anvil.memory.memory_mode_pending_for_selected(state, frame) is .None
+    // Retry read-only succeeds and clears the error.
+    let effects = activate(mut state, frame, "memory-mode-option", "read_only")
+    let cmd2 = dispatches(effects)[0].clone()
+    let updated = a.clone()
+    updated.memory_mode = .ReadOnly
+    let _ = send(mut state, frame, thread_reply(cmd2, updated))
+    assert anvil.memory.active_memory_mode(state, frame) == .ReadOnly
+    assert anvil.memory.memory_mode_error(state, frame) is .None
+}
+
+test "06.02 inactive thread response cannot alter the selected thread label" {
+    let state = anvil.memory.initial()
+    let a = thread_record("ta", "A", .None, .Full)
+    let b = thread_record("tb", "B", .None, .Incognito)
+    state.threads = [a.clone(), b.clone()]
+    state.stored_snapshot = .Some(thread_snapshot_record(a.clone()))
+    let frame_a = frame_for(.None, .Some("ta"))
+    let effects = activate(mut state, frame_a, "memory-mode-option", "read_only")
+    let cmd = dispatches(effects)[0].clone()
+    // The user moves to thread B while A's request is in flight.
+    let frame_b = frame_for(.None, .Some("tb"))
+    let _ = anvil.memory.update(mut state, .Tick(0.0), frame_b)
+    assert anvil.memory.active_memory_mode(state, frame_b) == .Incognito
+    assert anvil.memory.memory_mode_pending_for_selected(state, frame_b) is .None
+    let updated_a = a.clone()
+    updated_a.memory_mode = .ReadOnly
+    let effects = send(mut state, frame_b, thread_reply(cmd, updated_a))
+    assert one_str_eq(routed_values(effects.clone(), .Composer, anvil.memory.ROUTE_COMPOSER_DRAFT_INCOGNITO_OFF), "ta")
+    assert anvil.memory.active_memory_mode(state, frame_b) == .Incognito
+    assert anvil.memory.memory_mode_pending_for_selected(state, frame_a) is .None
+    // Thread A's metadata was still updated in the list; B is untouched.
+    assert state.threads[0].memory_mode == .ReadOnly
+    assert state.threads[1].memory_mode == .Incognito
+}
+
+test "06.02 switching during an in-flight request queues the latest mode and dispatches in order" {
+    let state = anvil.memory.initial()
+    let a = thread_record("ta", "A", .None, .Full)
+    state.threads = [a.clone()]
+    state.stored_snapshot = .Some(thread_snapshot_record(a.clone()))
+    let frame = frame_for(.None, .Some("ta"))
+    let effects = activate(mut state, frame, "memory-mode-option", "read_only")
+    let cmd = dispatches(effects)[0].clone()
+    assert anvil.memory.memory_mode_pending_for_selected(state, frame) == .Some(.ReadOnly)
+    // Select incognito while read-only is in flight: queued, not dispatched.
+    let effects = activate(mut state, frame, "memory-mode-option", "incognito")
+    assert dispatches(effects).len() == 0
+    assert state.queued_memory_modes.len() == 1
+    assert state.queued_memory_modes[0].mode == .Incognito
+    assert state.pending_memory_modes.len() == 1
+    assert anvil.memory.memory_mode_pending_for_selected(state, frame) == .Some(.Incognito)
+    assert anvil.memory.active_memory_mode(state, frame) == .Full
+    // Release read-only: acknowledgement applies first, then incognito dispatch starts.
+    let updated = a.clone()
+    updated.memory_mode = .ReadOnly
+    let effects = send(mut state, frame, thread_reply(cmd, updated))
+    assert anvil.memory.active_memory_mode(state, frame) == .ReadOnly
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let queued_cmd = cmds[0].clone()
+    assert queued_cmd.key.operation == anvil.memory.OP_THREAD_MEMORY_MODE
+    assert mode_request_of(queued_cmd.clone()) == .Some(.Incognito)
+    assert state.pending_memory_modes[0].mode == .Incognito
+    assert anvil.memory.memory_mode_pending_for_selected(state, frame) == .Some(.Incognito)
+    let updated2 = a.clone()
+    updated2.memory_mode = .Incognito
+    let _ = send(mut state, frame, thread_reply(queued_cmd, updated2))
+    assert anvil.memory.active_memory_mode(state, frame) == .Incognito
+    assert state.pending_memory_modes.len() == 0
+    assert state.queued_memory_modes.len() == 0
+    // A newer queued mode suppresses the older failure and still dispatches.
+    let effects = activate(mut state, frame, "memory-mode-option", "full")
+    let cmd_f1 = dispatches(effects)[0].clone()
+    let effects = activate(mut state, frame, "memory-mode-option", "read_only")
+    assert dispatches(effects).len() == 0
+    let effects = send(mut state, frame, failed_reply(cmd_f1, "first failed"))
+    assert anvil.memory.memory_mode_error(state, frame) is .None
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    assert mode_request_of(cmds[0].clone()) == .Some(.ReadOnly)
+}
+
+test "06.02 server generation change retires pending mode state and markers stay monotonic" {
+    let state = anvil.memory.initial()
+    let a = thread_record("ta", "A", .None, .Full)
+    state.threads = [a.clone()]
+    state.effective_project = .Some("p1")
+    state.projects = [project_record("p1", "Anvil", "A", "I")]
+    state.projects_loaded = true
+    let frame1 = frame_gen("http://127.0.0.1:3001", 1, .Some("p1"), .Some("ta"))
+    let _ = activate(mut state, frame1, "project-edit-open", "p1")
+    let effects = activate(mut state, frame1, "project-edit-save", "")
+    let first_request_id = dispatches(effects)[0].key.request_id
+    assert first_request_id > 0
+    let _ = activate(mut state, frame1, "memory-mode-option", "read_only")
+    assert state.pending_memory_modes.len() == 1
+    // New generation retires pending state and preserves the monotonic request counter.
+    state.threads = []
+    let frame2 = frame_gen("http://127.0.0.1:3001", 2, .None, .None)
+    let _ = anvil.memory.update(mut state, .Tick(0.0), frame2)
+    assert state.pending_memory_modes.len() == 0
+    assert state.pending_project_updates.len() == 0
+    assert state.effective_project is .None
+    assert state.frame_generation == 2
+    let effects = activate(mut state, frame2, "memory-mode-option", "read_only")
+    assert dispatches(effects).len() == 0
+}

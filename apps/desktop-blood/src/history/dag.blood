@@ -1,0 +1,205 @@
+﻿namespace anvil.history
+
+// Behavioral IDs: 05.01 (DAG), plus pure branch-selection helpers exported for
+// comparison (10.01-10.02) and the history view/state.
+//
+// Pure branch helpers over immutable saved snapshots. Server ordering is
+// preserved: active turns follow active_path_turn_ids, siblings follow the
+// order of turns. Missing IDs are skipped and cycles are visited at most once
+// so every lookup terminates deterministically.
+
+pub struct BranchInfo {
+    pub index: u64
+    pub count: u64
+    pub sibling_turn_ids: Vec<str>
+}
+
+/// The zero-based sibling label shown for a turn: "Branch 1 of 2".
+pub fn branch_group_label(info: BranchInfo) -> str {
+    "Branch ${info.index + 1u64} of ${info.count}"
+}
+
+/// The compact one-based counter shown between Previous and Next: "1 / 2".
+pub fn branch_counter_text(info: BranchInfo) -> str {
+    "${info.index + 1u64} / ${info.count}"
+}
+
+/// Resolves active_path_turn_ids to turns in server order. A null snapshot
+/// yields no turns; IDs missing from turns are skipped; duplicate IDs resolve
+/// with the last matching turn in snapshot order (matching the web Map).
+pub fn active_turns(snapshot: Option<anvil.contracts.ThreadSnapshot>) -> Vec<anvil.contracts.TurnRecord> {
+    let result: Vec<anvil.contracts.TurnRecord> = []
+    let .Some(snap) = snapshot else { return result }
+    for id in snap.active_path_turn_ids {
+        let found: Option<anvil.contracts.TurnRecord> = .None
+        for turn in snap.turns {
+            if turn.id == id {
+                found = .Some(turn.clone())
+            }
+        }
+        if found is .Some(turn) {
+            result.push(turn)
+        }
+    }
+    result
+}
+
+/// Computes the zero-based sibling position and count for a turn. A null
+/// snapshot reports one sibling containing only the turn id. Otherwise
+/// siblings are all turns with the same parent_turn_id (including multiple
+/// null roots) in snapshot order. A turn absent from the snapshot reports
+/// index 0 with the snapshot's sibling count (at least 1).
+pub fn branch_info(snapshot: Option<anvil.contracts.ThreadSnapshot>, turn: anvil.contracts.TurnRecord) -> BranchInfo {
+    let .Some(snap) = snapshot else {
+        return BranchInfo {
+            index: 0u64
+            count: 1u64
+            sibling_turn_ids: [turn.id.clone()]
+        }
+    }
+    let siblings: Vec<str> = []
+    for candidate in snap.turns {
+        if candidate.parent_turn_id == turn.parent_turn_id {
+            siblings.push(candidate.id.clone())
+        }
+    }
+    let index = find_id_index(siblings, turn.id.clone()) ?? 0u64
+    let count = if siblings.len() == 0u64 { 1u64 } else { siblings.len() }
+    BranchInfo { index: index, count: count, sibling_turn_ids: siblings }
+}
+
+/// Borrow-friendly sibling projection for one turn id in a snapshot.
+pub fn branch_info_in(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> Option<BranchInfo> {
+    let .Some(turn_ix) = find_turn_index(snapshot, turn_id.clone()) else { return .None }
+    let parent = snapshot.turns[turn_ix].parent_turn_id.clone()
+    let siblings: Vec<str> = []
+    for candidate in snapshot.turns {
+        if candidate.parent_turn_id == parent {
+            siblings.push(candidate.id.clone())
+        }
+    }
+    let index = find_id_index(siblings, turn_id.clone()) ?? 0u64
+    let count = if siblings.len() == 0u64 { 1u64 } else { siblings.len() }
+    .Some(BranchInfo { index: index, count: count, sibling_turn_ids: siblings })
+}
+
+fn find_id_index(ids: Vec<str>, wanted: str) -> Option<u64> {
+    for i in 0..ids.len() {
+        if ids[i] == wanted {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Index of the last turn with this ID (matching the web Map lookup), if any.
+pub fn find_turn_index(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..snapshot.turns.len() {
+        if snapshot.turns[i].id == turn_id {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+pub fn find_turn(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> Option<anvil.contracts.TurnRecord> {
+    match find_turn_index(snapshot, turn_id) {
+        .Some(ix) => .Some(snapshot.turns[ix].clone())
+        .None => .None
+    }
+}
+
+pub fn turn_is_rendered(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> bool {
+    find_turn_index(snapshot, turn_id).is_some()
+}
+
+pub fn turn_on_active_path(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> bool {
+    let active = active_turns(Option.Some(snapshot.clone()))
+    for turn in active {
+        if turn.id == turn_id {
+            return true
+        }
+    }
+    false
+}
+
+/// Follows the last child in snapshot order until a leaf is reached. Starting
+/// from root_turn_id, repeatedly selects the last turn whose non-empty
+/// parent_turn_id equals the current ID. Missing roots return themselves; a
+/// parent cycle stops at the first already-visited ID so traversal is finite.
+pub fn latest_leaf_in_subtree(turns: Vec<anvil.contracts.TurnRecord>, root_turn_id: str) -> str {
+    let children = Map.new<str, Vec<str>>()
+    for turn in turns {
+        if turn.parent_turn_id is .Some(parent) {
+            if parent.len() > 0u64 {
+                match children.lookup(parent.clone()) {
+                    .Some(existing) => {
+                        let next = existing.clone()
+                        next.push(turn.id.clone())
+                        children.insert(parent.clone(), next)
+                    }
+                    .None => {
+                        children.insert(parent.clone(), [turn.id.clone()])
+                    }
+                }
+            }
+        }
+    }
+    let current = root_turn_id.clone()
+    let visited: Vec<str> = []
+    while !contains_id(visited, current.clone()) {
+        visited.push(current.clone())
+        match children.lookup(current.clone()) {
+            .Some(kids) => {
+                if kids.len() == 0u64 {
+                    break
+                }
+                current = kids[kids.len() - 1u64].clone()
+            }
+            .None => break
+        }
+    }
+    current
+}
+
+fn contains_id(ids: Vec<str>, wanted: str) -> bool {
+    for id in ids {
+        if id == wanted { return true }
+    }
+    false
+}
+
+/// Latest descendant leaf for every sibling of turn_id, in snapshot order.
+/// Exported for comparison (10.01-10.02) and branch switching.
+pub fn sibling_leaf_ids(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let .Some(info) = branch_info_in(snapshot, turn_id) else { return result }
+    for sibling_id in info.sibling_turn_ids {
+        result.push(latest_leaf_in_subtree(snapshot.turns, sibling_id))
+    }
+    result
+}
+
+/// Target latest leaf for the previous sibling branch, or None at the first
+/// sibling. No wrap-around, matching the original Previous branch control.
+pub fn previous_sibling_leaf(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> Option<str> {
+    let .Some(info) = branch_info_in(snapshot, turn_id) else { return .None }
+    if info.index == 0u64 || info.index > info.sibling_turn_ids.len() {
+        return .None
+    }
+    let target = info.sibling_turn_ids[info.index - 1u64].clone()
+    .Some(latest_leaf_in_subtree(snapshot.turns, target))
+}
+
+/// Target latest leaf for the next sibling branch, or None at the last
+/// sibling. No wrap-around, matching the original Next branch control.
+pub fn next_sibling_leaf(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> Option<str> {
+    let .Some(info) = branch_info_in(snapshot, turn_id) else { return .None }
+    let next_index = info.index + 1u64
+    if next_index >= info.count || next_index >= info.sibling_turn_ids.len() {
+        return .None
+    }
+    let target = info.sibling_turn_ids[next_index].clone()
+    .Some(latest_leaf_in_subtree(snapshot.turns, target))
+}

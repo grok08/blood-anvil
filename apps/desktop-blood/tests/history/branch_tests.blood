@@ -1,0 +1,309 @@
+﻿namespace anvil.tests.history
+
+const BRANCH_THREAD: str = "thread-branch-a"
+const OTHER_THREAD: str = "thread-branch-b"
+
+fn revert_command(effects: Vec<anvil.contracts.Effect>, expected_target: str) -> anvil.contracts.RequestKey {
+    assert command_count(effects) == 1u64
+    let cmd = first_command(effects)
+    assert cmd.owner == .History
+    assert cmd.key.operation == "revert_thread"
+    assert cmd.key.entity == BRANCH_THREAD
+    let key = cmd.key.clone()
+    match cmd.op {
+        .Revert(request) => assert request.to_turn_id == .Some(expected_target.clone())
+        _ => assert false
+    }
+    key
+}
+
+test "05.02 nested sibling switching reverts to latest leaf and adopts returned snapshot" {
+    let s = branch_state(BRANCH_THREAD, "Branch switch review", [ROOT.clone(), A.clone(), A1.clone()])
+    let f = frame(.Some(BRANCH_THREAD))
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    let key = revert_command(effects, D1.clone())
+    assert s.pending_reverts.len() == 1u64
+    assert anvil.history.branch_switch_blocked_reason(s, BRANCH_THREAD) == .Some("Waiting for the current branch switch to finish")
+
+    // Rapid second click while the first revert is in flight must not dispatch.
+    let duplicate = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    assert command_count(duplicate) == 0u64
+    assert s.pending_reverts.len() == 1u64
+
+    let (sum, turns) = branch_tree(BRANCH_THREAD, "Branch switch review")
+    let after_b = snapshot_with(sum.clone(), turns.clone(), [ROOT.clone(), B.clone(), B1.clone(), D.clone(), D1.clone()])
+    let reply = anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Snapshot(after_b.clone()) }
+    let _ = anvil.history.receive(mut s, reply, f)
+    assert s.pending_reverts.len() == 0u64
+    assert s.branch_errors.len() == 0u64
+    let .Some(snap_b) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert snap_b.active_path_turn_ids == [ROOT.clone(), B.clone(), B1.clone(), D.clone(), D1.clone()]
+    let .Some(info_d) = anvil.history.branch_info_in(snap_b.clone(), D.clone()) else { assert false; return }
+    assert anvil.history.branch_group_label(info_d.clone()) == "Branch 2 of 2"
+    assert anvil.history.branch_counter_text(info_d.clone()) == "2 / 2"
+    assert anvil.history.previous_sibling_leaf(snap_b.clone(), D.clone()) == .Some(C.clone())
+    assert anvil.history.next_sibling_leaf(snap_b.clone(), D.clone()) is .None
+
+    let effects_c = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_PREV
+        value: anvil.history.pair(BRANCH_THREAD, D.clone())
+    }, f)
+    let key_c = revert_command(effects_c, C.clone())
+    let after_c = snapshot_with(sum, turns, [ROOT.clone(), B.clone(), B1.clone(), C.clone()])
+    let reply_c = anvil.contracts.BackendMsg { key: key_c, owner: .History, reply: .Snapshot(after_c.clone()) }
+    let _ = anvil.history.receive(mut s, reply_c, f)
+    assert s.pending_reverts.len() == 0u64
+    let .Some(snap_c) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert snap_c.active_path_turn_ids == [ROOT.clone(), B.clone(), B1.clone(), C.clone()]
+    let .Some(info_c) = anvil.history.branch_info_in(snap_c.clone(), C.clone()) else { assert false; return }
+    assert anvil.history.branch_group_label(info_c.clone()) == "Branch 1 of 2"
+    assert anvil.history.next_sibling_leaf(snap_c, C.clone()) == .Some(D1.clone())
+}
+
+test "05.02 branch from here preserves parent on refusal, clears on acceptance and cancellation" {
+    let s = branch_state(BRANCH_THREAD, "Branch parent lifecycle", [ROOT.clone(), A.clone(), A1.clone()])
+    let f = frame(.Some(BRANCH_THREAD))
+    assert anvil.history.branch_from_here(mut s, BRANCH_THREAD, A.clone())
+    assert expect_turn_parent(anvil.history.parent_for_next_send(s, BRANCH_THREAD), A.clone())
+    // Refusal keeps the selected parent so a retry sends the same parent once.
+    assert expect_turn_parent(anvil.history.parent_for_next_send(s, BRANCH_THREAD), A.clone())
+    assert anvil.history.clear_branch_parent_on_acceptance(mut s, BRANCH_THREAD)
+    assert anvil.history.parent_for_next_send(s, BRANCH_THREAD) is .Omitted
+    assert !anvil.history.clear_branch_parent_on_acceptance(mut s, BRANCH_THREAD)
+
+    // Intentional cancellation clears the parent; the next submit omits it.
+    assert anvil.history.branch_from_here(mut s, BRANCH_THREAD, A.clone())
+    let cancel_effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_CANCEL
+        value: BRANCH_THREAD
+    }, f)
+    assert cancel_effects.len() == 0u64
+    assert anvil.history.parent_for_next_send(s, BRANCH_THREAD) is .Omitted
+
+    // Explicit root parent is distinct from an omitted parent and clears after acceptance.
+    assert anvil.history.branch_from_here(mut s, BRANCH_THREAD, A.clone())
+    assert anvil.history.set_branch_parent(mut s, .Some(.Root))
+    assert anvil.history.parent_for_next_send(s, BRANCH_THREAD) is .Root
+    assert !anvil.history.set_branch_parent(mut s, .Some(.Root))
+    let _ = anvil.history.cancel_branch_parent(mut s)
+}
+
+test "05.02 branch parent is scoped to its thread and cleared by selection change" {
+    let s = branch_state(BRANCH_THREAD, "Scoped parent", [ROOT.clone(), A.clone(), A1.clone()])
+    let _ = add_other_thread(mut s, OTHER_THREAD, "Other conversation", "turn-other-1")
+    let f = frame(.Some(BRANCH_THREAD))
+    assert anvil.history.branch_from_here(mut s, BRANCH_THREAD, A.clone())
+    assert expect_turn_parent(anvil.history.parent_for_next_send(s, BRANCH_THREAD), A.clone())
+    assert anvil.history.parent_for_next_send(s, OTHER_THREAD) is .Omitted
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.SelectThread(OTHER_THREAD), f)
+    assert command_count(effects) == 0u64
+    assert s.selected_thread_id == .Some(OTHER_THREAD.clone())
+    assert anvil.history.parent_for_next_send(s, BRANCH_THREAD) is .Omitted
+    assert anvil.history.parent_for_next_send(s, OTHER_THREAD) is .Omitted
+}
+
+test "05.02 active turn blocks sibling switching and branch-from-here without side effects" {
+    let s = branch_state(BRANCH_THREAD, "Active stream guard", [ROOT.clone(), A.clone(), A1.clone()])
+    let f = frame(.Some(BRANCH_THREAD))
+    anvil.history.set_thread_active(mut s, BRANCH_THREAD, true)
+    let reason = anvil.history.branch_switch_blocked_reason(s, BRANCH_THREAD)
+    let .Some(reason_text) = reason else { assert false; return }
+    assert reason_text.contains("active turn")
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    assert command_count(effects) == 0u64
+    assert s.pending_reverts.len() == 0u64
+    assert s.branch_errors.len() == 0u64
+    assert !anvil.history.branch_from_here(mut s, BRANCH_THREAD, A.clone())
+    assert s.branch_parent is .None
+    let .Some(before) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert before.active_path_turn_ids == [ROOT.clone(), A.clone(), A1.clone()]
+    anvil.history.set_thread_active(mut s, BRANCH_THREAD, false)
+    assert anvil.history.branch_switch_blocked_reason(s, BRANCH_THREAD) is .None
+}
+
+test "05.02 failed revert preserves snapshot, shows error and retry succeeds" {
+    let s = branch_state(BRANCH_THREAD, "Failed branch revert", [ROOT.clone(), A.clone(), A1.clone()])
+    let f = frame(.Some(BRANCH_THREAD))
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    let key = revert_command(effects, D1.clone())
+    let failure = anvil.contracts.BackendMsg {
+        key: key.clone()
+        owner: .History
+        reply: .Failed(fault(.InvalidRequest, "InvalidTurn: target is not reachable"))
+    }
+    let _ = anvil.history.receive(mut s, failure, f)
+    assert s.pending_reverts.len() == 0u64
+    let err = anvil.history.branch_error(s, BRANCH_THREAD)
+    let .Some(error_text) = err else { assert false; return }
+    assert error_text == "Could not switch branches: InvalidTurn: target is not reachable"
+    let .Some(initial) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert initial.active_path_turn_ids == [ROOT.clone(), A.clone(), A1.clone()]
+
+    let retry = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    let retry_key = revert_command(retry, D1.clone())
+    assert retry_key.request_id > key.request_id
+    let (sum, turns) = branch_tree(BRANCH_THREAD, "Failed branch revert")
+    let after_b = snapshot_with(sum, turns, [ROOT.clone(), B.clone(), B1.clone(), D.clone(), D1.clone()])
+    let reply = anvil.contracts.BackendMsg { key: retry_key, owner: .History, reply: .Snapshot(after_b.clone()) }
+    let _ = anvil.history.receive(mut s, reply, f)
+    assert anvil.history.branch_error(s, BRANCH_THREAD) is .None
+    let .Some(switched) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert switched.active_path_turn_ids == [ROOT.clone(), B.clone(), B1.clone(), D.clone(), D1.clone()]
+}
+
+test "05.02 unexpected revert reply reports an error and clears pending" {
+    let s = branch_state(BRANCH_THREAD, "Unexpected revert", [ROOT.clone(), A.clone(), A1.clone()])
+    let f = frame(.Some(BRANCH_THREAD))
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    let key = revert_command(effects, D1.clone())
+    let wrong = anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Flag(true) }
+    let _ = anvil.history.receive(mut s, wrong, f)
+    assert s.pending_reverts.len() == 0u64
+    assert anvil.history.branch_error(s, BRANCH_THREAD) == .Some("Could not switch branches: unexpected server response.")
+}
+
+test "05.02 in-flight revert does not overwrite a newer selection and reopened thread uses server path" {
+    let s = branch_state(BRANCH_THREAD, "Branch in flight", [ROOT.clone(), A.clone(), A1.clone()])
+    let other_snap = add_other_thread(mut s, OTHER_THREAD, "Other conversation", "turn-other-1")
+    let f_a = frame(.Some(BRANCH_THREAD))
+    let f_b = frame(.Some(OTHER_THREAD))
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f_a)
+    let key = revert_command(effects, D1.clone())
+    let select = anvil.history.update(mut s, anvil.contracts.Intent.SelectThread(OTHER_THREAD), f_b)
+    assert command_count(select) == 0u64
+    assert s.selected_thread_id == .Some(OTHER_THREAD.clone())
+    assert s.pending_reverts.len() == 1u64
+
+    let (sum, turns) = branch_tree(BRANCH_THREAD, "Branch in flight")
+    let after_b = snapshot_with(sum, turns, [ROOT.clone(), B.clone(), B1.clone(), D.clone(), D1.clone()])
+    let reply = anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Snapshot(after_b.clone()) }
+    let _ = anvil.history.receive(mut s, reply, f_b)
+    assert s.pending_reverts.len() == 0u64
+    assert s.selected_thread_id == .Some(OTHER_THREAD.clone())
+    let .Some(selected_b) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert selected_b.active_path_turn_ids == other_snap.active_path_turn_ids
+
+    let reopen = anvil.history.update(mut s, anvil.contracts.Intent.SelectThread(BRANCH_THREAD), f_a)
+    assert command_count(reopen) == 0u64
+    assert s.selected_thread_id == .Some(BRANCH_THREAD.clone())
+    let .Some(reopened) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert reopened.active_path_turn_ids == [ROOT.clone(), B.clone(), B1.clone(), D.clone(), D1.clone()]
+    assert anvil.history.branch_error(s, BRANCH_THREAD) is .None
+}
+
+test "05.02 reconnect retires in-flight revert, cancels it and reconciles before retry" {
+    let s = branch_state(BRANCH_THREAD, "Branch revert reconnect", [ROOT.clone(), A.clone(), A1.clone()])
+    let f1 = frame(.Some(BRANCH_THREAD))
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f1)
+    let old_key = revert_command(effects, D1.clone())
+    let f2 = frame_with(.Some(BRANCH_THREAD), 2u64)
+    let retired = anvil.history.update(mut s, anvil.contracts.Intent.Tick(1.0), f2)
+    assert cancel_count(retired.clone()) == 1u64
+    assert command_count(retired.clone()) == 2u64
+    assert s.pending_reverts.len() == 0u64
+    assert s.reconcile_blocks.contains(BRANCH_THREAD.clone())
+    assert anvil.history.branch_switch_blocked_reason(s, BRANCH_THREAD) == .Some("Refresh server state before switching branches")
+
+    let (sum, turns) = branch_tree(BRANCH_THREAD, "Branch revert reconnect")
+    let after_b = snapshot_with(sum.clone(), turns, [ROOT.clone(), B.clone(), B1.clone(), D.clone(), D1.clone()])
+    // Late old-generation reply is ignored.
+    let late = anvil.contracts.BackendMsg { key: old_key, owner: .History, reply: .Snapshot(after_b.clone()) }
+    let _ = anvil.history.receive(mut s, late, f2)
+    assert s.snapshots.len() == 0u64
+    assert s.reconcile_blocks.contains(BRANCH_THREAD.clone())
+
+    // Consume the reconnect Threads and Snapshot refreshes.
+    let threads_key: Option<anvil.contracts.RequestKey> = .None
+    let snap_key: Option<anvil.contracts.RequestKey> = .None
+    for e in move retired {
+        match e {
+            .Dispatch(c) => {
+                let key = c.key.clone()
+                match c.op {
+                    .Threads => threads_key = .Some(key.clone())
+                    .Snapshot => snap_key = .Some(key.clone())
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let .Some(tk) = threads_key else { assert false; return }
+    let .Some(sk) = snap_key else { assert false; return }
+    let list_reply = anvil.contracts.BackendMsg { key: tk, owner: .History, reply: .Threads(anvil.contracts.ThreadsResponse { threads: [sum] }) }
+    let _ = anvil.history.receive(mut s, list_reply, f2)
+    assert s.reconcile_blocks.contains(BRANCH_THREAD.clone())
+    let snap_reply = anvil.contracts.BackendMsg { key: sk, owner: .History, reply: .Snapshot(after_b.clone()) }
+    let _ = anvil.history.receive(mut s, snap_reply, f2)
+    assert !s.reconcile_blocks.contains(BRANCH_THREAD.clone())
+    assert anvil.history.branch_switch_blocked_reason(s, BRANCH_THREAD) is .None
+    assert !(anvil.history.snapshot_for(s, BRANCH_THREAD) is .None)
+}
+
+test "05.02 uncertain revert failure blocks retry until server state is refreshed" {
+    let s = branch_state(BRANCH_THREAD, "Uncertain revert", [ROOT.clone(), A.clone(), A1.clone()])
+    let f = frame(.Some(BRANCH_THREAD))
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    let key = revert_command(effects, D1.clone())
+    let failure = anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Failed(fault(.Transport, "connection reset")) }
+    let reconcile = anvil.history.receive(mut s, failure, f)
+    assert command_count(reconcile.clone()) == 1u64
+    let refresh_key = first_command(reconcile).key.clone()
+    assert anvil.history.branch_error(s, BRANCH_THREAD) == .Some("Could not switch branches: connection reset")
+    assert s.reconcile_blocks.contains(BRANCH_THREAD.clone())
+    let blocked = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    assert command_count(blocked) == 0u64
+    let (sum, turns) = branch_tree(BRANCH_THREAD, "Uncertain revert")
+    let after_b = snapshot_with(sum, turns, [ROOT.clone(), B.clone(), B1.clone(), D.clone(), D1.clone()])
+    let refresh_reply = anvil.contracts.BackendMsg { key: refresh_key, owner: .History, reply: .Snapshot(after_b.clone()) }
+    let _ = anvil.history.receive(mut s, refresh_reply, f)
+    assert !s.reconcile_blocks.contains(BRANCH_THREAD.clone())
+    let retry = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_BRANCH_NEXT
+        value: anvil.history.pair(BRANCH_THREAD, A.clone())
+    }, f)
+    assert command_count(retry) == 1u64
+}

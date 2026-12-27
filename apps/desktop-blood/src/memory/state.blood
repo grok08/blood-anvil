@@ -1,0 +1,841 @@
+namespace anvil.memory
+
+// State scope handling, request construction, public projections and the
+// entry points `update` / `receive` for the memory lane.
+
+// ---------------------------------------------------------------------------
+// Scope and request helpers
+// ---------------------------------------------------------------------------
+
+fn effective_key(server: str, generation: u64, project: Option<str>, thread: Option<str>, private: bool) -> anvil.contracts.Scope {
+    anvil.contracts.Scope {
+        server: server.clone()
+        generation: generation
+        project_id: project.clone()
+        thread_id: thread.clone()
+        private: private
+    }
+}
+
+fn effective_scope(s: State, frame: anvil.contracts.FrameContext) -> anvil.contracts.Scope {
+    effective_key(
+        frame.scope.server.clone(),
+        frame.scope.generation,
+        s.effective_project.clone(),
+        frame.scope.thread_id.clone(),
+        frame.scope.private,
+    )
+}
+
+fn scope_with_thread(s: State, frame: anvil.contracts.FrameContext, thread_id: str) -> anvil.contracts.Scope {
+    effective_key(
+        frame.scope.server.clone(),
+        frame.scope.generation,
+        s.effective_project.clone(),
+        .Some(thread_id.clone()),
+        frame.scope.private,
+    )
+}
+
+fn next_key_with_scope(mut s: State, scope: anvil.contracts.Scope, operation: str, entity: str) -> anvil.contracts.RequestKey {
+    s.request_seq += 1
+    anvil.contracts.RequestKey {
+        scope: scope.clone()
+        request_id: s.request_seq
+        operation: operation.clone()
+        entity: entity.clone()
+    }
+}
+
+fn next_key(mut s: State, frame: anvil.contracts.FrameContext, operation: str, entity: str) -> anvil.contracts.RequestKey {
+    let scope = effective_scope(s, frame)
+    next_key_with_scope(mut s, scope, operation, entity)
+}
+
+fn next_key_for_thread(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, operation: str, entity: str) -> anvil.contracts.RequestKey {
+    let scope = scope_with_thread(s, frame, thread_id)
+    next_key_with_scope(mut s, scope, operation, entity)
+}
+
+fn dispatch_effect(key: anvil.contracts.RequestKey, op: anvil.contracts.Operation) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.Dispatch(anvil.contracts.Command { key: key.clone(), owner: .Memory, op: op.clone() })
+}
+
+fn focus_effect(key: str) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.Focus(key.clone())
+}
+
+fn route_effect(intent: anvil.contracts.Intent) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.Route(intent.clone())
+}
+
+fn activate_intent(owner: anvil.contracts.Feature, control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate { owner: owner, control: control.clone(), value: value.clone() }
+}
+
+pub fn memory_scope(s: State) -> str {
+    memory_scope_key(s.effective_project.clone())
+}
+
+pub fn selected_project(s: State) -> Option<str> {
+    s.effective_project.clone()
+}
+
+pub fn new_chat_scope_key(s: State, frame: anvil.contracts.FrameContext) -> str {
+    "new|${frame.scope.server}|${frame.scope.generation}|${memory_scope_key(s.effective_project.clone())}"
+}
+
+pub fn new_chat_draft_scope(s: State, frame: anvil.contracts.FrameContext) -> str {
+    new_chat_scope_key(s, frame)
+}
+
+pub fn thread_scope_key(frame: anvil.contracts.FrameContext, thread_id: str) -> str {
+    "thread|${frame.scope.server}|${frame.scope.generation}|$thread_id"
+}
+
+pub fn project_name(s: State, project_id: str) -> str {
+    if index_of_project(s.projects, project_id) is .Some(i) {
+        return s.projects[i].name.clone()
+    }
+    project_id.clone()
+}
+
+pub fn scope_label(s: State) -> str {
+    match s.effective_project {
+        .Some(id) => "Project ${project_name(s, id)}"
+        .None => "Global memory".clone()
+    }
+}
+
+pub fn active_memory_mode(s: State, frame: anvil.contracts.FrameContext) -> anvil.contracts.ThreadMemoryMode {
+    if frame.scope.thread_id is .Some(thread_id) {
+        let scope = thread_scope_key(frame, thread_id)
+        if str_in_vec(s.local_incognito_scopes, scope) {
+            return .Incognito
+        }
+        if index_of_mode(s.thread_memory_modes, scope) is .Some(i) {
+            return s.thread_memory_modes[i].mode
+        }
+        if s.stored_snapshot is .Some(snapshot) {
+            if snapshot.thread.id == thread_id {
+                return snapshot.thread.memory_mode
+            }
+        }
+        if index_of_thread(s.threads, thread_id) is .Some(i) {
+            return s.threads[i].memory_mode
+        }
+        return .Full
+    }
+    let key = new_chat_scope_key(s, frame)
+    if index_of_mode(s.new_chat_modes, key) is .Some(i) {
+        return s.new_chat_modes[i].mode
+    }
+    if str_in_vec(s.local_incognito_scopes, key) {
+        return .Incognito
+    }
+    .Full
+}
+
+pub fn is_draft_incognito(s: State, frame: anvil.contracts.FrameContext) -> bool {
+    active_memory_mode(s, frame) == .Incognito
+}
+
+pub fn memory_mode_pending_for_selected(s: State, frame: anvil.contracts.FrameContext) -> Option<anvil.contracts.ThreadMemoryMode> {
+    let .Some(thread_id) = frame.scope.thread_id else { return .None }
+    for entry in s.queued_memory_modes {
+        if entry.thread_id == thread_id {
+            return .Some(entry.mode)
+        }
+    }
+    let best_order: u64 = 0
+    let found: Option<anvil.contracts.ThreadMemoryMode> = .None
+    for entry in s.pending_memory_modes {
+        if entry.thread_id == thread_id && entry.order >= best_order {
+            best_order = entry.order
+            found = .Some(entry.mode)
+        }
+    }
+    found
+}
+
+pub fn memory_mode_error(s: State, frame: anvil.contracts.FrameContext) -> Option<str> {
+    let .Some(thread_id) = frame.scope.thread_id else { return .None }
+    if index_of_mode_error(s.memory_mode_errors, thread_id) is .Some(i) {
+        return .Some(s.memory_mode_errors[i].message.clone())
+    }
+    .None
+}
+
+pub fn create_thread_request_for_new_chat(s: State, frame: anvil.contracts.FrameContext) -> anvil.contracts.CreateThreadRequest {
+    let project_id = match s.effective_project {
+        .Some(id) => anvil.contracts.NullableId.Id(id.clone())
+        .None => anvil.contracts.NullableId.Null
+    }
+    anvil.contracts.CreateThreadRequest {
+        memory_mode: .Some(active_memory_mode(s, frame))
+        project_id: project_id
+    }
+}
+
+pub fn memory_snapshot_for_scope(s: State) -> Option<anvil.contracts.MemoryInspectorSnapshot> {
+    let scope_key = memory_scope_key(s.effective_project)
+    match s.inspector_loaded_scope {
+        .Some(key) => {
+            if key == scope_key {
+                return s.inspector_snapshot.clone()
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+pub fn memory_status_for_scope(s: State) -> LoadPhase {
+    let scope_key = memory_scope_key(s.effective_project)
+    match s.inspector_status_scope {
+        .Some(key) => {
+            if key == scope_key {
+                return s.inspector_status.clone()
+            }
+            .Idle
+        }
+        .None => .Idle
+    }
+}
+
+pub fn active_memory_count(s: State) -> Option<u64> {
+    if memory_snapshot_for_scope(s) is .Some(snapshot) {
+        let count: u64 = 0
+        for fact in snapshot.facts {
+            if fact.valid_to.is_none() && fact.superseded_by_id.is_none() {
+                count += 1
+            }
+        }
+        return .Some(count)
+    }
+    .None
+}
+
+pub fn inspector_snapshot(s: State) -> Option<anvil.contracts.MemoryInspectorSnapshot> {
+    s.inspector_snapshot.clone()
+}
+
+pub fn inspector_missing_memory(s: State) -> Option<str> {
+    let .Some(snapshot) = memory_snapshot_for_scope(s) else { return .None }
+    let .Some(memory_id) = s.inspector_highlighted_memory.clone() else { return .None }
+    if snapshot_contains_memory(snapshot, memory_id.clone()) {
+        return .None
+    }
+    .Some(memory_id)
+}
+
+pub fn highlighted_memory(s: State) -> Option<str> {
+    s.inspector_highlighted_memory.clone()
+}
+
+pub fn inspected_turn(s: State) -> Option<str> {
+    s.inspector_inspected_turn.clone()
+}
+
+pub fn profile_update_in_flight(s: State) -> bool {
+    let scope_key = memory_scope_key(s.effective_project)
+    for target in s.pending_profile_updates {
+        if target.scope_key == scope_key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fact_create_in_flight(s: State) -> bool {
+    let scope_key = memory_scope_key(s.effective_project)
+    for target in s.pending_fact_creates {
+        if target.scope_key == scope_key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fact_update_in_flight_for(s: State, fact_id: str) -> bool {
+    for target in s.pending_fact_updates {
+        if target.fact_id == fact_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fact_delete_in_flight_for(s: State, fact_id: str) -> bool {
+    for target in s.pending_fact_deletes {
+        if target.fact_id == fact_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn fact_mutation_in_flight_for(s: State, fact_id: str) -> bool {
+    fact_update_in_flight_for(s, fact_id) || fact_delete_in_flight_for(s, fact_id)
+}
+
+pub fn episode_delete_in_flight_for(s: State, episode_id: str) -> bool {
+    let scope_key = memory_scope_key(s.effective_project)
+    for target in s.pending_episode_deletes {
+        if target.episode_id == episode_id && target.scope_key == scope_key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn memory_feedback_in_flight(s: State) -> bool {
+    let scope_key = memory_scope_key(s.effective_project)
+    for target in s.pending_memory_feedback {
+        if target.scope_key == scope_key {
+            return true
+        }
+    }
+    false
+}
+
+pub fn episode_error(s: State) -> Option<str> {
+    s.memory_manage.episode_error.clone()
+}
+
+pub fn feedback_error(s: State) -> Option<str> {
+    s.memory_manage.feedback_error.clone()
+}
+
+pub fn profile_error(s: State) -> Option<str> {
+    s.profile_error.clone()
+}
+
+pub fn fact_error(s: State) -> Option<str> {
+    s.fact_error.clone()
+}
+
+pub fn project_action_error(s: State) -> Option<str> {
+    s.project_error.clone()
+}
+
+pub fn thread_project_error(s: State, thread_id: str) -> Option<str> {
+    if index_of_thread_error(s.thread_errors, thread_id) is .Some(i) {
+        return .Some(s.thread_errors[i].message.clone())
+    }
+    .None
+}
+
+pub fn project_create_in_flight(s: State) -> bool {
+    !s.pending_project_creates.is_empty()
+}
+
+pub fn project_update_in_flight_for(s: State, project_id: str) -> bool {
+    for target in s.pending_project_updates {
+        if target.project_id == project_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn project_delete_in_flight_for(s: State, project_id: str) -> bool {
+    for target in s.pending_project_deletes {
+        if target.project_id == project_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn project_mutation_in_flight(s: State) -> bool {
+    !s.pending_project_creates.is_empty()
+        || !s.pending_project_updates.is_empty()
+        || !s.pending_project_deletes.is_empty()
+}
+
+pub fn project_delete_blocked_reason(s: State, project_id: str) -> Option<str> {
+    if project_delete_in_flight_for(s, project_id) {
+        return .Some("Deleting this project is already in progress".clone())
+    }
+    if project_update_in_flight_for(s, project_id) {
+        return .Some("Wait for the project save to finish before deleting".clone())
+    }
+    .None
+}
+
+pub fn thread_project_in_flight_for(s: State, thread_id: str) -> bool {
+    for target in s.pending_thread_projects {
+        if target.thread_id == thread_id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn recorded_feedback_verdict_for(s: State, memory_id: str, turn_id: Option<str>) -> Option<anvil.contracts.MemoryFeedbackVerdict> {
+    let .Some(snapshot) = memory_snapshot_for_scope(s) else { return .None }
+    for item in snapshot.feedback {
+        if item.memory_id == memory_id && opt_str_same(item.turn_id, turn_id) {
+            return .Some(item.verdict)
+        }
+    }
+    .None
+}
+
+pub fn feedback_draft_targets(s: State, memory_id: str, turn_id: Option<str>) -> bool {
+    let scope_key = memory_scope_key(s.effective_project)
+    match s.memory_manage.feedback_target {
+        .Some(target) => target.scope_key == scope_key
+            && target.memory_id == memory_id
+            && opt_str_same(target.turn_id, turn_id)
+        .None => false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Selected turn citations
+// ---------------------------------------------------------------------------
+
+pub fn record_turn_citations(mut s: State, thread_id: str, turn_id: str, citations: Vec<anvil.contracts.MemoryCitation>) {
+    for i in 0u64..s.turn_citations.len() {
+        if s.turn_citations[i].thread_id == thread_id && s.turn_citations[i].turn_id == turn_id {
+            s.turn_citations[i].citations = citations.clone()
+            return
+        }
+    }
+    s.turn_citations.push(TurnCitationsEntry {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        citations: citations.clone()
+    })
+}
+
+pub fn sync_thread_snapshot(mut s: State, snapshot: anvil.contracts.ThreadSnapshot) {
+    for turn in snapshot.turns {
+        record_turn_citations(mut s, snapshot.thread.id.clone(), turn.id.clone(), turn.memory_citations.clone())
+    }
+    s.stored_snapshot = .Some(snapshot.clone())
+}
+
+pub fn citations_for_turn(s: State, thread_id: str, turn_id: str) -> Vec<anvil.contracts.MemoryCitation> {
+    for entry in s.turn_citations {
+        if entry.thread_id == thread_id && entry.turn_id == turn_id {
+            return entry.citations.clone()
+        }
+    }
+    []
+}
+
+pub fn citations_for_display(s: State, turn_id: str) -> Vec<anvil.contracts.MemoryCitation> {
+    for entry in s.turn_citations {
+        if entry.turn_id == turn_id {
+            return entry.citations.clone()
+        }
+    }
+    []
+}
+
+fn rendered_turn(s: State, thread_id: str, turn_id: str) -> bool {
+    for entry in s.turn_citations {
+        if entry.thread_id == thread_id && entry.turn_id == turn_id {
+            return true
+        }
+    }
+    if s.stored_snapshot is .Some(snapshot) {
+        if snapshot.thread.id == thread_id {
+            for turn in snapshot.turns {
+                if turn.id == turn_id {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn latest_turn_for(s: State, thread_id: str) -> Option<str> {
+    let latest: Option<str> = .None
+    for entry in s.turn_citations {
+        if entry.thread_id == thread_id {
+            latest = .Some(entry.turn_id.clone())
+        }
+    }
+    if latest is .Some(_) {
+        return latest
+    }
+    if s.stored_snapshot is .Some(snapshot) {
+        if snapshot.thread.id == thread_id {
+            if !snapshot.active_path_turn_ids.is_empty() {
+                let n = snapshot.active_path_turn_ids.len()
+                return .Some(snapshot.active_path_turn_ids[n - 1].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn selected_turn_citations(s: State, frame: anvil.contracts.FrameContext) -> (Option<str>, Vec<anvil.contracts.MemoryCitation>, bool) {
+    let thread_id = match frame.scope.thread_id.clone() {
+        .Some(id) => id
+        .None => match s.stored_snapshot.clone() {
+            .Some(snapshot) => snapshot.thread.id.clone()
+            .None => return (.None, [], true)
+        }
+    }
+    let latest = latest_turn_for(s, thread_id)
+    let inspected: Option<str> = .None
+    if s.inspector_inspected_turn.clone() is .Some(id) {
+        if rendered_turn(s, thread_id, id) {
+            inspected = .Some(id.clone())
+        }
+    }
+    let target = match inspected {
+        .Some(id) => Option.Some(id.clone())
+        .None => latest.clone()
+    }
+    let is_latest = match inspected {
+        .None => true
+        .Some(id) => match latest {
+            .Some(l) => id == l
+            .None => false
+        }
+    }
+    let citations = match target {
+        .Some(id) => citations_for_turn(s, thread_id, id)
+        .None => []
+    }
+    (target, citations, is_latest)
+}
+
+// ---------------------------------------------------------------------------
+// Scope reset helpers
+// ---------------------------------------------------------------------------
+
+fn clear_inspector_snapshot(mut s: State) {
+    s.inspector_snapshot = .None
+    s.inspector_loaded_scope = .None
+    s.inspector_status = .Idle
+    s.inspector_status_scope = .None
+    s.inspector_highlighted_memory = .None
+    s.inspector_inspected_turn = .None
+    s.inspector_generation += 1
+    s.pending_memory_snapshots.clear()
+}
+
+fn clear_memory_scope_state(mut s: State) {
+    clear_inspector_snapshot(mut s)
+    s.memory_facts = FactsUi {}
+    s.profile_error = .None
+    s.fact_error = .None
+    s.pending_profile_updates.clear()
+    s.pending_fact_creates.clear()
+    s.pending_fact_updates.clear()
+    s.pending_fact_deletes.clear()
+    s.memory_manage = ManageUi {}
+    s.pending_episode_deletes.clear()
+    s.pending_memory_feedback.clear()
+}
+
+fn reset_server_state(mut s: State) {
+    let req = s.request_seq
+    let ord = s.order_seq
+    let fs = s.frame_server.clone()
+    let fg = s.frame_generation
+    let fp = s.frame_project.clone()
+    let ft = s.frame_thread.clone()
+    let fpriv = s.frame_private
+    let ep = s.effective_project.clone()
+    s = State {
+        frame_server: fs
+        frame_generation: fg
+        frame_project: fp
+        frame_thread: ft
+        frame_private: fpriv
+        effective_project: ep
+        request_seq: req
+        order_seq: ord
+    }
+}
+
+fn project_in_list(s: State, project_id: str) -> bool {
+    index_of_project(s.projects, project_id).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Inspector actions
+// ---------------------------------------------------------------------------
+
+fn dispatch_memory_snapshot(mut s: State, frame: anvil.contracts.FrameContext, wait_for_extraction: bool) -> anvil.contracts.Effect {
+    s.inspector_generation += 1
+    let generation = s.inspector_generation
+    let scope_key = memory_scope_key(s.effective_project)
+    s.inspector_status = .Loading
+    s.inspector_status_scope = .Some(scope_key.clone())
+    let op_name = if wait_for_extraction { OP_MEMORY_REFRESH } else { OP_MEMORY_READ }
+    let key = next_key(mut s, frame, op_name, scope_key.clone())
+    let request_id = key.request_id
+    s.pending_memory_snapshots.push(PendingMemorySnapshot {
+        request_id: request_id
+        scope_key: scope_key
+        generation: generation
+    })
+    dispatch_effect(key, .Memory)
+}
+
+fn ensure_inspector_loaded(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if !s.inspector_open {
+        return []
+    }
+    let scope_key = memory_scope_key(s.effective_project.clone())
+    let status_scope = s.inspector_status_scope.clone()
+    if status_scope is .Some(key) {
+        if key == scope_key {
+            match s.inspector_status.clone() {
+                .Loading => return []
+                .Ready => {
+                    let loaded = match s.inspector_loaded_scope.clone() {
+                        .Some(loaded_key) => loaded_key == scope_key
+                        .None => false
+                    }
+                    if loaded && s.inspector_snapshot.is_some() {
+                        return []
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    [dispatch_memory_snapshot(mut s, frame, false)]
+}
+
+fn open_inspector(mut s: State, frame: anvil.contracts.FrameContext, trigger_scope: str, trigger_key: str) -> Vec<anvil.contracts.Effect> {
+    s.inspector_open = true
+    s.inspector_trigger_scope = .Some(trigger_scope.clone())
+    s.inspector_trigger_key = .Some(trigger_key.clone())
+    ensure_inspector_loaded(mut s, frame)
+}
+
+fn dismiss_inspector(mut s: State) -> Vec<anvil.contracts.Effect> {
+    s.inspector_open = false
+    s.inspector_highlighted_memory = .None
+    s.inspector_inspected_turn = .None
+    let trigger_scope = s.inspector_trigger_scope.take()
+    let trigger_key = s.inspector_trigger_key.take()
+    let _ = trigger_scope
+    match trigger_key {
+        .Some(key) => [focus_effect(key)]
+        .None => [focus_effect(MEMORY_INSPECTOR_TRIGGER_KEY.clone())]
+    }
+}
+
+fn select_project_local(mut s: State, frame: anvil.contracts.FrameContext, value: str) -> Vec<anvil.contracts.Effect> {
+    let next_project: Option<str> = if value == "" { .None } else { .Some(value.clone()) }
+    let effects: Vec<anvil.contracts.Effect> = []
+    let same = opt_str_same(s.effective_project, next_project)
+    if !same {
+        let .Some(id) = next_project else {
+            s.effective_project = .None
+            clear_memory_scope_state(mut s)
+            effects.push(route_effect(activate_intent(.Shell, ROUTE_SHELL_PROJECT_FILTER, "")))
+            if s.inspector_open {
+                effects.push(dispatch_memory_snapshot(mut s, frame, false))
+            }
+            return effects
+        }
+        if !project_in_list(s, id) {
+            s.project_error = .Some("Project is no longer available.".clone())
+            return effects
+        }
+        s.effective_project = .Some(id.clone())
+        clear_memory_scope_state(mut s)
+        effects.push(route_effect(activate_intent(.Shell, ROUTE_SHELL_PROJECT_FILTER, id)))
+        if s.inspector_open {
+            effects.push(dispatch_memory_snapshot(mut s, frame, false))
+        }
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Scope synchronization
+// ---------------------------------------------------------------------------
+
+fn sync_scope(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    let server_changed = s.frame_server != frame.scope.server || s.frame_generation != frame.scope.generation
+    if server_changed {
+        let old_server = s.frame_server.clone()
+        let old_generation = s.frame_generation
+        let first = old_server == "" && old_generation == 0
+        s.frame_server = frame.scope.server.clone()
+        s.frame_generation = frame.scope.generation
+        s.frame_project = frame.scope.project_id.clone()
+        s.frame_thread = frame.scope.thread_id.clone()
+        s.frame_private = frame.scope.private
+        s.effective_project = frame.scope.project_id.clone()
+        if !first {
+            reset_server_state(mut s)
+        }
+        return effects
+    }
+    if !opt_str_same(s.frame_project, frame.scope.project_id) {
+        s.frame_project = frame.scope.project_id.clone()
+        s.effective_project = frame.scope.project_id.clone()
+        clear_memory_scope_state(mut s)
+        if s.inspector_open {
+            effects.push(dispatch_memory_snapshot(mut s, frame, false))
+        }
+    }
+    if !opt_str_same(s.frame_thread, frame.scope.thread_id) || s.frame_private != frame.scope.private {
+        s.frame_thread = frame.scope.thread_id.clone()
+        s.frame_private = frame.scope.private
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap
+// ---------------------------------------------------------------------------
+
+fn bootstrap_effects(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if s.projects_status is .Idle || s.projects_status is .Failed(_) {
+        if s.projects_status != .Loading {
+            let key = next_key(mut s, frame, OP_PROJECTS_LIST, "")
+            s.projects_status = .Loading
+            effects.push(dispatch_effect(key, .Projects))
+        }
+    }
+    if s.threads_status is .Idle || s.threads_status is .Failed(_) {
+        if s.threads_status != .Loading {
+            let key = next_key(mut s, frame, OP_THREADS_LIST, "")
+            s.threads_status = .Loading
+            effects.push(dispatch_effect(key, .Threads))
+        }
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Update entry point
+// ---------------------------------------------------------------------------
+
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects = sync_scope(mut s, frame)
+    match intent {
+        .Activate { owner, control, value } => {
+            if owner == .Memory {
+                let more = handle_activate(mut s, control, value, frame)
+                effects.append_move(move more)
+            }
+        }
+        .Navigate(feature) => {
+            if feature == .Memory {
+                let more = bootstrap_effects(mut s, frame)
+                effects.append_move(move more)
+            }
+        }
+        _ => {}
+    }
+    effects
+}
+
+fn handle_activate(mut s: State, control: str, value: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    // Bootstrap and project filter selection.
+    if control == "memory-bootstrap" || control == "projects-refresh" {
+        let effects: Vec<anvil.contracts.Effect> = []
+        let more = bootstrap_effects(mut s, frame)
+        effects.append_move(move more)
+        return effects
+    }
+    if control == "project-select" {
+        return select_project_local(mut s, frame, value)
+    }
+    // Projects and thread membership (06.01).
+    if control == PROJECT_NEW_OPEN_KEY || control == PROJECT_CREATE_SAVE_KEY || control == PROJECT_CREATE_CANCEL_KEY
+        || control == PROJECT_CREATE_NAME_KEY || control == PROJECT_CREATE_DESCRIPTION_KEY || control == PROJECT_CREATE_INSTRUCTIONS_KEY
+        || control == "project-edit-open" || control == "project-edit-save" || control == "project-edit-cancel"
+        || control == "project-edit-name" || control == "project-edit-description" || control == "project-edit-instructions"
+        || control == "project-delete-open" || control == "project-delete-confirm" || control == "project-delete-cancel"
+        || control == "thread-project-open" || control == "thread-project-cancel" || control == "thread-project-option" {
+        return handle_project_control(mut s, control, value, frame)
+    }
+    // Memory mode (06.02).
+    if control == MEMORY_MODE_TRIGGER_KEY || control == "memory-mode-escape" || control == "memory-mode-option" {
+        return handle_mode_control(mut s, control, value, frame)
+    }
+    // Inspector and citations (06.03).
+    if control == "memory-inspector-open" || control == "memory-inspector-toggle" || control == MEMORY_INSPECTOR_CLOSE_KEY
+        || control == "memory-inspector-escape" || control == MEMORY_INSPECTOR_REFRESH_KEY || control == MEMORY_INSPECTOR_RETRY_KEY {
+        return handle_inspector_control(mut s, control, value, frame)
+    }
+    // Citation pills use keys of the form memory-citations-<thread>-<turn>-pill-<index>.
+    if control.starts_with("memory-citations-") {
+        return handle_citation_pill(mut s, control, frame)
+    }
+    // Profile and facts (06.04).
+    if control == MEMORY_PROFILE_OPEN_KEY || control == MEMORY_PROFILE_CANCEL_KEY || control == MEMORY_PROFILE_SAVE_KEY
+        || control == MEMORY_PROFILE_INSTRUCTIONS_KEY || control == MEMORY_PROFILE_TONE_KEY || control == MEMORY_PROFILE_CODE_FIRST_KEY
+        || control == MEMORY_PROFILE_NEW_DOMAIN_KEY || control == MEMORY_PROFILE_ADD_DOMAIN_KEY || control == "memory-profile-conciseness"
+        || control == "memory-profile-units" || control == "memory-profile-level" || control == "memory-profile-remove-domain"
+        || control == MEMORY_FACT_NEW_OPEN_KEY || control == MEMORY_FACT_NEW_CANCEL_KEY || control == MEMORY_FACT_NEW_SAVE_KEY
+        || control == MEMORY_FACT_NEW_ENTITY_KEY || control == MEMORY_FACT_NEW_STATEMENT_KEY || control == MEMORY_FACT_NEW_PIN_KEY
+        || control == "memory-fact-new-bucket" || control == "memory-fact-edit" || control == MEMORY_FACT_EDIT_INPUT_KEY
+        || control == "memory-fact-edit-save" || control == "memory-fact-edit-cancel" || control == "memory-fact-pin"
+        || control == "memory-fact-archive" || control == "memory-fact-delete" || control == "memory-fact-delete-confirm"
+        || control == "memory-fact-delete-cancel" {
+        return handle_facts_control(mut s, control, value, frame)
+    }
+    // Episodes and feedback (06.05).
+    if control == "memory-episode-delete" || control == "memory-episode-delete-confirm" || control == "memory-episode-delete-cancel"
+        || control == "memory-feedback-verdict" || control == FEEDBACK_NOTE_CONTROL || control == FEEDBACK_SUBMIT_CONTROL
+        || control.starts_with("memory-feedback-") {
+        return handle_manage_control(mut s, control, value, frame)
+    }
+    []
+}
+
+fn handle_inspector_control(mut s: State, control: str, _value: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if control == "memory-inspector-open" || control == "memory-inspector-toggle" {
+        if s.inspector_open && control == "memory-inspector-toggle" {
+            return dismiss_inspector(mut s)
+        }
+        let trigger_key = if control == "memory-inspector-toggle" {
+            MEMORY_INSPECTOR_TRIGGER_KEY.clone()
+        } else {
+            "memory-inspector-open".clone()
+        }
+        return open_inspector(mut s, frame, "memory".clone(), trigger_key)
+    }
+    if control == MEMORY_INSPECTOR_CLOSE_KEY || control == "memory-inspector-escape" {
+        return dismiss_inspector(mut s)
+    }
+    if control == MEMORY_INSPECTOR_REFRESH_KEY {
+        return [dispatch_memory_snapshot(mut s, frame, true)]
+    }
+    if control == MEMORY_INSPECTOR_RETRY_KEY {
+        return [dispatch_memory_snapshot(mut s, frame, false)]
+    }
+    []
+}
+
+fn handle_citation_pill(mut s: State, control: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    for ei in 0u64..s.turn_citations.len() {
+        let thread_id = s.turn_citations[ei].thread_id.clone()
+        let turn_id = s.turn_citations[ei].turn_id.clone()
+        let idx = 0u64
+        while idx < s.turn_citations[ei].citations.len() {
+            let key = turn_citation_pill_key(thread_id.clone(), turn_id.clone(), idx)
+            if key == control {
+                let memory_id = s.turn_citations[ei].citations[idx].memory_id.clone()
+                s.inspector_highlighted_memory = .Some(memory_id)
+                s.inspector_inspected_turn = .Some(turn_id.clone())
+                let scope = "timeline-turn-$turn_id"
+                return open_inspector(mut s, frame, scope, key)
+            }
+            idx += 1
+        }
+    }
+    []
+}

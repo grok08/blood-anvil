@@ -1,0 +1,283 @@
+﻿namespace anvil.tests.history
+
+const VIEW_THREAD: str = "thread-branch-a"
+const VIEW_MANAGE_A: str = "thread-view-alpha"
+const VIEW_MANAGE_B: str = "thread-view-beta"
+
+struct HistoryHarness {
+    s: anvil.history.State
+    effects: Vec<anvil.contracts.Effect>
+    frame: anvil.contracts.FrameContext
+}
+
+fn harness_draw(h: HistoryHarness, mut v: ui.View<anvil.contracts.Intent>) {
+    anvil.history.view(h.s, h.frame, mut v)
+}
+
+fn harness_on(mut h: HistoryHarness, move msg: anvil.contracts.Intent, move cmds: ui.Cmds<anvil.contracts.Intent>) -> ui.Cmds<anvil.contracts.Intent> {
+    let input_frame = h.frame.clone()
+    let out = anvil.history.update(mut h.s, msg, input_frame)
+    for e in move out { h.effects.push(e) }
+    move cmds
+}
+
+fn open_history(h: HistoryHarness) -> ui.Scene<anvil.contracts.Intent> {
+    let w = ui.Scene.open<anvil.contracts.Intent>(512u64, h.frame.width, h.frame.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(h, mut sh, ui.OutlineText {}, harness_draw)
+    w
+}
+
+fn click_history(mut h: HistoryHarness, id: ui.Id) {
+    let w = open_history(h)
+    w.input_with(mut h, ui.Input.Activate { id: id }, harness_draw, harness_on)
+}
+
+fn speak_history(h: HistoryHarness, id: ui.Id) -> str {
+    let w = open_history(h)
+    w.a11y.speak(id)
+}
+
+fn has_rect_history(h: HistoryHarness, id: ui.Id) -> bool {
+    let w = open_history(h)
+    match w.rect_of(id) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+fn view_manage_state() -> anvil.history.State {
+    let s = base_state()
+    let sum_a = summary(VIEW_MANAGE_A, "Alpha conversation", "2026-12-16T10:00:00.000Z", .Some("turn-view-alpha"))
+    let sum_b = summary(VIEW_MANAGE_B, "Beta conversation", "2026-12-16T11:00:00.000Z", .Some("turn-view-beta"))
+    let snap_a = snapshot_with(sum_a, [make_turn(VIEW_MANAGE_A, "turn-view-alpha", .None, "Alpha prompt", "Alpha answer.")], ["turn-view-alpha"])
+    let snap_b = snapshot_with(sum_b, [make_turn(VIEW_MANAGE_B, "turn-view-beta", .None, "Beta prompt", "Beta answer.")], ["turn-view-beta"])
+    anvil.history.attach_snapshot(mut s, snap_a)
+    anvil.history.attach_snapshot(mut s, snap_b)
+    s.selected_thread_id = .Some(VIEW_MANAGE_A)
+    s
+}
+
+test "05.01 view renders branch positions and enables only valid sibling directions" {
+    let s = branch_state(VIEW_THREAD, "Branch switch review", [ROOT.clone(), A.clone(), A1.clone()])
+    let h = HistoryHarness { s: s, effects: [], frame: frame(.Some(VIEW_THREAD)) }
+    let group_id = turn_col_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_group_key(VIEW_THREAD, A.clone()))
+    let counter_id = branch_nav_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_counter_key(VIEW_THREAD, A.clone()))
+    let prev_id = branch_nav_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_prev_key(VIEW_THREAD, A.clone()))
+    let next_id = branch_nav_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_next_key(VIEW_THREAD, A.clone()))
+    let branch_here_id = turn_col_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_from_here_key(VIEW_THREAD, A.clone()))
+    let group_speak = speak_history(h, group_id)
+    assert group_speak.contains("Branch 1 of 2")
+    assert speak_history(h, counter_id).contains("1 / 2")
+    let prev_speak = speak_history(h, prev_id)
+    assert prev_speak.contains("Previous branch")
+    assert prev_speak.contains("dimmed")
+    assert prev_speak.contains("Already at the first sibling branch")
+    assert !speak_history(h, next_id).contains("dimmed")
+    assert !speak_history(h, branch_here_id).contains("dimmed")
+    let a1_counter = branch_nav_id(VIEW_THREAD, A1.clone()).child(anvil.history.branch_counter_key(VIEW_THREAD, A1.clone()))
+    assert speak_history(h, a1_counter).contains("1 / 2")
+    let root_counter = branch_nav_id(VIEW_THREAD, ROOT.clone()).child(anvil.history.branch_counter_key(VIEW_THREAD, ROOT.clone()))
+    assert speak_history(h, root_counter).contains("1 / 1")
+    let root_next = branch_nav_id(VIEW_THREAD, ROOT.clone()).child(anvil.history.branch_next_key(VIEW_THREAD, ROOT.clone()))
+    assert speak_history(h, root_next).contains("dimmed")
+    // Sibling turns outside the active path are not rendered in the active transcript.
+    assert !has_rect_history(h, turn_col_id(VIEW_THREAD, B.clone()))
+}
+
+test "05.02 clicking Next branch dispatches one revert intent to the sibling latest leaf" {
+    let s = branch_state(VIEW_THREAD, "Click branch next", [ROOT.clone(), A.clone(), A1.clone()])
+    let h = HistoryHarness { s: s, effects: [], frame: frame(.Some(VIEW_THREAD)) }
+    let next_id = branch_nav_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_next_key(VIEW_THREAD, A.clone()))
+    let before = anvil.history.selected_snapshot(h.s)
+    click_history(mut h, next_id)
+    assert h.s.pending_reverts.len() == 1u64
+    assert command_count(h.effects.clone()) == 1u64
+    let cmd = first_command(h.effects.clone())
+    assert cmd.key.operation == "revert_thread"
+    assert cmd.key.entity == VIEW_THREAD
+    match cmd.op {
+        .Revert(request) => assert request.to_turn_id == .Some(D1.clone())
+        _ => assert false
+    }
+    assert same_snapshot(anvil.history.selected_snapshot(h.s), before)
+    // The Next button becomes disabled while the branch switch is pending.
+    let next_speak = speak_history(h, next_id)
+    assert next_speak.contains("dimmed")
+    assert next_speak.contains("Waiting for the current branch switch to finish")
+}
+
+test "05.02 active turn disables branch controls and refuses clicks without side effects" {
+    let s = branch_state(VIEW_THREAD, "Active guard view", [ROOT.clone(), A.clone(), A1.clone()])
+    anvil.history.set_thread_active(mut s, VIEW_THREAD, true)
+    let h = HistoryHarness { s: s, effects: [], frame: frame(.Some(VIEW_THREAD)) }
+    let branch_here_id = turn_col_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_from_here_key(VIEW_THREAD, A.clone()))
+    let next_id = branch_nav_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_next_key(VIEW_THREAD, A.clone()))
+    let branch_speak = speak_history(h, branch_here_id)
+    assert branch_speak.contains("dimmed")
+    assert branch_speak.contains("active turn")
+    let next_speak = speak_history(h, next_id)
+    assert next_speak.contains("dimmed")
+    assert next_speak.contains("active turn")
+    click_history(mut h, branch_here_id)
+    click_history(mut h, next_id)
+    assert h.s.branch_parent is .None
+    assert h.s.pending_reverts.len() == 0u64
+    assert h.effects.len() == 0u64
+}
+
+test "05.02 branch banner and branch error render with cancellable parent" {
+    let s = branch_state(VIEW_THREAD, "Banner view", [ROOT.clone(), A.clone(), A1.clone()])
+    let _ = anvil.history.branch_from_here(mut s, VIEW_THREAD, A.clone())
+    let h = HistoryHarness { s: s, effects: [], frame: frame(.Some(VIEW_THREAD)) }
+    let banner_id = selected_id().child(anvil.history.branch_banner_key(.Some(VIEW_THREAD)))
+    let cancel_id = selected_id().child(anvil.history.branch_cancel_key(.Some(VIEW_THREAD)))
+    assert speak_history(h, banner_id).contains("Branching from turn turn-branch-a")
+    assert has_rect_history(h, cancel_id)
+    assert !has_rect_history(h, selected_id().child(anvil.history.branch_banner_key(.None)))
+    click_history(mut h, cancel_id)
+    assert h.s.branch_parent is .None
+    assert !has_rect_history(h, banner_id)
+
+    // Explicit root banner wording.
+    let _ = anvil.history.set_branch_parent(mut h.s, .Some(.Root))
+    let root_banner = speak_history(h, banner_id)
+    assert root_banner.contains("Branch parent is root")
+}
+
+test "05.03 fork button renders, dispatches one fork and disables while in flight" {
+    let s = branch_state(VIEW_THREAD, "Fork view", [ROOT.clone(), A.clone(), A1.clone()])
+    let h = HistoryHarness { s: s, effects: [], frame: frame(.Some(VIEW_THREAD)) }
+    let fork_id = turn_col_id(VIEW_THREAD, A.clone()).child(anvil.history.fork_key(VIEW_THREAD, A.clone()))
+    assert speak_history(h, fork_id).contains("Fork as a new chat")
+    assert !speak_history(h, fork_id).contains("dimmed")
+    click_history(mut h, fork_id)
+    assert h.s.pending_forks.len() == 1u64
+    assert command_count(h.effects.clone()) == 1u64
+    let cmd = first_command(h.effects.clone())
+    assert cmd.key.operation == "fork_thread"
+    match cmd.op {
+        .Fork(request) => assert request.from_turn_id == .Some(A.clone())
+        _ => assert false
+    }
+    let busy_speak = speak_history(h, fork_id)
+    assert busy_speak.contains("dimmed")
+    assert busy_speak.contains("Waiting for the current fork to finish")
+    let status_id = turn_col_id(VIEW_THREAD, A.clone()).child(anvil.history.fork_status_key(VIEW_THREAD, A.clone()))
+    assert speak_history(h, status_id).contains("Forking conversation")
+    let root_fork_id = selected_id().child(anvil.history.fork_root_key(VIEW_THREAD))
+    assert speak_history(h, root_fork_id).contains("Fork from start")
+}
+
+test "05.04 rename panel validates blank title, keeps editor open and cancels without dispatch" {
+    let s = view_manage_state()
+    let manage_frame = frame(.Some(VIEW_MANAGE_A))
+    let h = HistoryHarness { s: s, effects: [], frame: manage_frame.clone() }
+    let rename_open_path = thread_menu_id(VIEW_MANAGE_A).child(anvil.history.thread_rename_open_key(VIEW_MANAGE_A))
+    click_history(mut h, thread_actions_id(VIEW_MANAGE_A))
+    assert h.s.thread_menu_open == .Some(VIEW_MANAGE_A.clone())
+    assert has_rect_history(h, rename_open_path)
+    click_history(mut h, rename_open_path)
+    assert h.s.renaming_thread_id == .Some(VIEW_MANAGE_A.clone())
+    assert h.s.rename_title == "Alpha conversation"
+    let panel = rename_panel_id(VIEW_MANAGE_A)
+    assert has_rect_history(h, panel)
+    let input_id = panel.child(anvil.history.thread_rename_input_key(VIEW_MANAGE_A))
+    assert has_rect_history(h, input_id)
+    // Simulate typing a blank title through the field control message.
+    let _ = anvil.history.update(mut h.s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_RENAME_INPUT
+        value: "   "
+    }, manage_frame.clone())
+    let save_id = panel.child("history-rename-buttons-${VIEW_MANAGE_A}").child(anvil.history.thread_rename_save_key(VIEW_MANAGE_A))
+    click_history(mut h, save_id)
+    assert h.s.pending_renames.len() == 0u64
+    assert h.effects.len() == 0u64
+    let error_id = panel.child(anvil.history.thread_action_error_key(VIEW_MANAGE_A))
+    assert speak_history(h, error_id).contains("Title must not be empty.")
+    assert has_rect_history(h, panel)
+    let cancel_id = panel.child("history-rename-buttons-${VIEW_MANAGE_A}").child(anvil.history.thread_rename_cancel_key(VIEW_MANAGE_A))
+    click_history(mut h, cancel_id)
+    assert h.s.renaming_thread_id is .None
+    assert anvil.history.thread_action_error(h.s, VIEW_MANAGE_A) is .None
+    assert !has_rect_history(h, panel)
+    assert h.effects.len() == 0u64
+    assert anvil.history.thread_title(h.s, VIEW_MANAGE_A) == .Some("Alpha conversation")
+}
+
+test "05.04 delete confirmation disables active-turn deletion and cancel closes the panel" {
+    let s = view_manage_state()
+    anvil.history.set_thread_active(mut s, VIEW_MANAGE_B, true)
+    s.selected_thread_id = .Some(VIEW_MANAGE_B.clone())
+    let h = HistoryHarness { s: s, effects: [], frame: frame(.Some(VIEW_MANAGE_B)) }
+    click_history(mut h, thread_actions_id(VIEW_MANAGE_B))
+    let delete_open_path = thread_menu_id(VIEW_MANAGE_B).child(anvil.history.thread_delete_open_key(VIEW_MANAGE_B))
+    click_history(mut h, delete_open_path)
+    assert h.s.delete_confirmation_thread_id == .Some(VIEW_MANAGE_B.clone())
+    let panel = delete_panel_id(VIEW_MANAGE_B)
+    let confirm_id = panel.child("history-delete-buttons-${VIEW_MANAGE_B}").child(anvil.history.thread_delete_confirm_key(VIEW_MANAGE_B))
+    let confirm_speak = speak_history(h, confirm_id)
+    assert confirm_speak.contains("dimmed")
+    assert confirm_speak.contains("Wait for the active turn to finish before deleting")
+    let reason_id = panel.child(anvil.history.thread_delete_reason_key(VIEW_MANAGE_B))
+    assert speak_history(h, reason_id).contains("Wait for the active turn to finish before deleting")
+    click_history(mut h, confirm_id)
+    assert h.s.pending_deletes.len() == 0u64
+    assert h.effects.len() == 0u64
+    let cancel_id = panel.child("history-delete-buttons-${VIEW_MANAGE_B}").child(anvil.history.thread_delete_cancel_key(VIEW_MANAGE_B))
+    click_history(mut h, cancel_id)
+    assert h.s.delete_confirmation_thread_id is .None
+    assert !has_rect_history(h, panel)
+    assert anvil.history.thread_known(h.s, VIEW_MANAGE_B.clone())
+}
+
+test "05.04 delete panel failure shows scoped status, stays open and enables confirmed retry" {
+    let s = view_manage_state()
+    let delete_frame = frame(.Some(VIEW_MANAGE_A))
+    let h = HistoryHarness { s: s, effects: [], frame: delete_frame.clone() }
+    assert anvil.history.begin_delete_thread(mut h.s, VIEW_MANAGE_A)
+    let panel = delete_panel_id(VIEW_MANAGE_A)
+    let confirm_id = panel.child("history-delete-buttons-${VIEW_MANAGE_A}").child(anvil.history.thread_delete_confirm_key(VIEW_MANAGE_A))
+    click_history(mut h, confirm_id)
+    assert h.s.pending_deletes.len() == 1u64
+    let cmd = first_command(h.effects.clone())
+    let key = cmd.key.clone()
+    let failed = anvil.history.receive(mut h.s, anvil.contracts.BackendMsg {
+        key: key
+        owner: .History
+        reply: .Failed(fault(.InvalidRequest, "simulated delete refusal"))
+    }, delete_frame)
+    assert failed.len() == 0u64
+    let error_id = panel.child(anvil.history.thread_action_error_key(VIEW_MANAGE_A))
+    assert speak_history(h, error_id).contains("Could not delete conversation: simulated delete refusal")
+    assert has_rect_history(h, panel)
+    assert !speak_history(h, confirm_id).contains("dimmed")
+    click_history(mut h, confirm_id)
+    assert h.s.pending_deletes.len() == 1u64
+}
+
+test "05.01 history view renders in light, dark, normal and compact sizes without missing branch controls" {
+    for dark in [false, true] {
+        let s = branch_state(VIEW_THREAD, "Theme review", [ROOT.clone(), A.clone(), A1.clone()])
+        let frame_compact = anvil.contracts.FrameContext {
+            scope: anvil.contracts.Scope { server: SERVER, generation: 1u64, thread_id: .Some(VIEW_THREAD.clone()) }
+            now_seconds: 0.0
+            width: 360.0
+            height: 320.0
+            dark: dark
+        }
+        let h = HistoryHarness { s: s, effects: [], frame: frame(.Some(VIEW_THREAD)) }
+        let w = open_history(h)
+        assert w.node_count() > 1u64
+        let counter_id = branch_nav_id(VIEW_THREAD, A.clone()).child(anvil.history.branch_counter_key(VIEW_THREAD, A.clone()))
+        assert !(w.rect_of(counter_id) is .None)
+        let s2 = branch_state(VIEW_THREAD, "Theme review", [ROOT.clone(), A.clone(), A1.clone()])
+        let hc = HistoryHarness { s: s2, effects: [], frame: frame_compact }
+        let wc = open_history(hc)
+        assert wc.node_count() > 1u64
+        assert wc.a11y_count() > 0u64
+        let counter_compact = wc.a11y.speak(counter_id)
+        assert counter_compact.contains("1 / 2")
+    }
+}

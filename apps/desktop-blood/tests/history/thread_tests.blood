@@ -1,0 +1,424 @@
+﻿namespace anvil.tests.history
+
+const MANAGE_A: str = "thread-manage-alpha"
+const MANAGE_B: str = "thread-manage-beta"
+const MANAGE_TURN_A: str = "turn-manage-alpha"
+const MANAGE_TURN_B: str = "turn-manage-beta"
+
+fn manage_snapshot(thread_id: str, title: str, updated_at: str, turn_id: str, prompt: str, answer: str) -> anvil.contracts.ThreadSnapshot {
+    let sum = summary(thread_id, title, updated_at, .Some(turn_id.clone()))
+    let turn = make_turn(thread_id, turn_id.clone(), .None, prompt, answer)
+    snapshot_with(sum, [turn], [turn_id.clone()])
+}
+
+fn manage_pair_state() -> anvil.history.State {
+    let s = base_state()
+    let snap_a = manage_snapshot(MANAGE_A, "Alpha conversation", "2026-12-16T10:00:00.000Z", MANAGE_TURN_A, "Alpha prompt", "Alpha answer.")
+    let snap_b = manage_snapshot(MANAGE_B, "Beta conversation", "2026-12-16T11:00:00.000Z", MANAGE_TURN_B, "Beta prompt", "Beta answer.")
+    anvil.history.attach_snapshot(mut s, snap_a)
+    anvil.history.attach_snapshot(mut s, snap_b)
+    s.selected_thread_id = .Some(MANAGE_A)
+    s
+}
+
+fn make_long_title() -> str {
+    let out = ""
+    for i in 0..161u64 {
+        if i >= 0u64 { out.push("a") }
+    }
+    out
+}
+
+fn delete_command(effects: Vec<anvil.contracts.Effect>, thread_id: str) -> anvil.contracts.RequestKey {
+    assert command_count(effects) == 1u64
+    let cmd = first_command(effects)
+    assert cmd.owner == .History
+    assert cmd.key.operation == "delete_thread"
+    assert cmd.key.entity == thread_id
+    let key = cmd.key.clone()
+    match cmd.op {
+        .DeleteThread => {}
+        _ => assert false
+    }
+    key
+}
+
+test "05.04 rename validates blank and overlong titles; cancel leaves state untouched" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    let before = anvil.history.snapshot_for(s, MANAGE_A)
+    assert anvil.history.begin_rename_thread(mut s, MANAGE_A)
+    assert s.renaming_thread_id == .Some(MANAGE_A.clone())
+    assert s.rename_title == "Alpha conversation"
+    let blank = anvil.history.rename_thread(mut s, f, MANAGE_A, "   ")
+    assert command_count(blank) == 0u64
+    assert s.pending_renames.len() == 0u64
+    assert anvil.history.thread_action_error(s, MANAGE_A) == .Some("Title must not be empty.")
+    assert anvil.history.thread_title(s, MANAGE_A) == .Some("Alpha conversation")
+    assert same_snapshot(anvil.history.snapshot_for(s, MANAGE_A), before)
+
+    let overlong = anvil.history.rename_thread(mut s, f, MANAGE_A, make_long_title())
+    assert command_count(overlong) == 0u64
+    assert anvil.history.thread_action_error(s, MANAGE_A) == .Some("Title must be 160 characters or fewer.")
+    assert s.renaming_thread_id == .Some(MANAGE_A.clone())
+
+    assert anvil.history.cancel_rename_thread(mut s)
+    assert s.renaming_thread_id is .None
+    assert s.rename_title == ""
+    assert anvil.history.thread_action_error(s, MANAGE_A) is .None
+    assert anvil.history.thread_title(s, MANAGE_A) == .Some("Alpha conversation")
+    assert same_snapshot(anvil.history.snapshot_for(s, MANAGE_A), before)
+    assert s.selected_thread_id == .Some(MANAGE_A)
+}
+
+test "05.04 switching rename editors clears previous validation error and opens destination" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    assert anvil.history.begin_rename_thread(mut s, MANAGE_A)
+    let _ = anvil.history.rename_thread(mut s, f, MANAGE_A, "   ")
+    assert anvil.history.thread_action_error(s, MANAGE_A) == .Some("Title must not be empty.")
+    assert anvil.history.begin_rename_thread(mut s, MANAGE_B)
+    assert s.renaming_thread_id == .Some(MANAGE_B.clone())
+    assert s.rename_title == "Beta conversation"
+    assert anvil.history.thread_action_error(s, MANAGE_A) is .None
+    assert anvil.history.thread_action_error(s, MANAGE_B) is .None
+    assert s.selected_thread_id == .Some(MANAGE_A)
+}
+
+test "05.04 rename failure preserves threads, selection and snapshot and keeps editor open" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    let before = anvil.history.snapshot_for(s, MANAGE_A)
+    assert anvil.history.begin_rename_thread(mut s, MANAGE_A)
+    let effects = anvil.history.rename_thread(mut s, f, MANAGE_A, "  Proposed new title  ")
+    let cmd = first_command(effects)
+    let key = cmd.key.clone()
+    assert cmd.owner == .History
+    match cmd.op {
+        .UpdateThread(request) => {
+            assert request.title == .Some("Proposed new title".clone())
+            assert request.memory_mode is .None
+            assert request.project_id is .Omitted
+        }
+        _ => assert false
+    }
+    assert s.pending_renames.len() == 1u64
+    let failed = anvil.history.receive(mut s, anvil.contracts.BackendMsg {
+        key: key
+        owner: .History
+        reply: .Failed(fault(.InvalidRequest, "simulated rename refusal"))
+    }, f)
+    assert failed.len() == 0u64
+    assert s.pending_renames.len() == 0u64
+    assert s.selected_thread_id == .Some(MANAGE_A)
+    assert same_snapshot(anvil.history.snapshot_for(s, MANAGE_A), before)
+    assert anvil.history.thread_title(s, MANAGE_A) == .Some("Alpha conversation")
+    assert anvil.history.thread_action_error(s, MANAGE_A) == .Some("Could not rename conversation: simulated rename refusal")
+    assert s.renaming_thread_id == .Some(MANAGE_A.clone())
+    assert anvil.history.cancel_rename_thread(mut s)
+    assert anvil.history.thread_action_error(s, MANAGE_A) is .None
+    assert anvil.history.thread_title(s, MANAGE_A) == .Some("Alpha conversation")
+    assert same_snapshot(anvil.history.snapshot_for(s, MANAGE_A), before)
+}
+
+test "05.04 rename applies server summary before changing selection, reorders rail and keeps turns" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    let before_snap = anvil.history.snapshot_for(s, MANAGE_A)
+    assert s.threads[0].id == MANAGE_B
+    assert s.threads[1].id == MANAGE_A
+    assert anvil.history.begin_rename_thread(mut s, MANAGE_A)
+    let effects = anvil.history.rename_thread(mut s, f, MANAGE_A, "  Renamed conversation  ")
+    let key = first_command(effects).key.clone()
+    let duplicate = anvil.history.rename_thread(mut s, f, MANAGE_A, "Other title")
+    assert command_count(duplicate) == 0u64
+    assert s.pending_renames.len() == 1u64
+    let renamed = summary(MANAGE_A, "Renamed conversation", "2026-12-16T12:00:00.000Z", .Some(MANAGE_TURN_A))
+    let reply = anvil.contracts.BackendMsg {
+        key: key
+        owner: .History
+        reply: .Thread(anvil.contracts.ThreadResponse { thread: renamed.clone() })
+    }
+    let _ = anvil.history.receive(mut s, reply, f)
+    assert s.pending_renames.len() == 0u64
+    assert s.renaming_thread_id is .None
+    assert s.rename_title == ""
+    assert anvil.history.thread_action_error(s, MANAGE_A) is .None
+    assert s.selected_thread_id == .Some(MANAGE_A)
+    assert s.threads[0].id == MANAGE_A
+    assert s.threads[0].title == "Renamed conversation"
+    let .Some(selected) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert same_summary(selected.thread, renamed)
+    assert selected.turns.len() == 1u64
+    let .Some(original) = before_snap else { assert false; return }
+    assert selected.turns[0].id == original.turns[0].id
+    assert selected.turns[0].user_text == original.turns[0].user_text
+    assert selected.active_path_turn_ids == original.active_path_turn_ids
+}
+
+test "05.04 rename and delete serialize writes per thread and guard conflict recovery" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    assert anvil.history.begin_rename_thread(mut s, MANAGE_A)
+    let rename_effects = anvil.history.rename_thread(mut s, f, MANAGE_A, "Alpha renamed")
+    let rename_key = first_command(rename_effects).key.clone()
+    assert s.pending_renames.len() == 1u64
+    assert anvil.history.delete_thread_blocked_reason(s, MANAGE_A) == .Some("Wait for the rename to finish before deleting")
+    assert command_count(anvil.history.confirm_delete_thread(mut s, f, MANAGE_A)) == 0u64
+    assert s.pending_deletes.len() == 0u64
+
+    // Definite 409 rejection is visible, preserves state and permits retry.
+    let conflict = anvil.history.receive(mut s, anvil.contracts.BackendMsg {
+        key: rename_key
+        owner: .History
+        reply: .Failed(http_fault(409u16, "Another turn is active on this thread"))
+    }, f)
+    assert conflict.len() == 0u64
+    assert s.pending_renames.len() == 0u64
+    assert anvil.history.thread_action_error(s, MANAGE_A) == .Some("Could not rename conversation: Another turn is active on this thread")
+    assert !s.reconcile_blocks.contains(MANAGE_A.clone())
+    assert anvil.history.thread_title(s, MANAGE_A) == .Some("Alpha conversation")
+
+    let retry_effects = anvil.history.rename_thread(mut s, f, MANAGE_A, "Alpha renamed")
+    let retry_key = first_command(retry_effects).key.clone()
+    let renamed = summary(MANAGE_A, "Alpha renamed", "2026-12-16T12:00:00.000Z", .Some(MANAGE_TURN_A))
+    let _ = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: retry_key, owner: .History, reply: .Thread(anvil.contracts.ThreadResponse { thread: renamed }) }, f)
+    assert anvil.history.thread_title(s, MANAGE_A) == .Some("Alpha renamed")
+
+    // In-flight delete blocks rename, fork and branch switching.
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_A)
+    let delete_effects = anvil.history.confirm_delete_thread(mut s, f, MANAGE_A)
+    let delete_key = delete_command(delete_effects, MANAGE_A)
+    assert s.pending_deletes.len() == 1u64
+    assert command_count(anvil.history.rename_thread(mut s, f, MANAGE_A, "Blocked")) == 0u64
+    assert command_count(anvil.history.fork_from_turn(mut s, f, MANAGE_A, MANAGE_TURN_A.clone())) == 0u64
+    assert anvil.history.branch_switch_blocked_reason(s, MANAGE_A) == .Some("Wait for the delete to finish before switching branches")
+    assert command_count(anvil.history.confirm_delete_thread(mut s, f, MANAGE_A)) == 0u64
+    let _ = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: delete_key, owner: .History, reply: .Flag(true) }, f)
+    assert s.removed_thread_ids.contains(MANAGE_A.clone())
+}
+
+test "05.04 delete guards active turns and cancel leaves the thread untouched" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_B))
+    anvil.history.set_thread_active(mut s, MANAGE_B, true)
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_B)
+    assert anvil.history.delete_thread_blocked_reason(s, MANAGE_B) == .Some("Wait for the active turn to finish before deleting")
+    assert command_count(anvil.history.confirm_delete_thread(mut s, f, MANAGE_B)) == 0u64
+    assert s.pending_deletes.len() == 0u64
+    assert anvil.history.thread_known(s, MANAGE_B.clone())
+    assert anvil.history.cancel_delete_thread(mut s)
+    assert s.delete_confirmation_thread_id is .None
+    assert anvil.history.cancel_delete_thread(mut s) == false
+    anvil.history.set_thread_active(mut s, MANAGE_B, false)
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_B)
+    let effects = anvil.history.confirm_delete_thread(mut s, f, MANAGE_B)
+    let _ = delete_command(effects, MANAGE_B)
+}
+
+test "05.04 delete failure preserves thread, snapshot, selection and confirmation panel" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    let before = anvil.history.snapshot_for(s, MANAGE_A)
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_A)
+    let effects = anvil.history.confirm_delete_thread(mut s, f, MANAGE_A)
+    let key = delete_command(effects, MANAGE_A)
+    let failed = anvil.history.receive(mut s, anvil.contracts.BackendMsg {
+        key: key
+        owner: .History
+        reply: .Failed(fault(.InvalidRequest, "simulated delete refusal"))
+    }, f)
+    assert failed.len() == 0u64
+    assert s.pending_deletes.len() == 0u64
+    assert s.selected_thread_id == .Some(MANAGE_A)
+    assert same_snapshot(anvil.history.snapshot_for(s, MANAGE_A), before)
+    assert anvil.history.thread_known(s, MANAGE_A.clone())
+    assert anvil.history.thread_action_error(s, MANAGE_A) == .Some("Could not delete conversation: simulated delete refusal")
+    assert s.delete_confirmation_thread_id == .Some(MANAGE_A.clone())
+    assert anvil.history.cancel_delete_thread(mut s)
+    assert s.delete_confirmation_thread_id is .None
+    assert same_snapshot(anvil.history.snapshot_for(s, MANAGE_A), before)
+}
+
+test "05.04 delete selected thread cleans only its state, falls back and rejects late replies" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    assert anvil.history.branch_from_here(mut s, MANAGE_A, MANAGE_TURN_A.clone())
+    s.thread_action_errors.insert(MANAGE_A.clone(), "Alpha scoped error".clone())
+    s.thread_action_errors.insert(MANAGE_B.clone(), "Beta scoped error".clone())
+    let stale_refresh = anvil.history.refresh_thread(mut s, f, MANAGE_A)
+    let stale_refresh_key = first_command(stale_refresh).key.clone()
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_A)
+    let effects = anvil.history.confirm_delete_thread(mut s, f, MANAGE_A)
+    let key = delete_command(effects, MANAGE_A)
+    let applied = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Flag(true) }, f)
+    assert s.removed_thread_ids == [MANAGE_A.clone()]
+    assert s.selected_thread_id == .Some(MANAGE_B.clone())
+    assert route_count(applied.clone()) == 1u64
+    let .Some(route) = first_route(applied.clone()) else { assert false; return }
+    match route {
+        .SelectThread(id) => assert id == MANAGE_B
+        _ => assert false
+    }
+    assert cancel_count(applied) >= 1u64
+    assert s.threads.len() == 1u64
+    assert s.threads[0].id == MANAGE_B
+    assert s.snapshots.len() == 1u64
+    assert s.snapshots[0].thread.id == MANAGE_B
+    assert anvil.history.thread_action_error(s, MANAGE_A) is .None
+    assert anvil.history.thread_action_error(s, MANAGE_B) == .Some("Beta scoped error")
+    assert anvil.history.parent_for_next_send(s, MANAGE_A) is .Omitted
+    assert anvil.history.thread_known(s, MANAGE_A) == false
+    assert anvil.history.delete_thread_blocked_reason(s, MANAGE_A) == .Some("Conversation was already deleted")
+    let reselect = anvil.history.select_thread(mut s, f, MANAGE_A, [])
+    assert reselect.len() == 0u64
+    assert s.selected_thread_id == .Some(MANAGE_B)
+
+    // Late snapshot for the deleted thread is ignored, even if its request was pending.
+    let late_snap = anvil.contracts.BackendMsg {
+        key: stale_refresh_key
+        owner: .History
+        reply: .Snapshot(manage_snapshot(MANAGE_A, "Revived", "2026-12-16T13:00:00.000Z", MANAGE_TURN_A, "Prompt", "Answer"))
+    }
+    let _ = anvil.history.receive(mut s, late_snap, f)
+    assert s.snapshots.len() == 1u64
+    assert s.snapshots[0].thread.id == MANAGE_B
+
+    // Late rename reply for the removed ID cannot revive it.
+    let late_key = anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope { server: SERVER, generation: 1u64, thread_id: .Some(MANAGE_A.clone()) }
+        request_id: 900u64
+        operation: "update_thread"
+        entity: MANAGE_A.clone()
+    }
+    s.pending_renames.insert(900u64, anvil.history.RenameTarget { key: late_key.clone(), thread_id: MANAGE_A.clone() })
+    let late_rename = anvil.contracts.BackendMsg {
+        key: late_key
+        owner: .History
+        reply: .Thread(anvil.contracts.ThreadResponse { thread: summary(MANAGE_A, "Revived title", "2026-12-16T14:00:00.000Z", .Some(MANAGE_TURN_A)) })
+    }
+    let _ = anvil.history.receive(mut s, late_rename, f)
+    assert s.threads.len() == 1u64
+    assert s.threads[0].id == MANAGE_B
+    assert !anvil.history.thread_known(s, MANAGE_A.clone())
+
+    // Late thread list still mentioning the deleted ID is filtered.
+    let threads_refresh = anvil.history.refresh_threads(mut s, f)
+    let list_key = first_command(threads_refresh).key.clone()
+    let late_list = anvil.contracts.BackendMsg {
+        key: list_key
+        owner: .History
+        reply: .Threads(anvil.contracts.ThreadsResponse { threads: [
+            summary(MANAGE_A, "Revived again", "2026-12-16T15:00:00.000Z", .Some(MANAGE_TURN_A)),
+            summary(MANAGE_B, "Beta conversation", "2026-12-16T11:00:00.000Z", .Some(MANAGE_TURN_B)),
+        ] })
+    }
+    let _ = anvil.history.receive(mut s, late_list, f)
+    assert s.threads.len() == 1u64
+    assert s.threads[0].id == MANAGE_B
+    assert !anvil.history.thread_known(s, MANAGE_A)
+}
+
+test "05.04 deleting the last thread falls back to a new draft scope" {
+    let s = base_state()
+    let snap = manage_snapshot(MANAGE_A, "Only conversation", "2026-12-16T10:00:00.000Z", MANAGE_TURN_A, "Prompt", "Answer")
+    anvil.history.attach_snapshot(mut s, snap)
+    s.selected_thread_id = .Some(MANAGE_A)
+    let f = frame(.Some(MANAGE_A))
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_A)
+    let effects = anvil.history.confirm_delete_thread(mut s, f, MANAGE_A)
+    let key = delete_command(effects, MANAGE_A)
+    let applied = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Flag(true) }, f)
+    assert s.selected_thread_id is .None
+    assert s.threads.len() == 0u64
+    assert s.snapshots.len() == 0u64
+    assert s.removed_thread_ids == [MANAGE_A.clone()]
+    assert route_count(applied.clone()) == 1u64
+    let .Some(route) = first_route(applied) else { assert false; return }
+    match route {
+        .Activate { owner, control, .. } => {
+            assert owner == .Shell
+            assert control == "new-chat"
+        }
+        _ => assert false
+    }
+}
+
+test "05.04 deleting an unselected thread preserves the selected snapshot and selection" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    let before = anvil.history.snapshot_for(s, MANAGE_A)
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_B)
+    let effects = anvil.history.confirm_delete_thread(mut s, f, MANAGE_B)
+    let key = delete_command(effects, MANAGE_B)
+    let applied = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Flag(true) }, f)
+    assert route_count(applied) == 0u64
+    assert s.selected_thread_id == .Some(MANAGE_A)
+    assert same_snapshot(anvil.history.snapshot_for(s, MANAGE_A), before)
+    assert s.threads.len() == 1u64
+    assert s.threads[0].id == MANAGE_A
+    assert s.snapshots.len() == 1u64
+    assert s.snapshots[0].thread.id == MANAGE_A
+    assert s.removed_thread_ids == [MANAGE_B.clone()]
+    assert anvil.history.thread_known(s, MANAGE_B) == false
+}
+
+test "05.04 uncertain delete failure reconciles from the server thread list" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_A)
+    let effects = anvil.history.confirm_delete_thread(mut s, f, MANAGE_A)
+    let key = delete_command(effects, MANAGE_A)
+    let reconcile = anvil.history.receive(mut s, anvil.contracts.BackendMsg {
+        key: key
+        owner: .History
+        reply: .Failed(fault(.Transport, "connection reset"))
+    }, f)
+    assert anvil.history.thread_action_error(s, MANAGE_A) == .Some("Could not delete conversation: connection reset")
+    assert s.reconcile_blocks.contains(MANAGE_A.clone())
+    assert command_count(reconcile.clone()) == 1u64
+    let list_key = first_command(reconcile).key.clone()
+    assert anvil.history.delete_thread_blocked_reason(s, MANAGE_A) == .Some("Refresh server state before deleting")
+    let b_sum = summary(MANAGE_B, "Beta conversation", "2026-12-16T11:00:00.000Z", .Some(MANAGE_TURN_B))
+    let list_reply = anvil.contracts.BackendMsg {
+        key: list_key
+        owner: .History
+        reply: .Threads(anvil.contracts.ThreadsResponse { threads: [b_sum] })
+    }
+    let applied = anvil.history.receive(mut s, list_reply, f)
+    assert s.removed_thread_ids == [MANAGE_A.clone()]
+    assert s.selected_thread_id == .Some(MANAGE_B.clone())
+    assert route_count(applied) == 1u64
+    assert anvil.history.thread_action_error(s, MANAGE_A) is .None
+    assert !s.reconcile_blocks.contains(MANAGE_A.clone())
+}
+
+test "05.04 renamed and deleted thread state persists across a simulated relaunch" {
+    let s = manage_pair_state()
+    let f = frame(.Some(MANAGE_A))
+    assert anvil.history.begin_rename_thread(mut s, MANAGE_A)
+    let rename_effects = anvil.history.rename_thread(mut s, f, MANAGE_A, "Persisted renamed alpha")
+    let rename_key = first_command(rename_effects).key.clone()
+    let renamed = summary(MANAGE_A, "Persisted renamed alpha", "2026-12-16T12:00:00.000Z", .Some(MANAGE_TURN_A))
+    let _ = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: rename_key, owner: .History, reply: .Thread(anvil.contracts.ThreadResponse { thread: renamed.clone() }) }, f)
+    assert anvil.history.begin_delete_thread(mut s, MANAGE_B)
+    let delete_effects = anvil.history.confirm_delete_thread(mut s, f, MANAGE_B)
+    let delete_key = delete_command(delete_effects, MANAGE_B)
+    assert anvil.history.delete_in_flight_for(s, MANAGE_B)
+    let _ = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: delete_key, owner: .History, reply: .Flag(true) }, f)
+
+    // Relaunch state is rebuilt only from persisted server records.
+    let relaunched = base_state()
+    anvil.history.attach_threads(mut relaunched, [renamed.clone()])
+    anvil.history.attach_snapshot(mut relaunched, snapshot_with(renamed, [make_turn(MANAGE_A, MANAGE_TURN_A, .None, "Alpha prompt", "Alpha answer.")], [MANAGE_TURN_A.clone()]))
+    let f2 = frame(.Some(MANAGE_A))
+    let _ = anvil.history.select_thread(mut relaunched, f2, MANAGE_A, [])
+    assert relaunched.selected_thread_id == .Some(MANAGE_A.clone())
+    let .Some(snap) = anvil.history.selected_snapshot(relaunched) else { assert false; return }
+    assert snap.thread.title == "Persisted renamed alpha"
+    assert anvil.history.thread_title(relaunched, MANAGE_A) == .Some("Persisted renamed alpha")
+    assert !anvil.history.thread_known(relaunched, MANAGE_B.clone())
+    let refused = anvil.history.select_thread(mut relaunched, frame(.Some(MANAGE_B)), MANAGE_B, [])
+    assert refused.len() == 0u64
+    assert relaunched.selected_thread_id == .Some(MANAGE_A)
+}

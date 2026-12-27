@@ -1,0 +1,327 @@
+namespace anvil.memory
+
+// Deterministic, no-network scene fixtures for the lead-owned scene registry.
+// Normal application state starts at `initial()`; nothing here is reachable
+// from production effect paths.
+
+priv fn scene_project(id: str, name: str, description: str, instructions: str) -> anvil.contracts.Project {
+    anvil.contracts.Project {
+        id: id.clone()
+        user_id: "local"
+        name: name.clone()
+        description: description.clone()
+        custom_instructions: instructions.clone()
+        created_at: "2026-12-01T00:00:00.000Z"
+        updated_at: "2026-12-01T00:00:00.000Z"
+    }
+}
+
+priv fn scene_thread(id: str, title: str, project_id: Option<str>, mode: anvil.contracts.ThreadMemoryMode) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone()
+        user_id: "local"
+        project_id: project_id.clone()
+        title: title.clone()
+        memory_mode: mode
+        active_leaf_turn_id: .Some("turn-$id")
+        created_at: "2026-12-16T09:00:00.000Z"
+        updated_at: "2026-12-16T10:00:00.000Z"
+    }
+}
+
+priv fn scene_profile(instructions: str, conciseness: anvil.contracts.Conciseness, code_first: bool, tone: str, units: anvil.contracts.UnitSystem) -> anvil.contracts.UserProfile {
+    let map = Map.new<str, anvil.contracts.ExpertiseLevel>()
+    map.insert("rust", .Expert)
+    map.insert("typescript", .Intermediate)
+    anvil.contracts.UserProfile {
+        user_id: "local"
+        custom_instructions: instructions.clone()
+        expertise_map: move map
+        style_preferences: anvil.contracts.StylePreferences {
+            conciseness: conciseness
+            code_first: code_first
+            tone: tone.clone()
+            units: units
+        }
+        updated_at: "2026-12-16T09:00:00.000Z"
+    }
+}
+
+priv fn scene_fact(id: str, project_id: Option<str>, bucket: anvil.contracts.FactBucket, entity: str, statement: str, pinned: bool, valid_to: Option<str>, superseded_by: Option<str>) -> anvil.contracts.TemporalFact {
+    anvil.contracts.TemporalFact {
+        id: id.clone()
+        user_id: "local"
+        project_id: project_id.clone()
+        bucket: bucket
+        entity: entity.clone()
+        statement: statement.clone()
+        confidence: 0.92
+        valid_from: "2026-12-12T09:00:00.000Z"
+        valid_to: valid_to.clone()
+        superseded_by_id: superseded_by.clone()
+        source_turn_id: .None
+        pinned: pinned
+    }
+}
+
+priv fn scene_episode(id: str, project_id: Option<str>, summary: str) -> anvil.contracts.EpisodicSummaryMeta {
+    let tags: Vec<str> = []
+    tags.push("memory".clone())
+    anvil.contracts.EpisodicSummaryMeta {
+        id: id.clone()
+        user_id: "local"
+        project_id: project_id.clone()
+        thread_id: "thread-scene"
+        topic_tags: move tags
+        summary: summary.clone()
+        created_at: "2026-12-15T12:00:00.000Z"
+    }
+}
+
+priv fn scene_citation(id: str, bucket: anvil.contracts.MemoryBucket, summary: str) -> anvil.contracts.MemoryCitation {
+    anvil.contracts.MemoryCitation {
+        memory_id: id.clone()
+        bucket: bucket
+        summary: summary.clone()
+        confidence: 0.9
+    }
+}
+
+priv fn scene_snapshot(project_id: Option<str>, profile: anvil.contracts.UserProfile, facts: Vec<anvil.contracts.TemporalFact>, episodes: Vec<anvil.contracts.EpisodicSummaryMeta>) -> anvil.contracts.MemoryInspectorSnapshot {
+    anvil.contracts.MemoryInspectorSnapshot {
+        project_id: project_id.clone()
+        profile: profile.clone()
+        facts: facts.clone()
+        episodes: episodes.clone()
+        feedback: []
+    }
+}
+
+priv fn scene_projects_state() -> State {
+    let s = State {}
+    let projects: Vec<anvil.contracts.Project> = []
+    projects.push(scene_project("project-1", "Anvil", "Desktop client workspace", "Keep changes inside the documented task boundaries."))
+    projects.push(scene_project("project-2", "Recall", "Research workspace", "Cite sources."))
+    s.projects = move projects
+    s.projects_loaded = true
+    s.projects_status = .Ready
+    let threads: Vec<anvil.contracts.ThreadSummary> = []
+    threads.push(scene_thread("thread-project-selected", "Project workspace review", .Some("project-1"), .Full))
+    threads.push(scene_thread("thread-project-other", "Recall notes", .Some("project-2"), .Full))
+    s.threads = move threads
+    s.threads_status = .Ready
+    s.effective_project = .Some("project-1".clone())
+    s.stored_snapshot = .Some(anvil.contracts.ThreadSnapshot {
+        thread: scene_thread("thread-project-selected", "Project workspace review", .Some("project-1"), .Full)
+        turns: []
+        active_path_turn_ids: []
+    })
+    s.thread_project_menu = .Some("thread-project-selected".clone())
+    s.project_editor = .Some(ProjectEditor {
+        project_id: .Some("project-1".clone())
+        name: "Anvil".clone()
+        description: "Desktop client workspace".clone()
+        custom_instructions: "Keep changes inside the documented task boundaries.".clone()
+        confirming_delete: true
+    })
+    s
+}
+
+priv fn scene_memory_mode_state(frame: anvil.contracts.FrameContext) -> State {
+    let s = State {}
+    let projects: Vec<anvil.contracts.Project> = []
+    projects.push(scene_project("project-1", "Anvil", "Desktop client workspace", "Keep changes inside the documented task boundaries."))
+    s.projects = move projects
+    s.projects_loaded = true
+    s.projects_status = .Ready
+    let selected = scene_thread("thread-memory-selected", "Memory mode review", .Some("project-1"), .Incognito)
+    let threads: Vec<anvil.contracts.ThreadSummary> = []
+    threads.push(selected.clone())
+    s.threads = move threads
+    s.threads_status = .Ready
+    s.effective_project = .Some("project-1".clone())
+    s.stored_snapshot = .Some(anvil.contracts.ThreadSnapshot {
+        thread: selected.clone()
+        turns: []
+        active_path_turn_ids: []
+    })
+    s.thread_memory_modes.push(ModeEntry {
+        key: thread_scope_key(frame, "thread-memory-selected".clone())
+        mode: .Incognito
+    })
+    s.memory_mode_menu_open = true
+    s
+}
+
+priv fn scene_memory_state(frame: anvil.contracts.FrameContext) -> State {
+    let s = State {}
+    let _ = frame
+    let projects: Vec<anvil.contracts.Project> = []
+    projects.push(scene_project("project-1", "Anvil", "Desktop client workspace", "Keep changes inside the documented task boundaries."))
+    s.projects = move projects
+    s.projects_loaded = true
+    s.projects_status = .Ready
+    let thread = scene_thread("thread-memory-inspector", "Memory inspector conversation", .Some("project-1"), .Full)
+    let threads: Vec<anvil.contracts.ThreadSummary> = []
+    threads.push(thread.clone())
+    s.threads = move threads
+    s.threads_status = .Ready
+    s.effective_project = .Some("project-1".clone())
+    s.stored_snapshot = .Some(anvil.contracts.ThreadSnapshot {
+        thread: thread.clone()
+        turns: []
+        active_path_turn_ids: ["turn-memory-cited".clone()]
+    })
+    let facts: Vec<anvil.contracts.TemporalFact> = []
+    facts.push(scene_fact("fact-editor", .Some("project-1"), .SavedMemory, "primary_editor", "Primary code editor is Zed.", true, .None, .None))
+    facts.push(scene_fact("fact-units", .None, .GeneralMemory, "units", "Prefers metric units for distances.", false, .None, .None))
+    facts.push(scene_fact("fact-old-editor", .Some("project-1"), .SavedMemory, "old_editor", "Previously used VS Code.", false, .None, .Some("fact-editor")))
+    let episodes: Vec<anvil.contracts.EpisodicSummaryMeta> = []
+    episodes.push(scene_episode("epi_sources", .Some("project-1"), "Discussed source citation rules."))
+    let profile = scene_profile("Keep answers concise and source-backed.", .Terse, true, "direct", .Metric)
+    s.inspector_snapshot = .Some(scene_snapshot(.Some("project-1"), profile, facts, episodes))
+    s.inspector_open = true
+    s.inspector_loaded_scope = .Some("project:project-1".clone())
+    s.inspector_status = .Ready
+    s.inspector_status_scope = .Some("project:project-1".clone())
+    s.inspector_highlighted_memory = .Some("fact-editor".clone())
+    s.inspector_inspected_turn = .Some("turn-memory-cited".clone())
+    s.inspector_generation = 1
+    s.inspector_trigger_scope = .Some("topbar".clone())
+    s.inspector_trigger_key = .Some(MEMORY_INSPECTOR_TRIGGER_KEY.clone())
+    s.memory_facts = facts_ui_for("project:project-1".clone(), scene_profile("Keep answers concise and source-backed.", .Terse, true, "direct", .Metric))
+    let citations: Vec<anvil.contracts.MemoryCitation> = []
+    citations.push(scene_citation("fact-editor", .SavedMemory, "Primary code editor is Zed."))
+    citations.push(scene_citation("epi_sources", .PastConversation, "Discussed source citation rules."))
+    citations.push(scene_citation("fact-units", .GeneralMemory, "Prefers metric units for distances."))
+    citations.push(scene_citation("profile:tone", .CustomInstructions, "Lead with code and keep answers concise."))
+    s.turn_citations.push(TurnCitationsEntry {
+        thread_id: "thread-memory-inspector".clone()
+        turn_id: "turn-memory-cited".clone()
+        citations: move citations
+    })
+    s.turn_citations.push(TurnCitationsEntry {
+        thread_id: "thread-memory-inspector".clone()
+        turn_id: "turn-memory-uncited".clone()
+        citations: []
+    })
+    s
+}
+
+priv fn scene_facts_state() -> State {
+    let s = State {}
+    let projects: Vec<anvil.contracts.Project> = []
+    projects.push(scene_project("project-1", "Anvil", "Desktop client workspace", "Keep changes inside the documented task boundaries."))
+    s.projects = move projects
+    s.projects_loaded = true
+    s.projects_status = .Ready
+    let thread = scene_thread("thread-facts", "Facts review", .Some("project-1"), .Full)
+    let threads: Vec<anvil.contracts.ThreadSummary> = []
+    threads.push(thread.clone())
+    s.threads = move threads
+    s.threads_status = .Ready
+    s.effective_project = .Some("project-1".clone())
+    s.stored_snapshot = .Some(anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: []
+        active_path_turn_ids: []
+    })
+    let facts: Vec<anvil.contracts.TemporalFact> = []
+    facts.push(scene_fact("fact-editor", .Some("project-1"), .SavedMemory, "primary_editor", "Primary code editor is Zed.", true, .None, .None))
+    facts.push(scene_fact("fact-shell", .Some("project-1"), .GeneralMemory, "shell", "Shell is PowerShell 7.", false, .None, .None))
+    facts.push(scene_fact("fact-archived", .Some("project-1"), .SavedMemory, "old", "An archived fact.", false, .Some("2026-12-13T00:00:00.000Z"), .None))
+    facts.push(scene_fact("fact-units", .None, .GeneralMemory, "units", "Prefers metric units for distances.", false, .None, .None))
+    let profile = scene_profile("Old instructions", .Terse, true, "direct", .Metric)
+    s.inspector_snapshot = .Some(scene_snapshot(.Some("project-1"), profile, facts, []))
+    s.inspector_open = true
+    s.inspector_loaded_scope = .Some("project:project-1".clone())
+    s.inspector_status = .Ready
+    s.inspector_status_scope = .Some("project:project-1".clone())
+    s.inspector_generation = 1
+    s.inspector_trigger_scope = .Some("topbar".clone())
+    s.inspector_trigger_key = .Some(MEMORY_INSPECTOR_TRIGGER_KEY.clone())
+    s.memory_facts = facts_ui_for("project:project-1".clone(), scene_profile("Old instructions", .Terse, true, "direct", .Metric))
+    s.memory_facts.profile_editing = true
+    s.memory_facts.new_fact_open = true
+    s.memory_facts.new_bucket = .SavedMemory
+    s.memory_facts.new_pinned = true
+    s.memory_facts.editing_fact_id = .Some("fact-editor".clone())
+    s.memory_facts.editing_statement = "Primary code editor is Zed.".clone()
+    s.memory_facts.confirming_delete_fact_id = .Some("fact-archived".clone())
+    s
+}
+
+priv fn scene_feedback_state() -> State {
+    let s = State {}
+    let projects: Vec<anvil.contracts.Project> = []
+    projects.push(scene_project("project-1", "Anvil", "Desktop client workspace", "Keep changes inside the documented task boundaries."))
+    s.projects = move projects
+    s.projects_loaded = true
+    s.projects_status = .Ready
+    let thread = scene_thread("thread-feedback", "Memory feedback conversation", .Some("project-1"), .Full)
+    let threads: Vec<anvil.contracts.ThreadSummary> = []
+    threads.push(thread.clone())
+    s.threads = move threads
+    s.threads_status = .Ready
+    s.effective_project = .Some("project-1".clone())
+    s.stored_snapshot = .Some(anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: []
+        active_path_turn_ids: ["turn-feedback-cited".clone()]
+    })
+    let facts: Vec<anvil.contracts.TemporalFact> = []
+    facts.push(scene_fact("fact-editor", .Some("project-1"), .SavedMemory, "primary_editor", "Primary code editor is Zed.", true, .None, .None))
+    facts.push(scene_fact("fact-units", .None, .GeneralMemory, "units", "Prefers metric units for distances.", false, .None, .None))
+    let episodes: Vec<anvil.contracts.EpisodicSummaryMeta> = []
+    episodes.push(scene_episode("epi_keep", .Some("project-1"), "Kept episode summary."))
+    episodes.push(scene_episode("epi_delete", .Some("project-1"), "Episode awaiting confirmed deletion."))
+    let profile = scene_profile("Lead with code.", .Terse, true, "direct", .Metric)
+    s.inspector_snapshot = .Some(scene_snapshot(.Some("project-1"), profile, facts, episodes))
+    s.inspector_open = true
+    s.inspector_loaded_scope = .Some("project:project-1".clone())
+    s.inspector_status = .Ready
+    s.inspector_status_scope = .Some("project:project-1".clone())
+    s.inspector_highlighted_memory = .Some("epi_removed".clone())
+    s.inspector_inspected_turn = .Some("turn-feedback-cited".clone())
+    s.inspector_generation = 1
+    s.inspector_trigger_scope = .Some("topbar".clone())
+    s.inspector_trigger_key = .Some(MEMORY_INSPECTOR_TRIGGER_KEY.clone())
+    s.memory_facts = facts_ui_for("project:project-1".clone(), scene_profile("Lead with code.", .Terse, true, "direct", .Metric))
+    s.memory_manage.confirming_delete_episode_id = .Some("epi_delete".clone())
+    s.memory_manage.feedback_target = .Some(FeedbackTarget {
+        scope_key: "project:project-1".clone()
+        memory_id: "epi_removed".clone()
+        turn_id: .Some("turn-feedback-cited".clone())
+    })
+    s.memory_manage.feedback_verdict = .Some(.Wrong)
+    s.memory_manage.feedback_note = "This episode is gone, but feedback still targets epi_removed.".clone()
+    let citations: Vec<anvil.contracts.MemoryCitation> = []
+    citations.push(scene_citation("fact-editor", .SavedMemory, "Primary code editor is Zed."))
+    citations.push(scene_citation("epi_removed", .PastConversation, "Deleted episode citation."))
+    citations.push(scene_citation("fact-units", .GeneralMemory, "Prefers metric units for distances."))
+    s.turn_citations.push(TurnCitationsEntry {
+        thread_id: "thread-feedback".clone()
+        turn_id: "turn-feedback-cited".clone()
+        citations: move citations
+    })
+    s
+}
+
+pub fn scene_state(name: str, frame: anvil.contracts.FrameContext) -> Option<State> {
+    if name == "projects" {
+        return Option.Some(scene_projects_state())
+    }
+    if name == "memory-mode" {
+        return Option.Some(scene_memory_mode_state(frame))
+    }
+    if name == "memory" {
+        return Option.Some(scene_memory_state(frame))
+    }
+    if name == "facts" {
+        return Option.Some(scene_facts_state())
+    }
+    if name == "feedback" {
+        return Option.Some(scene_feedback_state())
+    }
+    .None
+}

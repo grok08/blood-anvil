@@ -1,0 +1,714 @@
+namespace anvil.memory
+
+// 06.01 projects and thread membership: CRUD with confirmed delete, server
+// record adoption, authoritative reconciliation and project assignment.
+
+fn set_project_error(mut s: State, message: str) {
+    s.project_error = .Some(message.clone())
+}
+
+fn clear_project_error(mut s: State) {
+    s.project_error = .None
+}
+
+fn set_thread_project_error(mut s: State, thread_id: str, message: str) {
+    if index_of_thread_error(s.thread_errors, thread_id) is .Some(i) {
+        s.thread_errors[i].message = message.clone()
+        return
+    }
+    s.thread_errors.push(ThreadProjectError { thread_id: thread_id.clone(), message: message.clone() })
+}
+
+fn clear_thread_project_error(mut s: State, thread_id: str) {
+    if index_of_thread_error(s.thread_errors, thread_id) is .Some(i) {
+        let _ = s.thread_errors.try_remove(i)
+    }
+}
+
+fn editor_busy(s: State) -> bool {
+    match s.project_editor.clone() {
+        .Some(editor) => match editor.project_id {
+            .Some(id) => project_update_in_flight_for(s, id) || project_delete_in_flight_for(s, id)
+            .None => project_create_in_flight(s)
+        }
+        .None => false
+    }
+}
+
+fn thread_known(s: State, thread_id: str) -> bool {
+    if index_of_thread(s.threads, thread_id).is_some() {
+        return true
+    }
+    match s.stored_snapshot {
+        .Some(snapshot) => snapshot.thread.id == thread_id
+        .None => false
+    }
+}
+
+fn thread_current_project(s: State, thread_id: str) -> Option<str> {
+    if index_of_thread(s.threads, thread_id) is .Some(i) {
+        return s.threads[i].project_id.clone()
+    }
+    match s.stored_snapshot {
+        .Some(snapshot) => {
+            if snapshot.thread.id == thread_id {
+                return snapshot.thread.project_id.clone()
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+fn thread_project_token(project_id: str) -> str {
+    "|project:$project_id"
+}
+
+fn retire_project_scopes(mut s: State, project_id: str) {
+    let token = thread_project_token(project_id)
+    let modes: Vec<ModeEntry> = []
+    let source_modes = s.new_chat_modes.clone()
+    for entry in source_modes {
+        if !entry.key.ends_with(token) {
+            modes.push(entry.clone())
+        }
+    }
+    s.new_chat_modes = move modes
+    let scopes: Vec<str> = []
+    let source_scopes = s.local_incognito_scopes.clone()
+    for scope in source_scopes {
+        if !scope.ends_with(token) {
+            scopes.push(scope.clone())
+        }
+    }
+    s.local_incognito_scopes = move scopes
+}
+
+fn remove_pending_project_create(mut s: State, request_id: u64) -> bool {
+    for i in 0u64..s.pending_project_creates.len() {
+        if s.pending_project_creates[i].request_id == request_id {
+            let _ = s.pending_project_creates.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+fn remove_pending_project_update(mut s: State, request_id: u64) -> Option<PendingProjectUpdate> {
+    for i in 0u64..s.pending_project_updates.len() {
+        if s.pending_project_updates[i].request_id == request_id {
+            let target = s.pending_project_updates[i].clone()
+            let _ = s.pending_project_updates.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn remove_pending_project_delete(mut s: State, request_id: u64) -> Option<PendingProjectDelete> {
+    for i in 0u64..s.pending_project_deletes.len() {
+        if s.pending_project_deletes[i].request_id == request_id {
+            let target = s.pending_project_deletes[i].clone()
+            let _ = s.pending_project_deletes.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn remove_pending_thread_project(mut s: State, request_id: u64) -> Option<PendingThreadProject> {
+    for i in 0u64..s.pending_thread_projects.len() {
+        if s.pending_thread_projects[i].request_id == request_id {
+            let target = s.pending_thread_projects[i].clone()
+            let _ = s.pending_thread_projects.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn project_by_id(s: State, project_id: str) -> Option<anvil.contracts.Project> {
+    match index_of_project(s.projects, project_id) {
+        .Some(i) => .Some(s.projects[i].clone())
+        .None => .None
+    }
+}
+
+fn put_project(mut s: State, project: anvil.contracts.Project) {
+    match index_of_project(s.projects, project.id) {
+        .Some(i) => {
+            s.projects[i] = project.clone()
+        }
+        .None => {
+            push_front(mut s.projects, project.clone())
+        }
+    }
+    s.projects_loaded = true
+    s.projects_status = .Ready
+}
+
+fn update_thread_entry(mut s: State, thread: anvil.contracts.ThreadSummary) {
+    match index_of_thread(s.threads, thread.id) {
+        .Some(i) => {
+            s.threads[i] = thread.clone()
+        }
+        .None => {
+            push_front(mut s.threads, thread.clone())
+        }
+    }
+    if s.stored_snapshot.clone() is .Some(snapshot) {
+        if snapshot.thread.id == thread.id {
+            let updated = snapshot.clone()
+            updated.thread = thread.clone()
+            s.stored_snapshot = .Some(updated)
+        }
+    }
+}
+
+fn refresh_threads_effect(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let key = next_key(mut s, frame, OP_PROJECTS_REFRESH, "")
+    [dispatch_effect(key, .Threads)]
+}
+
+fn refresh_selected_snapshot_effect(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str) -> Vec<anvil.contracts.Effect> {
+    let key = next_key_for_thread(mut s, frame, thread_id.clone(), OP_SELECTED_SNAPSHOT, thread_id)
+    [dispatch_effect(key, .Snapshot)]
+}
+
+// ---------------------------------------------------------------------------
+// Project and membership controls
+// ---------------------------------------------------------------------------
+
+fn handle_project_control(mut s: State, control: str, value: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if control == PROJECT_NEW_OPEN_KEY {
+        if project_mutation_in_flight(s) {
+            set_project_error(mut s, "Wait for the current project update to finish.".clone())
+            return []
+        }
+        s.project_editor = .Some(ProjectEditor {})
+        clear_project_error(mut s)
+        return [focus_effect("project-create-name")]
+    }
+    if control == PROJECT_CREATE_NAME_KEY || control == PROJECT_CREATE_DESCRIPTION_KEY || control == PROJECT_CREATE_INSTRUCTIONS_KEY {
+        if s.project_editor.clone() is .Some(editor) {
+            if editor.project_id.is_none() {
+                let updated = editor.clone()
+                if control == PROJECT_CREATE_NAME_KEY {
+                    updated.name = value.clone()
+                } else if control == PROJECT_CREATE_DESCRIPTION_KEY {
+                    updated.description = value.clone()
+                } else {
+                    updated.custom_instructions = value.clone()
+                }
+                s.project_editor = .Some(updated)
+            }
+        }
+        return []
+    }
+    if control == PROJECT_CREATE_CANCEL_KEY {
+        if s.project_editor.clone() is .Some(editor) {
+            if editor.project_id.is_none() && !editor_busy(s) {
+                s.project_editor = .None
+                clear_project_error(mut s)
+                return [focus_effect(PROJECT_NEW_OPEN_KEY)]
+            }
+        }
+        return []
+    }
+    if control == "project-edit-open" {
+        if project_mutation_in_flight(s) {
+            set_project_error(mut s, "Wait for the current project update to finish.".clone())
+            return []
+        }
+        let .Some(project) = project_by_id(s, value) else {
+            set_project_error(mut s, "Project is no longer available.".clone())
+            return []
+        }
+        s.project_editor = .Some(ProjectEditor {
+            project_id: .Some(project.id.clone())
+            name: project.name.clone()
+            description: project.description.clone()
+            custom_instructions: project.custom_instructions.clone()
+        })
+        clear_project_error(mut s)
+        return [focus_effect("project-edit-name")]
+    }
+    if control == "project-edit-name" || control == "project-edit-description" || control == "project-edit-instructions" {
+        if s.project_editor.clone() is .Some(editor) {
+            if editor.project_id.is_some() {
+                let updated = editor.clone()
+                if control == "project-edit-name" {
+                    updated.name = value.clone()
+                } else if control == "project-edit-description" {
+                    updated.description = value.clone()
+                } else {
+                    updated.custom_instructions = value.clone()
+                }
+                s.project_editor = .Some(updated)
+            }
+        }
+        return []
+    }
+    if control == "project-edit-cancel" {
+        if s.project_editor.clone() is .Some(editor) {
+            if editor.project_id.is_some() && !editor_busy(s) {
+                s.project_editor = .None
+                clear_project_error(mut s)
+            }
+        }
+        return []
+    }
+    if control == PROJECT_CREATE_SAVE_KEY || control == "project-edit-save" {
+        return save_project_editor(mut s, frame, control == PROJECT_CREATE_SAVE_KEY)
+    }
+    if control == "project-delete-open" {
+        if project_mutation_in_flight(s) {
+            set_project_error(mut s, "Wait for the current project update to finish.".clone())
+            return []
+        }
+        let .Some(project) = project_by_id(s, value) else {
+            set_project_error(mut s, "Project is no longer available.".clone())
+            return []
+        }
+        let editor = match s.project_editor.clone() {
+            .Some(current) => {
+                match current.project_id {
+                    .Some(id) if id == project.id => current
+                    _ => ProjectEditor {
+                        project_id: .Some(project.id.clone())
+                        name: project.name.clone()
+                        description: project.description.clone()
+                        custom_instructions: project.custom_instructions.clone()
+                    }
+                }
+            }
+            .None => ProjectEditor {
+                project_id: .Some(project.id.clone())
+                name: project.name.clone()
+                description: project.description.clone()
+                custom_instructions: project.custom_instructions.clone()
+            }
+        }
+        editor.confirming_delete = true
+        s.project_editor = .Some(editor)
+        clear_project_error(mut s)
+        return [focus_effect("project-delete-confirm")]
+    }
+    if control == "project-delete-cancel" {
+        if s.project_editor.clone() is .Some(editor) {
+            if editor.confirming_delete {
+                let delete_pending = false
+                match editor.project_id {
+                    .Some(id) => { delete_pending = project_delete_in_flight_for(s, id) }
+                    .None => {}
+                }
+                if !delete_pending {
+                    let updated = editor.clone()
+                    updated.confirming_delete = false
+                    s.project_editor = .Some(updated)
+                }
+            }
+        }
+        return []
+    }
+    if control == "project-delete-confirm" {
+        let .Some(editor) = s.project_editor.clone() else {
+            set_project_error(mut s, "Project is no longer available.".clone())
+            return []
+        }
+        let .Some(project_id) = editor.project_id else {
+            set_project_error(mut s, "Project is no longer available.".clone())
+            return []
+        }
+        if !editor.confirming_delete {
+            set_project_error(mut s, "Confirm deletion before deleting this project.".clone())
+            return []
+        }
+        if project_delete_in_flight_for(s, project_id) {
+            return []
+        }
+        if !project_in_list(s, project_id) {
+            set_project_error(mut s, "Project is no longer available.".clone())
+            return []
+        }
+        if project_update_in_flight_for(s, project_id) {
+            set_project_error(mut s, "Wait for the project save to finish before deleting".clone())
+            return []
+        }
+        let key = next_key(mut s, frame, OP_PROJECT_DELETE, project_id.clone())
+        let request_id = key.request_id
+        s.pending_project_deletes.push(PendingProjectDelete { request_id: request_id, project_id: project_id })
+        clear_project_error(mut s)
+        return [dispatch_effect(key, .DeleteProject)]
+    }
+    if control == "thread-project-open" {
+        if !thread_known(s, value) || thread_project_in_flight_for(s, value) {
+            return []
+        }
+        s.thread_project_menu = .Some(value.clone())
+        clear_thread_project_error(mut s, value)
+        return []
+    }
+    if control == "thread-project-cancel" {
+        s.thread_project_menu = .None
+        return []
+    }
+    if control == "thread-project-option" {
+        let .Some(thread_id) = s.thread_project_menu.clone() else { return [] }
+        if thread_project_in_flight_for(s, thread_id) {
+            return []
+        }
+        let next_project: Option<str> = if value == "" { .None } else { .Some(value.clone()) }
+        match next_project {
+            .Some(id) => {
+                if !project_in_list(s, id) {
+                    set_thread_project_error(mut s, thread_id, "Could not assign project: project is no longer available.".clone())
+                    return []
+                }
+            }
+            .None => {}
+        }
+        if opt_str_same(thread_current_project(s, thread_id), next_project) {
+            s.thread_project_menu = .None
+            clear_thread_project_error(mut s, thread_id)
+            return []
+        }
+        let project_field = match next_project {
+            .Some(id) => anvil.contracts.NullableId.Id(id.clone())
+            .None => anvil.contracts.NullableId.Null
+        }
+        let request = anvil.contracts.UpdateThreadRequest { project_id: project_field }
+        let key = next_key_for_thread(mut s, frame, thread_id.clone(), OP_THREAD_PROJECT, thread_id.clone())
+        let request_id = key.request_id
+        s.pending_thread_projects.push(PendingThreadProject {
+            request_id: request_id
+            thread_id: thread_id.clone()
+            project_id: next_project
+        })
+        s.thread_project_menu = .None
+        clear_thread_project_error(mut s, thread_id)
+        return [dispatch_effect(key, .UpdateThread(request))]
+    }
+    []
+}
+
+fn save_project_editor(mut s: State, frame: anvil.contracts.FrameContext, creating: bool) -> Vec<anvil.contracts.Effect> {
+    let .Some(editor) = s.project_editor.clone() else { return [] }
+    let is_create = editor.project_id.is_none()
+    if is_create != creating {
+        // A stale save button for another mode is ignored.
+        return []
+    }
+    let name = match normalize_project_name(editor.name) {
+        .Ok(v) => v
+        .Err(message) => {
+            set_project_error(mut s, message)
+            return []
+        }
+    }
+    let description = match normalize_project_description(editor.description) {
+        .Ok(v) => v
+        .Err(message) => {
+            set_project_error(mut s, message)
+            return []
+        }
+    }
+    let instructions = match normalize_project_instructions(editor.custom_instructions) {
+        .Ok(v) => v
+        .Err(message) => {
+            set_project_error(mut s, message)
+            return []
+        }
+    }
+    if is_create {
+        if project_create_in_flight(s) {
+            return []
+        }
+        let request = anvil.contracts.CreateProjectRequest {
+            name: name
+            description: if description.is_empty() { .None } else { .Some(description) }
+            custom_instructions: if instructions.is_empty() { .None } else { .Some(instructions) }
+        }
+        let key = next_key(mut s, frame, OP_PROJECT_CREATE, "")
+        let request_id = key.request_id
+        s.pending_project_creates.push(PendingProjectCreate { request_id: request_id })
+        clear_project_error(mut s)
+        return [dispatch_effect(key, .CreateProject(request))]
+    }
+    let project_id = match editor.project_id {
+        .Some(id) => id.clone()
+        .None => return []
+    }
+    if project_update_in_flight_for(s, project_id) || project_delete_in_flight_for(s, project_id) {
+        return []
+    }
+    let request = anvil.contracts.UpdateProjectRequest {
+        name: .Some(name)
+        description: .Some(description)
+        custom_instructions: .Some(instructions)
+    }
+    let key = next_key(mut s, frame, OP_PROJECT_UPDATE, project_id.clone())
+    let request_id = key.request_id
+    s.pending_project_updates.push(PendingProjectUpdate { request_id: request_id, project_id: project_id })
+    clear_project_error(mut s)
+    return [dispatch_effect(key, .UpdateProject(request))]
+}
+
+// ---------------------------------------------------------------------------
+// Project and thread replies
+// ---------------------------------------------------------------------------
+
+fn reconcile_missing_projects(mut s: State, missing: Vec<str>, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if missing.is_empty() {
+        return []
+    }
+    let effects: Vec<anvil.contracts.Effect> = []
+    let missing_selected: Option<str> = .None
+    if s.effective_project.clone() is .Some(id) {
+        for item in missing {
+            if item == id {
+                missing_selected = .Some(id.clone())
+            }
+        }
+    }
+    let editor_missing = match s.project_editor.clone() {
+        .Some(editor) => match editor.project_id {
+            .Some(id) => {
+                let hit = false
+                for item in missing {
+                    if item == id {
+                        hit = true
+                    }
+                }
+                hit
+            }
+            .None => false
+        }
+        .None => false
+    }
+    if editor_missing {
+        s.project_editor = .None
+        clear_project_error(mut s)
+    }
+    if missing_selected is .Some(_) {
+        clear_project_error(mut s)
+        s.effective_project = .None
+        clear_memory_scope_state(mut s)
+        effects.push(route_effect(activate_intent(.Shell, ROUTE_SHELL_PROJECT_FILTER, "")))
+    }
+    for pid in missing {
+        retire_project_scopes(mut s, pid.clone())
+        effects.push(route_effect(activate_intent(.Composer, ROUTE_COMPOSER_DRAFT_RETIRE_PROJECT, pid)))
+    }
+    // Threads whose project vanished from the authoritative list become unassigned locally
+    // until the refreshed thread list confirms.
+    let selected_changed = false
+    let selected_thread = frame.scope.thread_id.clone()
+    for i in 0u64..s.threads.len() {
+        if s.threads[i].project_id.clone() is .Some(pid) {
+            let gone = false
+            for item in missing {
+                if item == pid {
+                    gone = true
+                }
+            }
+            if gone {
+                s.threads[i].project_id = .None
+                if selected_thread is .Some(tid) {
+                    if tid == s.threads[i].id {
+                        selected_changed = true
+                    }
+                }
+            }
+        }
+    }
+    if s.stored_snapshot.clone() is .Some(snapshot) {
+        if snapshot.thread.project_id is .Some(pid) {
+            let gone = false
+            for item in missing {
+                if item == pid {
+                    gone = true
+                }
+            }
+            if gone {
+                let updated = snapshot.clone()
+                updated.thread.project_id = .None
+                if selected_thread is .Some(tid) {
+                    if tid == updated.thread.id {
+                        selected_changed = true
+                    }
+                }
+                s.stored_snapshot = .Some(updated)
+            }
+        }
+    }
+    let more = refresh_threads_effect(mut s, frame)
+    effects.append_move(move more)
+    if selected_changed {
+        if selected_thread is .Some(tid) {
+            let more = refresh_selected_snapshot_effect(mut s, frame, tid)
+            effects.append_move(move more)
+        }
+    }
+    if missing_selected is .Some(_) && s.inspector_open {
+        effects.push(dispatch_memory_snapshot(mut s, frame, false))
+    }
+    effects
+}
+
+fn apply_projects_reply(mut s: State, projects: Vec<anvil.contracts.Project>, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let old = s.projects.clone()
+    let missing: Vec<str> = []
+    for item in old {
+        if index_of_project(projects, item.id).is_none() {
+            missing.push(item.id.clone())
+        }
+    }
+    s.projects = projects.clone()
+    s.projects_loaded = true
+    s.projects_status = .Ready
+    reconcile_missing_projects(mut s, missing, frame)
+}
+
+fn apply_projects_failure(mut s: State, message: str) {
+    s.projects_status = .Failed(message.clone())
+}
+
+fn apply_project_success(mut s: State, request_id: u64, project: anvil.contracts.Project, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    let creating = remove_pending_project_create(mut s, request_id)
+    if creating {
+        put_project(mut s, project.clone())
+        if s.project_editor.clone() is .Some(editor) {
+            if editor.project_id.is_none() {
+                s.project_editor = .None
+            }
+        }
+        clear_project_error(mut s)
+        let project_id = project.id.clone()
+        s.effective_project = .Some(project_id.clone())
+        clear_memory_scope_state(mut s)
+        effects.push(route_effect(activate_intent(.Shell, ROUTE_SHELL_PROJECT_FILTER, project_id.clone())))
+        effects.push(route_effect(activate_intent(.Shell, "start-new-chat", "")))
+        if s.inspector_open {
+            effects.push(dispatch_memory_snapshot(mut s, frame, false))
+        }
+        return effects
+    }
+    let target = remove_pending_project_update(mut s, request_id)
+    if target is .Some(update) {
+        put_project(mut s, project.clone())
+        if s.project_editor.clone() is .Some(editor) {
+            if editor.project_id is .Some(id) {
+                if id == update.project_id {
+                    s.project_editor = .None
+                }
+            }
+        }
+        clear_project_error(mut s)
+        return effects
+    }
+    []
+}
+
+fn apply_project_update_failure(mut s: State, request_id: u64, message: str) {
+    if remove_pending_project_create(mut s, request_id) {
+        let text = "Could not create project: $message"
+        set_project_error(mut s, text)
+        return
+    }
+    if remove_pending_project_update(mut s, request_id) is .Some(_) {
+        let text = "Could not save project: $message"
+        set_project_error(mut s, text)
+    }
+}
+
+fn apply_project_delete_reply(mut s: State, request_id: u64, deleted: bool, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let .Some(target) = remove_pending_project_delete(mut s, request_id) else { return [] }
+    if !deleted {
+        set_project_error(mut s, "Could not delete project: the server did not delete the project.".clone())
+        return []
+    }
+    let project_id = target.project_id
+    match index_of_project(s.projects, project_id) {
+        .Some(i) => { let _ = s.projects.try_remove(i) }
+        .None => {}
+    }
+    if s.project_editor.clone() is .Some(editor) {
+        match editor.project_id {
+            .Some(id) => {
+                if id == project_id {
+                    s.project_editor = .None
+                }
+            }
+            .None => {}
+        }
+    }
+    let missing: Vec<str> = []
+    missing.push(project_id.clone())
+    reconcile_missing_projects(mut s, missing, frame)
+}
+
+fn apply_thread_error(mut s: State, request_id: u64, message: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if remove_pending_thread_project(mut s, request_id) is .Some(target) {
+        let text = "Could not assign project: $message"
+        set_thread_project_error(mut s, target.thread_id, text)
+        return []
+    }
+    if remove_pending_memory_mode(mut s, request_id) is .Some(target) {
+        return apply_memory_mode_failure(mut s, target, message, frame)
+    }
+    []
+}
+
+fn apply_threads_reply(mut s: State, threads: Vec<anvil.contracts.ThreadSummary>) {
+    s.threads = threads.clone()
+    s.threads_status = .Ready
+    if s.stored_snapshot.clone() is .Some(snapshot) {
+        if index_of_thread(s.threads, snapshot.thread.id) is .Some(i) {
+            let updated = snapshot.clone()
+            updated.thread = s.threads[i].clone()
+            s.stored_snapshot = .Some(updated)
+        }
+    }
+    // Threads whose project vanished become unassigned in cached membership.
+    for i in 0u64..s.threads.len() {
+        if s.threads[i].project_id.clone() is .Some(pid) {
+            if !project_in_list(s, pid) && s.projects_loaded {
+                s.threads[i].project_id = .None
+            }
+        }
+    }
+}
+
+fn apply_threads_failure(mut s: State, message: str) {
+    s.threads_status = .Failed(message.clone())
+}
+
+fn apply_thread_success(mut s: State, request_id: u64, thread: anvil.contracts.ThreadSummary, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if remove_pending_thread_project(mut s, request_id) is .Some(target) {
+        if thread.id != target.thread_id {
+            set_thread_project_error(mut s, target.thread_id, "Could not assign project: unexpected server response.".clone())
+            return []
+        }
+        update_thread_entry(mut s, thread)
+        clear_thread_project_error(mut s, target.thread_id)
+        return []
+    }
+    if remove_pending_memory_mode(mut s, request_id) is .Some(target) {
+        return apply_memory_mode_success(mut s, target, thread, frame)
+    }
+    []
+}
+
+fn apply_snapshot_reply(mut s: State, snapshot: anvil.contracts.ThreadSnapshot) {
+    // Adopt the refreshed snapshot for the selected thread and keep membership in sync.
+    let thread_matches = match s.stored_snapshot.clone() {
+        .Some(existing) => existing.thread.id == snapshot.thread.id
+        .None => true
+    }
+    if thread_matches {
+        sync_thread_snapshot(mut s, snapshot.clone())
+    }
+    update_thread_entry(mut s, snapshot.thread.clone())
+}

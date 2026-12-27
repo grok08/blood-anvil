@@ -1,0 +1,1234 @@
+﻿namespace anvil.history
+
+// Behavioral IDs: 05.01-05.04. State, commands, branch switching, fork,
+// rename/delete and conflict/reconnect recovery. All network work is emitted
+// as typed Effect.Dispatch values; no host, filesystem or wall-clock calls are
+// made here.
+
+pub struct RevertTarget {
+    pub key: anvil.contracts.RequestKey
+    pub thread_id: str
+    pub to_turn_id: str
+    pub sibling_turn_id: str
+}
+
+pub struct ForkTarget {
+    pub key: anvil.contracts.RequestKey
+    pub source_thread_id: str
+    pub from_turn_id: Option<str> = .None
+    pub navigation_seq: u64
+}
+
+pub struct RenameTarget {
+    pub key: anvil.contracts.RequestKey
+    pub thread_id: str
+}
+
+pub struct DeleteTarget {
+    pub key: anvil.contracts.RequestKey
+    pub thread_id: str
+}
+
+pub struct RefreshTarget {
+    pub key: anvil.contracts.RequestKey
+    pub thread_id: str
+    pub purpose: str
+}
+
+pub struct State {
+    pub server: str = "http://127.0.0.1:3001"
+    pub generation: u64 = 0u64
+    pub selected_thread_id: Option<str> = .None
+    pub threads: Vec<anvil.contracts.ThreadSummary> = []
+    pub snapshots: Vec<anvil.contracts.ThreadSnapshot> = []
+    pub pending_reverts: Map<u64, RevertTarget> = Map.new()
+    pub pending_forks: Map<u64, ForkTarget> = Map.new()
+    pub pending_renames: Map<u64, RenameTarget> = Map.new()
+    pub pending_deletes: Map<u64, DeleteTarget> = Map.new()
+    pub pending_refreshes: Map<u64, RefreshTarget> = Map.new()
+    pub pending_lists: Map<u64, anvil.contracts.RequestKey> = Map.new()
+    pub removed_thread_ids: Vec<str> = []
+    pub active_turn_threads: Vec<str> = []
+    pub branch_parent: Option<anvil.contracts.ParentTurnId> = .None
+    pub branch_parent_thread: Option<str> = .None
+    pub branch_errors: Map<str, str> = Map.new()
+    pub fork_errors: Map<str, str> = Map.new()
+    pub thread_action_errors: Map<str, str> = Map.new()
+    pub reconcile_blocks: Map<str, str> = Map.new()
+    pub reconcile_kinds: Map<str, str> = Map.new()
+    pub renaming_thread_id: Option<str> = .None
+    pub rename_title: str = ""
+    pub delete_confirmation_thread_id: Option<str> = .None
+    pub thread_menu_open: Option<str> = .None
+    pub next_request_id: u64 = 1u64
+    pub navigation_seq: u64 = 1u64
+}
+
+pub fn initial() -> State {
+    State {}
+}
+
+pub fn has_pending_work(s: State) -> bool {
+    s.pending_reverts.len() > 0u64 || s.pending_forks.len() > 0u64 || s.pending_renames.len() > 0u64 || s.pending_deletes.len() > 0u64 || s.pending_refreshes.len() > 0u64 || s.pending_lists.len() > 0u64
+}
+
+pub fn scope_for(frame: anvil.contracts.FrameContext, thread_id: Option<str>) -> anvil.contracts.Scope {
+    let sc = frame.scope.clone()
+    sc.thread_id = thread_id.clone()
+    sc
+}
+
+fn new_key(mut s: State, scope: anvil.contracts.Scope, operation: str, entity: str) -> anvil.contracts.RequestKey {
+    let id = s.next_request_id
+    s.next_request_id += 1u64
+    anvil.contracts.RequestKey { scope: scope.clone(), request_id: id, operation: operation.clone(), entity: entity.clone() }
+}
+
+fn fork_scope_key(thread_id: str, from_turn_id: Option<str>) -> str {
+    match from_turn_id.clone() {
+        .Some(turn_id) => "${thread_id}|turn:${turn_id}"
+        .None => "${thread_id}|root"
+    }
+}
+
+pub fn normalize_thread_title(raw: str) -> Result<str, str> {
+    let trimmed = raw.trim().clone()
+    if trimmed.len() == 0u64 {
+        return .Err("Title must not be empty.")
+    }
+    let count: u64 = 0u64
+    for _ch in trimmed.chars() { count += 1u64 }
+    if count > 160u64 {
+        return .Err("Title must be 160 characters or fewer.")
+    }
+    .Ok(trimmed)
+}
+
+fn sort_threads_newest_first(mut threads: Vec<anvil.contracts.ThreadSummary>) {
+    let n = threads.len()
+    for i in 0..n {
+        for j in i + 1u64..n {
+            if threads[j].updated_at > threads[i].updated_at {
+                let tmp = threads[i].clone()
+                threads[i] = threads[j].clone()
+                threads[j] = tmp
+            }
+        }
+    }
+}
+
+fn contains_thread_id(ids: Vec<str>, id: str) -> bool {
+    for cur in ids {
+        if cur == id { return true }
+    }
+    false
+}
+
+fn remove_thread_id(mut ids: Vec<str>, id: str) -> bool {
+    let before = ids.len()
+    let kept: Vec<str> = []
+    for cur in ids {
+        if cur != id { kept.push(cur.clone()) }
+    }
+    ids = kept
+    ids.len() != before
+}
+
+fn upsert_thread_summary(mut s: State, summary: anvil.contracts.ThreadSummary) {
+    let id = summary.id.clone()
+    if contains_thread_id(s.removed_thread_ids, id.clone()) || id.len() == 0u64 { return }
+    let found = false
+    for i in 0..s.threads.len() {
+        if s.threads[i].id == id {
+            s.threads[i] = summary.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        s.threads.push(summary.clone())
+    }
+    sort_threads_newest_first(mut s.threads)
+}
+
+pub fn snapshot_index(s: State, thread_id: str) -> Option<u64> {
+    for i in 0..s.snapshots.len() {
+        if s.snapshots[i].thread.id == thread_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn snapshot_for(s: State, thread_id: str) -> Option<anvil.contracts.ThreadSnapshot> {
+    match snapshot_index(s, thread_id) {
+        .Some(ix) => .Some(s.snapshots[ix].clone())
+        .None => .None
+    }
+}
+
+pub fn selected_snapshot(s: State) -> Option<anvil.contracts.ThreadSnapshot> {
+    match s.selected_thread_id.clone() {
+        .Some(id) => snapshot_for(s, id)
+        .None => .None
+    }
+}
+
+pub fn thread_known(s: State, thread_id: str) -> bool {
+    if s.selected_thread_id == .Some(thread_id.clone()) {
+        return true
+    }
+    for t in s.threads {
+        if t.id == thread_id { return true }
+    }
+    if snapshot_index(s, thread_id).is_some() { return true }
+    false
+}
+
+pub fn thread_title(s: State, thread_id: str) -> Option<str> {
+    for t in s.threads {
+        if t.id == thread_id { return .Some(t.title.clone()) }
+    }
+    if snapshot_index(s, thread_id) is .Some(ix) {
+        return .Some(s.snapshots[ix].thread.title.clone())
+    }
+    .None
+}
+
+pub fn attach_threads(mut s: State, list: Vec<anvil.contracts.ThreadSummary>) {
+    let kept: Vec<anvil.contracts.ThreadSummary> = []
+    for t in list {
+        if !contains_thread_id(s.removed_thread_ids, t.id.clone()) {
+            if snapshot_index(s, t.id.clone()) is .Some(ix) {
+                let snap = s.snapshots[ix].clone()
+                snap.thread = t.clone()
+                s.snapshots[ix] = snap
+            }
+            kept.push(t.clone())
+        }
+    }
+    s.threads = kept
+    sort_threads_newest_first(mut s.threads)
+}
+
+pub fn attach_snapshot(mut s: State, snapshot: anvil.contracts.ThreadSnapshot) {
+    let thread_id = snapshot.thread.id.clone()
+    if thread_id.len() == 0u64 || contains_thread_id(s.removed_thread_ids, thread_id.clone()) {
+        return
+    }
+    let summary = snapshot.thread.clone()
+    let replaced = false
+    for i in 0..s.snapshots.len() {
+        if s.snapshots[i].thread.id == thread_id {
+            s.snapshots[i] = snapshot.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        s.snapshots.push(snapshot.clone())
+    }
+    upsert_thread_summary(mut s, summary)
+}
+
+fn apply_summary_update(mut s: State, summary: anvil.contracts.ThreadSummary) {
+    let id = summary.id.clone()
+    if contains_thread_id(s.removed_thread_ids, id.clone()) || id.len() == 0u64 { return }
+    upsert_thread_summary(mut s, summary.clone())
+    if snapshot_index(s, id.clone()) is .Some(ix) {
+        let snap = s.snapshots[ix].clone()
+        snap.thread = summary.clone()
+        s.snapshots[ix] = snap
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------
+
+fn revert_in_flight_for(s: State, thread_id: str) -> bool {
+    let found = false
+    s.pending_reverts.for_each { _id, target =>
+        if target.thread_id == thread_id { found = true }
+    }
+    found
+}
+
+pub fn branch_switch_blocked_reason(s: State, thread_id: str) -> Option<str> {
+    if s.reconcile_blocks.contains(thread_id.clone()) {
+        return .Some("Refresh server state before switching branches")
+    }
+    if delete_in_flight_for(s, thread_id.clone()) {
+        return .Some("Wait for the delete to finish before switching branches")
+    }
+    if revert_in_flight_for(s, thread_id.clone()) {
+        return .Some("Waiting for the current branch switch to finish")
+    }
+    if s.active_turn_threads.contains(thread_id.clone()) {
+        return .Some("Wait for the active turn to finish before switching branches")
+    }
+    .None
+}
+
+pub fn fork_in_flight_for(s: State, thread_id: str) -> bool {
+    let found = false
+    s.pending_forks.for_each { _id, target =>
+        if target.source_thread_id == thread_id { found = true }
+    }
+    found
+}
+
+pub fn fork_pending_for_turn(s: State, thread_id: str, turn_id: str) -> bool {
+    let found = false
+    s.pending_forks.for_each { _id, target =>
+        if target.source_thread_id == thread_id {
+            if target.from_turn_id is .Some(from) {
+                if from == turn_id { found = true }
+            }
+        }
+    }
+    found
+}
+
+pub fn fork_root_in_flight(s: State, thread_id: str) -> bool {
+    let found = false
+    s.pending_forks.for_each { _id, target =>
+        if target.source_thread_id == thread_id && target.from_turn_id is .None { found = true }
+    }
+    found
+}
+
+pub fn fork_error_for_turn(s: State, thread_id: str, turn_id: Option<str>) -> Option<str> {
+    s.fork_errors.lookup(fork_scope_key(thread_id, turn_id))
+}
+
+pub fn rename_in_flight_for(s: State, thread_id: str) -> bool {
+    let found = false
+    s.pending_renames.for_each { _id, target =>
+        if target.thread_id == thread_id { found = true }
+    }
+    found
+}
+
+pub fn delete_in_flight_for(s: State, thread_id: str) -> bool {
+    let found = false
+    s.pending_deletes.for_each { _id, target =>
+        if target.thread_id == thread_id { found = true }
+    }
+    found
+}
+
+pub fn thread_action_error(s: State, thread_id: str) -> Option<str> {
+    s.thread_action_errors.lookup(thread_id)
+}
+
+pub fn branch_error(s: State, thread_id: str) -> Option<str> {
+    s.branch_errors.lookup(thread_id)
+}
+
+pub fn reconcile_block_reason(s: State, thread_id: str) -> Option<str> {
+    s.reconcile_blocks.lookup(thread_id)
+}
+
+pub fn delete_thread_blocked_reason(s: State, thread_id: str) -> Option<str> {
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) {
+        return .Some("Conversation was already deleted")
+    }
+    if delete_in_flight_for(s, thread_id.clone()) {
+        return .Some("Deleting this conversation is already in progress")
+    }
+    if rename_in_flight_for(s, thread_id.clone()) {
+        return .Some("Wait for the rename to finish before deleting")
+    }
+    if revert_in_flight_for(s, thread_id.clone()) {
+        return .Some("Wait for the current branch switch to finish before deleting")
+    }
+    if s.active_turn_threads.contains(thread_id.clone()) {
+        return .Some("Wait for the active turn to finish before deleting")
+    }
+    if fork_in_flight_for(s, thread_id.clone()) {
+        return .Some("Wait for the current fork to finish before deleting")
+    }
+    if s.reconcile_blocks.contains(thread_id.clone()) {
+        return .Some("Refresh server state before deleting")
+    }
+    .None
+}
+
+pub fn branch_parent_for(s: State, thread_id: str) -> Option<anvil.contracts.ParentTurnId> {
+    match s.branch_parent_thread.clone() {
+        .Some(scoped) => {
+            if scoped == thread_id { s.branch_parent.clone() } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Returns the parent turn selected for the next message without clearing it.
+/// A refusal keeps this value; acceptance calls clear_branch_parent_on_acceptance.
+pub fn parent_for_next_send(s: State, thread_id: str) -> anvil.contracts.ParentTurnId {
+    match branch_parent_for(s, thread_id) {
+        .Some(parent) => parent
+        .None => .Omitted
+    }
+}
+
+pub fn clear_branch_parent_on_acceptance(mut s: State, thread_id: str) -> bool {
+    match s.branch_parent_thread.clone() {
+        .Some(scoped) => {
+            if scoped == thread_id {
+                s.branch_parent = .None
+                s.branch_parent_thread = .None
+                return true
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+pub fn set_thread_active(mut s: State, thread_id: str, active: bool) {
+    if active {
+        if !s.active_turn_threads.contains(thread_id.clone()) {
+            s.active_turn_threads.push(thread_id.clone())
+        }
+    } else {
+        let _ = remove_thread_id(mut s.active_turn_threads, thread_id)
+    }
+}
+
+pub fn set_branch_parent_for(mut s: State, thread_id: str, parent: Option<anvil.contracts.ParentTurnId>) -> bool {
+    let normalized: Option<anvil.contracts.ParentTurnId> = match parent.clone() {
+        .None | .Some(.Omitted) => .None
+        .Some(.Root) => .Some(anvil.contracts.ParentTurnId.Root)
+        .Some(.Turn(id)) => {
+            if id.len() == 0u64 { return false }
+            .Some(anvil.contracts.ParentTurnId.Turn(id))
+        }
+    }
+    match normalized {
+        .None => {
+            if s.branch_parent is .None && s.branch_parent_thread is .None { return false }
+            s.branch_parent = .None
+            s.branch_parent_thread = .None
+            true
+        }
+        .Some(value) => {
+            if s.branch_parent_thread == .Some(thread_id.clone()) {
+                let equal = match (s.branch_parent.clone(), value.clone()) {
+                    (.Some(.Root), .Root) => true
+                    (.Some(.Turn(a)), .Turn(b)) => a == b
+                    _ => false
+                }
+                if equal { return false }
+            }
+            s.branch_parent = .Some(value)
+            s.branch_parent_thread = .Some(thread_id.clone())
+            true
+        }
+    }
+}
+
+pub fn set_branch_parent(mut s: State, parent: Option<anvil.contracts.ParentTurnId>) -> bool {
+    let tid = match s.selected_thread_id.clone() {
+        .Some(id) => id
+        .None => "".clone()
+    }
+    set_branch_parent_for(mut s, tid, parent)
+}
+
+pub fn branch_from_here(mut s: State, thread_id: str, turn_id: str) -> bool {
+    if turn_id.len() == 0u64 { return false }
+    if s.selected_thread_id != .Some(thread_id.clone()) { return false }
+    let .Some(snapshot) = snapshot_for(s, thread_id.clone()) else { return false }
+    if !turn_is_rendered(snapshot, turn_id.clone()) { return false }
+    if branch_switch_blocked_reason(s, thread_id.clone()).is_some() { return false }
+    set_branch_parent_for(mut s, thread_id, .Some(anvil.contracts.ParentTurnId.Turn(turn_id.clone())))
+}
+
+pub fn cancel_branch_parent(mut s: State) -> bool {
+    if s.branch_parent is .None && s.branch_parent_thread is .None { return false }
+    s.branch_parent = .None
+    s.branch_parent_thread = .None
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Scope and generation sync / conflict recovery
+// ---------------------------------------------------------------------------
+
+fn collect_retired(s: State) -> (Vec<anvil.contracts.RequestKey>, Vec<(str, str)>, Option<str>) {
+    let keys: Vec<anvil.contracts.RequestKey> = []
+    let threads: Vec<(str, str)> = []
+    let selected = s.selected_thread_id.clone()
+    s.pending_reverts.for_each { _id, target =>
+        keys.push(target.key.clone())
+        threads.push((target.thread_id.clone(), "revert".clone()))
+    }
+    s.pending_forks.for_each { _id, target =>
+        keys.push(target.key.clone())
+        threads.push((target.source_thread_id.clone(), "fork".clone()))
+    }
+    s.pending_renames.for_each { _id, target =>
+        keys.push(target.key.clone())
+        threads.push((target.thread_id.clone(), "rename".clone()))
+    }
+    s.pending_deletes.for_each { _id, target =>
+        keys.push(target.key.clone())
+        threads.push((target.thread_id.clone(), "delete".clone()))
+    }
+    s.pending_refreshes.for_each { _id, target => keys.push(target.key.clone()) }
+    s.pending_lists.for_each { _id, key => keys.push(key.clone()) }
+    (keys, threads, selected)
+}
+
+fn dispatch_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, purpose: str) {
+    if thread_id.len() == 0u64 || contains_thread_id(s.removed_thread_ids, thread_id.clone()) {
+        return
+    }
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "snapshot", thread_id.clone())
+    let rid = key.request_id
+    s.pending_refreshes.insert(rid, RefreshTarget { key: key.clone(), thread_id: thread_id.clone(), purpose: purpose.clone() })
+    effects.push(.Dispatch(anvil.contracts.Command { key: key, owner: .History, op: .Snapshot }))
+}
+
+fn dispatch_threads(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, purpose: str) {
+    let _ = purpose
+    let key = new_key(mut s, scope_for(frame, .None), "threads", "threads")
+    let rid = key.request_id
+    s.pending_lists.insert(rid, key.clone())
+    effects.push(.Dispatch(anvil.contracts.Command { key: key, owner: .History, op: .Threads }))
+}
+
+fn reset_for_retired(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, keys: Vec<anvil.contracts.RequestKey>, retired: Vec<(str, str)>, old_selected: Option<str>) {
+    for key in keys {
+        effects.push(.Cancel(key.clone()))
+    }
+    s.server = frame.scope.server.clone()
+    s.generation = frame.scope.generation
+    s.selected_thread_id = .None
+    s.threads = []
+    s.snapshots = []
+    s.removed_thread_ids = []
+    s.active_turn_threads = []
+    s.branch_parent = .None
+    s.branch_parent_thread = .None
+    s.branch_errors = Map.new()
+    s.fork_errors = Map.new()
+    s.thread_action_errors = Map.new()
+    s.reconcile_blocks = Map.new()
+    s.reconcile_kinds = Map.new()
+    s.renaming_thread_id = .None
+    s.rename_title = ""
+    s.delete_confirmation_thread_id = .None
+    s.thread_menu_open = .None
+    s.navigation_seq += 1u64
+    let had_retired = retired.len() > 0u64
+    for pair in retired {
+        let tid = pair.0.clone()
+        let kind = pair.1.clone()
+        s.reconcile_blocks.insert(tid.clone(), "A request was in flight when the connection changed; refresh server state before retrying.")
+        s.reconcile_kinds.insert(tid.clone(), kind)
+    }
+    if had_retired {
+        dispatch_threads(mut s, frame, mut effects, "reconcile")
+        match old_selected {
+            .Some(id) => dispatch_snapshot(mut s, frame, mut effects, id, "reconcile")
+            .None => {}
+        }
+    }
+}
+
+fn sync_frame(mut s: State, frame: anvil.contracts.FrameContext) -> (bool, Vec<anvil.contracts.Effect>) {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if s.generation == 0u64 {
+        s.generation = frame.scope.generation
+        s.server = frame.scope.server.clone()
+        return (true, effects)
+    }
+    if frame.scope.generation < s.generation {
+        return (false, effects)
+    }
+    if frame.scope.generation > s.generation || frame.scope.server != s.server {
+        let (keys, retired, old_selected) = collect_retired(s)
+        s.pending_reverts = Map.new()
+        s.pending_forks = Map.new()
+        s.pending_renames = Map.new()
+        s.pending_deletes = Map.new()
+        s.pending_refreshes = Map.new()
+        s.pending_lists = Map.new()
+        reset_for_retired(mut s, frame, mut effects, keys, retired, old_selected)
+        return (true, effects)
+    }
+    (true, effects)
+}
+
+// ---------------------------------------------------------------------------
+// Operations
+// ---------------------------------------------------------------------------
+
+pub fn select_thread(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Effect> {
+    if thread_id.len() == 0u64 {
+        if s.selected_thread_id is .None { return effects.clone() }
+        s.selected_thread_id = .None
+        s.navigation_seq += 1u64
+        let _ = cancel_branch_parent(mut s)
+        return effects.clone()
+    }
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) { return effects.clone() }
+    if !thread_known(s, thread_id.clone()) { return effects.clone() }
+    let next = effects.clone()
+    s.selected_thread_id = .Some(thread_id.clone())
+    s.navigation_seq += 1u64
+    let _ = cancel_branch_parent(mut s)
+    let _ = s.branch_errors.remove(thread_id.clone())
+    let _ = s.fork_errors.remove(fork_scope_key(thread_id.clone(), .None))
+    if snapshot_index(s, thread_id.clone()).is_none() {
+        dispatch_snapshot(mut s, frame, mut next, thread_id, "select")
+    }
+    next
+}
+
+pub fn start_new_chat(mut s: State) -> bool {
+    if s.selected_thread_id is .None && s.branch_parent is .None { return false }
+    s.selected_thread_id = .None
+    s.navigation_seq += 1u64
+    let _ = cancel_branch_parent(mut s)
+    true
+}
+
+pub fn select_sibling_branch(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, sibling_turn_id: str) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if sibling_turn_id.len() == 0u64 { return effects }
+    if s.selected_thread_id != .Some(thread_id.clone()) { return effects }
+    if branch_switch_blocked_reason(s, thread_id.clone()).is_some() { return effects }
+    let .Some(snapshot) = snapshot_for(s, thread_id.clone()) else { return effects }
+    if snapshot.thread.id != thread_id { return effects }
+    if !turn_is_rendered(snapshot.clone(), sibling_turn_id.clone()) { return effects }
+    let leaf_id = latest_leaf_in_subtree(snapshot.turns, sibling_turn_id.clone())
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "revert_thread", thread_id.clone())
+    let rid = key.request_id
+    s.pending_reverts.insert(rid, RevertTarget {
+        key: key.clone()
+        thread_id: thread_id.clone()
+        to_turn_id: leaf_id.clone()
+        sibling_turn_id: sibling_turn_id.clone()
+    })
+    let _ = s.branch_errors.remove(thread_id)
+    [.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .History
+        op: .Revert(anvil.contracts.RevertThreadRequest { to_turn_id: .Some(leaf_id) })
+    })]
+}
+
+pub fn select_sibling_step(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, turn_id: str, forward: bool) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    let .Some(snapshot) = snapshot_for(s, thread_id.clone()) else { return effects }
+    let target = if forward {
+        next_sibling_leaf(snapshot, turn_id)
+    } else {
+        previous_sibling_leaf(snapshot, turn_id)
+    }
+    let .Some(target_id) = target else { return effects }
+    select_sibling_branch(mut s, frame, thread_id, target_id)
+}
+
+pub fn fork_thread(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, from_turn_id: Option<str>, title: Option<str>) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if thread_id.len() == 0u64 || s.selected_thread_id != .Some(thread_id.clone()) { return effects }
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) { return effects }
+    if fork_in_flight_for(s, thread_id.clone()) || delete_in_flight_for(s, thread_id.clone()) { return effects }
+    let normalized_from: Option<str> = match from_turn_id.clone() {
+        .Some(id) => {
+            if id.len() == 0u64 { return effects }
+            match snapshot_for(s, thread_id.clone()) {
+                .Some(snapshot) => {
+                    if !turn_is_rendered(snapshot, id.clone()) { return effects }
+                    .Some(id.clone())
+                }
+                .None => return effects
+            }
+        }
+        .None => .None
+    }
+    let normalized_title: Option<str> = match title.clone() {
+        .Some(raw) => match normalize_thread_title(raw) {
+            .Ok(trimmed) => .Some(trimmed)
+            .Err(message) => {
+                s.fork_errors.insert(fork_scope_key(thread_id.clone(), normalized_from), "Could not fork conversation: ${message}".clone())
+                return effects
+            }
+        }
+        .None => .None
+    }
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "fork_thread", thread_id.clone())
+    let rid = key.request_id
+    s.pending_forks.insert(rid, ForkTarget {
+        key: key.clone()
+        source_thread_id: thread_id.clone()
+        from_turn_id: normalized_from.clone()
+        navigation_seq: s.navigation_seq
+    })
+    let _ = s.fork_errors.remove(fork_scope_key(thread_id.clone(), normalized_from.clone()))
+    [.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .History
+        op: .Fork(anvil.contracts.ForkThreadRequest {
+            from_turn_id: normalized_from
+            title: normalized_title
+        })
+    })]
+}
+
+pub fn fork_from_turn(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, turn_id: str) -> Vec<anvil.contracts.Effect> {
+    fork_thread(mut s, frame, thread_id, .Some(turn_id.clone()), .None)
+}
+
+pub fn fork_from_turn_with_title(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, turn_id: str, title: Option<str>) -> Vec<anvil.contracts.Effect> {
+    fork_thread(mut s, frame, thread_id, .Some(turn_id.clone()), title)
+}
+
+pub fn fork_from_root(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, title: Option<str>) -> Vec<anvil.contracts.Effect> {
+    fork_thread(mut s, frame, thread_id, .None, title)
+}
+
+pub fn refresh_thread(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if thread_id.len() == 0u64 || contains_thread_id(s.removed_thread_ids, thread_id.clone()) { return effects }
+    dispatch_snapshot(mut s, frame, mut effects, thread_id, "refresh")
+    effects
+}
+
+pub fn refresh_threads(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    dispatch_threads(mut s, frame, mut effects, "refresh")
+    effects
+}
+
+pub fn begin_rename_thread(mut s: State, thread_id: str) -> bool {
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) || !thread_known(s, thread_id.clone()) { return false }
+    if delete_in_flight_for(s, thread_id.clone()) { return false }
+    let .Some(title) = thread_title(s, thread_id.clone()) else { return false }
+    s.thread_menu_open = .None
+    s.delete_confirmation_thread_id = .None
+    if s.renaming_thread_id.clone() is .Some(previous) {
+        if previous != thread_id {
+            let _ = s.thread_action_errors.remove(previous)
+        }
+    }
+    s.renaming_thread_id = .Some(thread_id.clone())
+    s.rename_title = title
+    let _ = s.thread_action_errors.remove(thread_id)
+    true
+}
+
+pub fn cancel_rename_thread(mut s: State) -> bool {
+    match s.renaming_thread_id.clone() {
+        .Some(thread_id) => {
+            s.renaming_thread_id = .None
+            s.rename_title = ""
+            let _ = s.thread_action_errors.remove(thread_id)
+            true
+        }
+        .None => {
+            s.rename_title = ""
+            false
+        }
+    }
+}
+
+pub fn rename_thread(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, title: str) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) || !thread_known(s, thread_id.clone()) { return effects }
+    if rename_in_flight_for(s, thread_id.clone()) || delete_in_flight_for(s, thread_id.clone()) { return effects }
+    let trimmed = match normalize_thread_title(title) {
+        .Ok(value) => value
+        .Err(message) => {
+            s.thread_action_errors.insert(thread_id.clone(), message)
+            return effects
+        }
+    }
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "update_thread", thread_id.clone())
+    let rid = key.request_id
+    s.pending_renames.insert(rid, RenameTarget { key: key.clone(), thread_id: thread_id.clone() })
+    s.thread_menu_open = .None
+    let _ = s.thread_action_errors.remove(thread_id)
+    [.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .History
+        op: .UpdateThread(anvil.contracts.UpdateThreadRequest {
+            title: .Some(trimmed)
+            memory_mode: .None
+            project_id: .Omitted
+        })
+    })]
+}
+
+pub fn save_rename_thread(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    match s.renaming_thread_id.clone() {
+        .Some(thread_id) => rename_thread(mut s, frame, thread_id, s.rename_title.clone()),
+        .None => []
+    }
+}
+
+pub fn begin_delete_thread(mut s: State, thread_id: str) -> bool {
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) || !thread_known(s, thread_id.clone()) { return false }
+    s.thread_menu_open = .None
+    if s.renaming_thread_id.clone() is .Some(renaming) {
+        if renaming == thread_id {
+            s.renaming_thread_id = .None
+            s.rename_title = ""
+        }
+    }
+    s.delete_confirmation_thread_id = .Some(thread_id.clone())
+    let _ = s.thread_action_errors.remove(thread_id)
+    true
+}
+
+pub fn cancel_delete_thread(mut s: State) -> bool {
+    match s.delete_confirmation_thread_id.clone() {
+        .Some(_) => {
+            s.delete_confirmation_thread_id = .None
+            true
+        }
+        .None => false
+    }
+}
+
+pub fn confirm_delete_thread(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) || !thread_known(s, thread_id.clone()) { return effects }
+    if delete_thread_blocked_reason(s, thread_id.clone()).is_some() { return effects }
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "delete_thread", thread_id.clone())
+    let rid = key.request_id
+    s.pending_deletes.insert(rid, DeleteTarget { key: key.clone(), thread_id: thread_id.clone() })
+    let _ = s.thread_action_errors.remove(thread_id)
+    [.Dispatch(anvil.contracts.Command { key: key, owner: .History, op: .DeleteThread })]
+}
+
+pub fn toggle_thread_menu(mut s: State, thread_id: str) -> bool {
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) || !thread_known(s, thread_id.clone()) { return false }
+    if s.thread_menu_open == .Some(thread_id.clone()) {
+        s.thread_menu_open = .None
+    } else {
+        s.thread_menu_open = .Some(thread_id.clone())
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Backend replies
+// ---------------------------------------------------------------------------
+
+fn apply_revert_reply(mut s: State, target: RevertTarget, snapshot: anvil.contracts.ThreadSnapshot) {
+    if contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) { return }
+    if snapshot.thread.id != target.thread_id {
+        s.branch_errors.insert(target.thread_id.clone(), "Could not switch branches: unexpected server response.".clone())
+        return
+    }
+    attach_snapshot(mut s, snapshot)
+    if s.selected_thread_id == .Some(target.thread_id.clone()) {
+        let _ = cancel_branch_parent(mut s)
+    }
+    let _ = s.branch_errors.remove(target.thread_id.clone())
+    let kind = s.reconcile_kinds.lookup(target.thread_id.clone())
+    if kind is .Some(k) {
+        if k == "revert" {
+            let _ = s.reconcile_kinds.remove(target.thread_id.clone())
+            let _ = s.reconcile_blocks.remove(target.thread_id.clone())
+        }
+    }
+}
+
+fn apply_refresh_reply(mut s: State, target: RefreshTarget, snapshot: anvil.contracts.ThreadSnapshot) {
+    if contains_thread_id(s.removed_thread_ids, snapshot.thread.id.clone()) { return }
+    if target.thread_id.len() > 0u64 && snapshot.thread.id != target.thread_id { return }
+    attach_snapshot(mut s, snapshot)
+    let tid = target.thread_id.clone()
+    let _ = s.reconcile_blocks.remove(tid.clone())
+    let _ = s.reconcile_kinds.remove(tid.clone())
+}
+
+fn apply_rename_reply(mut s: State, target: RenameTarget, summary: anvil.contracts.ThreadSummary) {
+    if contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) { return }
+    if summary.id != target.thread_id {
+        s.thread_action_errors.insert(target.thread_id.clone(), "Could not rename conversation: unexpected server response.".clone())
+        return
+    }
+    apply_summary_update(mut s, summary)
+    let _ = s.thread_action_errors.remove(target.thread_id.clone())
+    if s.renaming_thread_id == .Some(target.thread_id.clone()) {
+        s.renaming_thread_id = .None
+        s.rename_title = ""
+    }
+    if s.thread_menu_open == .Some(target.thread_id.clone()) {
+        s.thread_menu_open = .None
+    }
+    if s.reconcile_kinds.lookup(target.thread_id.clone()) is .Some(kind) {
+        if kind == "rename" {
+            let _ = s.reconcile_kinds.remove(target.thread_id.clone())
+            let _ = s.reconcile_blocks.remove(target.thread_id.clone())
+        }
+    }
+}
+
+fn finish_thread_deleted(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, mut effects: Vec<anvil.contracts.Effect>) {
+    if contains_thread_id(s.removed_thread_ids, thread_id.clone()) { return }
+    let was_selected = s.selected_thread_id == .Some(thread_id.clone())
+    s.removed_thread_ids.push(thread_id.clone())
+
+    // Cancel and drop every tracked pending write for the removed thread.
+    let revert_ids: Vec<u64> = []
+    s.pending_reverts.for_each { id, target => if target.thread_id == thread_id { revert_ids.push(id) } }
+    for id in revert_ids { if s.pending_reverts.remove(id) is .Some(target) { effects.push(.Cancel(target.key)) } }
+    let fork_ids: Vec<u64> = []
+    s.pending_forks.for_each { id, target => if target.source_thread_id == thread_id { fork_ids.push(id) } }
+    for id in fork_ids { if s.pending_forks.remove(id) is .Some(target) { effects.push(.Cancel(target.key)) } }
+    let rename_ids: Vec<u64> = []
+    s.pending_renames.for_each { id, target => if target.thread_id == thread_id { rename_ids.push(id) } }
+    for id in rename_ids { if s.pending_renames.remove(id) is .Some(target) { effects.push(.Cancel(target.key)) } }
+    let delete_ids: Vec<u64> = []
+    s.pending_deletes.for_each { id, target => if target.thread_id == thread_id { delete_ids.push(id) } }
+    for id in delete_ids { if s.pending_deletes.remove(id) is .Some(target) { effects.push(.Cancel(target.key)) } }
+    let refresh_ids: Vec<u64> = []
+    s.pending_refreshes.for_each { id, target => if target.thread_id == thread_id { refresh_ids.push(id) } }
+    for id in refresh_ids { if s.pending_refreshes.remove(id) is .Some(target) { effects.push(.Cancel(target.key)) } }
+
+    // Remove only this thread's cached snapshot, summaries and scoped errors.
+    let kept_snaps: Vec<anvil.contracts.ThreadSnapshot> = []
+    for snap in s.snapshots { if snap.thread.id != thread_id { kept_snaps.push(snap.clone()) } }
+    s.snapshots = kept_snaps
+    let kept_threads: Vec<anvil.contracts.ThreadSummary> = []
+    for t in s.threads { if t.id != thread_id { kept_threads.push(t.clone()) } }
+    s.threads = kept_threads
+    let _ = remove_thread_id(mut s.active_turn_threads, thread_id.clone())
+    let _ = s.branch_errors.remove(thread_id.clone())
+    let _ = s.thread_action_errors.remove(thread_id.clone())
+    let _ = s.reconcile_blocks.remove(thread_id.clone())
+    let _ = s.reconcile_kinds.remove(thread_id.clone())
+    let fork_error_keys: Vec<str> = []
+    s.fork_errors.for_each { key, _value =>
+        if key.starts_with("${thread_id}|") { fork_error_keys.push(key.clone()) }
+    }
+    for key in fork_error_keys { let _ = s.fork_errors.remove(key) }
+    if s.branch_parent_thread.clone() is .Some(parent_thread) {
+        if parent_thread == thread_id { let _ = cancel_branch_parent(mut s) }
+    }
+    if s.renaming_thread_id == .Some(thread_id.clone()) {
+        s.renaming_thread_id = .None
+        s.rename_title = ""
+    }
+    if s.delete_confirmation_thread_id == .Some(thread_id.clone()) {
+        s.delete_confirmation_thread_id = .None
+    }
+    if s.thread_menu_open == .Some(thread_id.clone()) {
+        s.thread_menu_open = .None
+    }
+
+    if was_selected {
+        s.selected_thread_id = .None
+        s.navigation_seq += 1u64
+        let _ = cancel_branch_parent(mut s)
+        if s.threads.len() > 0u64 {
+            let fallback = s.threads[0].id.clone()
+            s.selected_thread_id = .Some(fallback.clone())
+            let _ = s.branch_errors.remove(fallback.clone())
+            let _ = s.fork_errors.remove(fork_scope_key(fallback.clone(), .None))
+            effects.push(.Route(anvil.contracts.Intent.SelectThread(fallback.clone())))
+            if snapshot_index(s, fallback.clone()).is_none() {
+                dispatch_snapshot(mut s, frame, mut effects, fallback, "fallback")
+            }
+        } else {
+            effects.push(.Route(anvil.contracts.Intent.Activate {
+                owner: .Shell
+                control: NEW_CHAT_CONTROL
+                value: ""
+            }))
+        }
+    }
+}
+
+fn apply_delete_reply(mut s: State, frame: anvil.contracts.FrameContext, target: DeleteTarget, ok: bool, mut effects: Vec<anvil.contracts.Effect>) {
+    if contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) { return }
+    if !ok {
+        s.thread_action_errors.insert(target.thread_id.clone(), "Could not delete conversation: unexpected server response.".clone())
+        return
+    }
+    finish_thread_deleted(mut s, frame, target.thread_id, mut effects)
+}
+
+fn apply_fork_reply(mut s: State, frame: anvil.contracts.FrameContext, target: ForkTarget, snapshot: anvil.contracts.ThreadSnapshot, mut effects: Vec<anvil.contracts.Effect>) {
+    if contains_thread_id(s.removed_thread_ids, target.source_thread_id.clone()) { return }
+    let fork_id = snapshot.thread.id.clone()
+    if fork_id.len() == 0u64 || fork_id == target.source_thread_id {
+        s.fork_errors.insert(fork_scope_key(target.source_thread_id.clone(), target.from_turn_id.clone()), "Could not fork conversation: unexpected server response.".clone())
+        return
+    }
+    let still_in_scope = s.navigation_seq == target.navigation_seq && s.selected_thread_id == .Some(target.source_thread_id.clone())
+    attach_snapshot(mut s, snapshot)
+    let _ = s.fork_errors.remove(fork_scope_key(target.source_thread_id.clone(), target.from_turn_id.clone()))
+    if still_in_scope {
+        s.navigation_seq += 1u64
+        s.selected_thread_id = .Some(fork_id.clone())
+        if s.branch_parent_thread == .Some(target.source_thread_id.clone()) {
+            let _ = cancel_branch_parent(mut s)
+        }
+        let _ = s.branch_errors.remove(target.source_thread_id.clone())
+        effects.push(.Route(anvil.contracts.Intent.SelectThread(fork_id)))
+    }
+    dispatch_threads(mut s, frame, mut effects, "after_fork")
+}
+
+fn apply_threads_reply(mut s: State, frame: anvil.contracts.FrameContext, list: Vec<anvil.contracts.ThreadSummary>, mut effects: Vec<anvil.contracts.Effect>) {
+    attach_threads(mut s, list)
+    let block_ids: Vec<str> = []
+    let block_kinds: Vec<str> = []
+    s.reconcile_kinds.for_each { id, kind =>
+        if kind != "revert" {
+            block_ids.push(id.clone())
+            block_kinds.push(kind.clone())
+        }
+    }
+    for i in 0..block_ids.len() {
+        let id = block_ids[i].clone()
+        let kind = block_kinds[i].clone()
+        let _ = s.reconcile_kinds.remove(id.clone())
+        let _ = s.reconcile_blocks.remove(id.clone())
+        if kind == "delete" {
+            let present = false
+            for t in s.threads { if t.id == id { present = true } }
+            if !present && !contains_thread_id(s.removed_thread_ids, id.clone()) {
+                finish_thread_deleted(mut s, frame, id, mut effects)
+            }
+        }
+    }
+}
+
+fn set_uncertain_block(mut s: State, thread_id: str, kind: str, reason: str) {
+    s.reconcile_blocks.insert(thread_id.clone(), reason.clone())
+    s.reconcile_kinds.insert(thread_id.clone(), kind.clone())
+}
+
+fn apply_failure(mut s: State, frame: anvil.contracts.FrameContext, rid: u64, fault: anvil.contracts.Fault, mut effects: Vec<anvil.contracts.Effect>) {
+    if s.pending_reverts.remove(rid) is .Some(target) {
+        if !contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) {
+            s.branch_errors.insert(target.thread_id.clone(), "Could not switch branches: ${fault.message}".clone())
+            if !fault.is_definite_rejection() {
+                set_uncertain_block(mut s, target.thread_id.clone(), "revert", "Refresh server state before switching branches")
+                dispatch_snapshot(mut s, frame, mut effects, target.thread_id, "reconcile")
+            }
+        }
+        return
+    }
+    if s.pending_forks.remove(rid) is .Some(target) {
+        if !contains_thread_id(s.removed_thread_ids, target.source_thread_id.clone()) {
+            let scope = fork_scope_key(target.source_thread_id.clone(), target.from_turn_id.clone())
+            s.fork_errors.insert(scope, "Could not fork conversation: ${fault.message}".clone())
+            if !fault.is_definite_rejection() {
+                set_uncertain_block(mut s, target.source_thread_id.clone(), "fork", "Refresh server state before retrying")
+                dispatch_threads(mut s, frame, mut effects, "reconcile")
+            }
+        }
+        return
+    }
+    if s.pending_renames.remove(rid) is .Some(target) {
+        if !contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) {
+            s.thread_action_errors.insert(target.thread_id.clone(), "Could not rename conversation: ${fault.message}".clone())
+            if !fault.is_definite_rejection() {
+                set_uncertain_block(mut s, target.thread_id.clone(), "rename", "Refresh server state before retrying")
+                dispatch_threads(mut s, frame, mut effects, "reconcile")
+            }
+        }
+        return
+    }
+    if s.pending_deletes.remove(rid) is .Some(target) {
+        if !contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) {
+            s.thread_action_errors.insert(target.thread_id.clone(), "Could not delete conversation: ${fault.message}".clone())
+            if !fault.is_definite_rejection() {
+                set_uncertain_block(mut s, target.thread_id.clone(), "delete", "Refresh server state before retrying")
+                dispatch_threads(mut s, frame, mut effects, "reconcile")
+            }
+        }
+        return
+    }
+    if s.pending_refreshes.remove(rid) is .Some(target) {
+        let _ = target
+        return
+    }
+    let _ = s.pending_lists.remove(rid)
+}
+
+fn fail_unexpected(mut s: State, rid: u64) {
+    if s.pending_reverts.remove(rid) is .Some(target) {
+        if !contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) {
+            s.branch_errors.insert(target.thread_id.clone(), "Could not switch branches: unexpected server response.".clone())
+        }
+    }
+    if s.pending_forks.remove(rid) is .Some(target) {
+        if !contains_thread_id(s.removed_thread_ids, target.source_thread_id.clone()) {
+            s.fork_errors.insert(fork_scope_key(target.source_thread_id.clone(), target.from_turn_id.clone()), "Could not fork conversation: unexpected server response.".clone())
+        }
+    }
+    if s.pending_renames.remove(rid) is .Some(target) {
+        if !contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) {
+            s.thread_action_errors.insert(target.thread_id.clone(), "Could not rename conversation: unexpected server response.".clone())
+        }
+    }
+    if s.pending_deletes.remove(rid) is .Some(target) {
+        if !contains_thread_id(s.removed_thread_ids, target.thread_id.clone()) {
+            s.thread_action_errors.insert(target.thread_id.clone(), "Could not delete conversation: unexpected server response.".clone())
+        }
+    }
+    let _ = s.pending_refreshes.remove(rid)
+    let _ = s.pending_lists.remove(rid)
+}
+
+fn handle_control(mut s: State, frame: anvil.contracts.FrameContext, control: str, value: str, mut effects: Vec<anvil.contracts.Effect>) {
+    if control == CONTROL_BRANCH_PREV {
+        if unpair(value) is .Some((thread_id, turn_id)) {
+            let next = select_sibling_step(mut s, frame, thread_id, turn_id, false)
+            for e in move next { effects.push(e) }
+        }
+        return
+    }
+    if control == CONTROL_BRANCH_NEXT {
+        if unpair(value) is .Some((thread_id, turn_id)) {
+            let next = select_sibling_step(mut s, frame, thread_id, turn_id, true)
+            for e in move next { effects.push(e) }
+        }
+        return
+    }
+    if control == CONTROL_BRANCH_FROM_HERE {
+        if unpair(value) is .Some((thread_id, turn_id)) {
+            let _ = branch_from_here(mut s, thread_id, turn_id)
+        }
+        return
+    }
+    if control == CONTROL_BRANCH_CANCEL {
+        if value.len() == 0u64 || s.branch_parent_thread == .Some(value.clone()) {
+            let _ = cancel_branch_parent(mut s)
+        }
+        return
+    }
+    if control == CONTROL_FORK_TURN {
+        if unpair(value) is .Some((thread_id, turn_id)) {
+            let next = fork_from_turn(mut s, frame, thread_id, turn_id)
+            for e in move next { effects.push(e) }
+        }
+        return
+    }
+    if control == CONTROL_FORK_ROOT {
+        let next = fork_from_root(mut s, frame, value.clone(), .None)
+        for e in move next { effects.push(e) }
+        return
+    }
+    if control == CONTROL_THREAD_MENU {
+        let _ = toggle_thread_menu(mut s, value.clone())
+        return
+    }
+    if control == CONTROL_RENAME_OPEN {
+        let _ = begin_rename_thread(mut s, value.clone())
+        return
+    }
+    if control == CONTROL_RENAME_INPUT {
+        match s.renaming_thread_id.clone() {
+            .Some(_) => s.rename_title = value.clone()
+            .None => {}
+        }
+        return
+    }
+    if control == CONTROL_RENAME_SAVE {
+        let next = save_rename_thread(mut s, frame)
+        for e in move next { effects.push(e) }
+        return
+    }
+    if control == CONTROL_RENAME_CANCEL {
+        let _ = cancel_rename_thread(mut s)
+        return
+    }
+    if control == CONTROL_DELETE_OPEN {
+        let _ = begin_delete_thread(mut s, value.clone())
+        return
+    }
+    if control == CONTROL_DELETE_CONFIRM {
+        let next = confirm_delete_thread(mut s, frame, value.clone())
+        for e in move next { effects.push(e) }
+        return
+    }
+    if control == CONTROL_DELETE_CANCEL {
+        let _ = cancel_delete_thread(mut s)
+        return
+    }
+    if control == CONTROL_RECONCILE {
+        let next = refresh_thread(mut s, frame, value.clone())
+        for e in move next { effects.push(e) }
+        return
+    }
+    if control == CONTROL_REFRESH_THREADS {
+        let next = refresh_threads(mut s, frame)
+        for e in move next { effects.push(e) }
+        return
+    }
+}
+
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let synced = sync_frame(mut s, frame)
+    if !synced.0 { return synced.1 }
+    let effects = synced.1
+    match intent {
+        .Navigate(_) => {}
+        .Tick(_) => {}
+        .SelectThread(id) => {
+            effects = select_thread(mut s, frame, id, effects)
+        }
+        .Submit(_) | .Steer(_) | .Stop(_) => {}
+        .Activate { owner, control, value } => {
+            if owner == .History {
+                handle_control(mut s, frame, control, value, mut effects)
+            }
+        }
+    }
+    effects
+}
+
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let synced = sync_frame(mut s, frame)
+    if !synced.0 { return synced.1 }
+    let effects = synced.1
+    if msg.owner != .History { return effects }
+    if msg.key.scope.generation != s.generation || msg.key.scope.server != s.server { return effects }
+    let rid = msg.key.request_id
+    match msg.reply {
+        .Snapshot(snapshot) => {
+            if s.pending_reverts.remove(rid) is .Some(_target) {
+                apply_revert_reply(mut s, _target, snapshot)
+            } else if s.pending_forks.remove(rid) is .Some(target) {
+                apply_fork_reply(mut s, frame, target, snapshot, mut effects)
+            } else if s.pending_refreshes.remove(rid) is .Some(target) {
+                apply_refresh_reply(mut s, target, snapshot)
+            }
+        }
+        .Thread(response) => {
+            if s.pending_renames.remove(rid) is .Some(target) {
+                apply_rename_reply(mut s, target, response.thread)
+            }
+        }
+        .Flag(ok) => {
+            if s.pending_deletes.remove(rid) is .Some(target) {
+                apply_delete_reply(mut s, frame, target, ok, mut effects)
+            }
+        }
+        .Threads(response) => {
+            if s.pending_lists.remove(rid) is .Some(_key) {
+                apply_threads_reply(mut s, frame, response.threads, mut effects)
+            }
+        }
+        .Failed(fault) => {
+            apply_failure(mut s, frame, rid, fault, mut effects)
+        }
+        .Accepted(_) | .Packet { .. } | .Closed { .. } | .Health(_) | .Models(_) | .Projects(_) | .Project(_) | .Attachment(_) | .Download { .. } | .Memory(_) | .Profile(_) | .Fact(_) | .Feedback(_) | .Servers(_) | .Providers(_) | .DeviceStart(_) | .DevicePoll(_) => {}
+    }
+    fail_unexpected(mut s, rid)
+    effects
+}

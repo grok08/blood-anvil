@@ -1,0 +1,263 @@
+namespace anvil.tests.memory
+
+test "06.03 inspector loads scoped snapshots, refreshes explicitly with wait, and retries failures" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I")]
+    state.projects_loaded = true
+    state.projects_status = .Ready
+    let frame = frame_for(.Some("p1"), .None)
+    // Opening dispatches one scoped read with the project scope.
+    let effects = activate(mut state, frame, "memory-inspector-open", "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.op is .Memory
+    assert cmd.key.operation == anvil.memory.OP_MEMORY_READ
+    assert cmd.key.scope.project_id == .Some("p1")
+    assert state.inspector_open
+    assert state.pending_memory_snapshots.len() == 1
+    assert anvil.memory.memory_status_for_scope(state) is .Loading
+    assert anvil.memory.active_memory_count(state) is .None
+    // Reply populates the snapshot and saved count.
+    let snapshot = memory_snapshot_record(
+        .Some("p1")
+        profile_record("Keep answers concise.")
+        [fact_record("fact-a", .Some("p1"), .SavedMemory, "editor", "Uses Zed", true, .None, .None)]
+        [episode_record("ep-a", .Some("p1"), "First episode.")]
+        []
+    )
+    let _ = send(mut state, frame, memory_reply(cmd, snapshot.clone()))
+    assert anvil.memory.memory_status_for_scope(state) is .Ready
+    assert count_opt_eq(anvil.memory.active_memory_count(state), 1)
+    assert anvil.memory.memory_snapshot_for_scope(state) is .Some(_)
+    assert state.inspector_loaded_scope == .Some("project:p1")
+    // Explicit refresh waits for extraction and keeps the snapshot visible while loading.
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_INSPECTOR_REFRESH_KEY, "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let refresh = cmds[0].clone()
+    assert refresh.key.operation == anvil.memory.OP_MEMORY_REFRESH
+    assert refresh.op is .Memory
+    assert anvil.memory.memory_status_for_scope(state) is .Loading
+    assert count_opt_eq(anvil.memory.active_memory_count(state), 1)
+    let refreshed = memory_snapshot_record(
+        .Some("p1")
+        profile_record("Keep answers concise.")
+        [
+            fact_record("fact-b", .Some("p1"), .GeneralMemory, "shell", "Uses PowerShell", false, .None, .None),
+            fact_record("fact-archived", .Some("p1"), .SavedMemory, "old", "Old fact", false, .Some("2026-12-13T00:00:00.000Z"), .None),
+        ]
+        []
+        []
+    )
+    let _ = send(mut state, frame, memory_reply(refresh, refreshed))
+    assert anvil.memory.memory_status_for_scope(state) is .Ready
+    assert count_opt_eq(anvil.memory.active_memory_count(state), 1)
+    // New scope: fresh open failure exposes error and retry re-reads without wait.
+    let state2 = anvil.memory.initial()
+    let frame2 = frame_for(.None, .None)
+    let effects = activate(mut state2, frame2, "memory-inspector-open", "")
+    let cmd2 = dispatches(effects)[0].clone()
+    let _ = send(mut state2, frame2, failed_reply(cmd2, "memory store unavailable"))
+    assert load_failed_eq(anvil.memory.memory_status_for_scope(state2), "memory store unavailable")
+    assert state2.inspector_snapshot is .None
+    assert anvil.memory.active_memory_count(state2) is .None
+    let effects = activate(mut state2, frame2, anvil.memory.MEMORY_INSPECTOR_RETRY_KEY, "")
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let retry = cmds[0].clone()
+    assert retry.key.operation == anvil.memory.OP_MEMORY_READ
+    let empty = memory_snapshot_record(.None, profile_record(""), [], [], [])
+    let _ = send(mut state2, frame2, memory_reply(retry, empty))
+    assert anvil.memory.memory_status_for_scope(state2) is .Ready
+    assert count_opt_eq(anvil.memory.active_memory_count(state2), 0)
+}
+
+test "06.03 stale project and generation replies are discarded and newer refresh wins" {
+    let state = anvil.memory.initial()
+    state.projects = [project_record("p1", "Anvil", "A", "I"), project_record("p2", "Recall", "B", "J")]
+    state.projects_loaded = true
+    let frame1 = frame_for(.Some("p1"), .None)
+    let effects = activate(mut state, frame1, "memory-inspector-open", "")
+    let cmd_p1 = dispatches(effects)[0].clone()
+    // Switching projects while open retires the old scope and requests the new scope.
+    let frame2 = frame_for(.Some("p2"), .None)
+    let effects = anvil.memory.update(mut state, .Tick(0.0), frame2)
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd_p2 = cmds[0].clone()
+    assert cmd_p2.key.scope.project_id == .Some("p2")
+    assert cmd_p2.key.operation == anvil.memory.OP_MEMORY_READ
+    assert state.inspector_loaded_scope is .None
+    assert anvil.memory.memory_status_for_scope(state) is .Loading
+    let p2_snapshot = memory_snapshot_record(
+        .Some("p2")
+        profile_record("Project two")
+        [fact_record("fact-p2", .Some("p2"), .SavedMemory, "e", "Project two fact", false, .None, .None)]
+        []
+        []
+    )
+    let _ = send(mut state, frame2, memory_reply(cmd_p2, p2_snapshot))
+    assert count_opt_eq(anvil.memory.active_memory_count(state), 1)
+    let p1_snapshot = memory_snapshot_record(
+        .Some("p1")
+        profile_record("Project one")
+        [fact_record("fact-p1", .Some("p1"), .SavedMemory, "e", "Stale fact", false, .None, .None)]
+        []
+        []
+    )
+    // Delayed global/old reply cannot replace p2 state.
+    let _ = send(mut state, frame2, memory_reply(cmd_p1, p1_snapshot))
+    assert count_opt_eq(anvil.memory.active_memory_count(state), 1)
+    assert state.inspector_loaded_scope == .Some("project:p2")
+    // Two refreshes: the older gated generation is discarded after the newer one wins.
+    let effects = activate(mut state, frame2, anvil.memory.MEMORY_INSPECTOR_REFRESH_KEY, "")
+    let refresh1 = dispatches(effects)[0].clone()
+    let effects = activate(mut state, frame2, anvil.memory.MEMORY_INSPECTOR_REFRESH_KEY, "")
+    let refresh2 = dispatches(effects)[0].clone()
+    let latest = memory_snapshot_record(
+        .Some("p2")
+        profile_record("Project two")
+        [fact_record("fact-latest", .Some("p2"), .SavedMemory, "e", "Latest fact", false, .None, .None)]
+        []
+        []
+    )
+    let stale = memory_snapshot_record(
+        .Some("p2")
+        profile_record("Project two")
+        [fact_record("fact-stale", .Some("p2"), .SavedMemory, "e", "Stale refresh fact", false, .None, .None)]
+        []
+        []
+    )
+    let _ = send(mut state, frame2, memory_reply(refresh2, latest))
+    let _ = send(mut state, frame2, memory_reply(refresh1, stale))
+    assert anvil.memory.memory_status_for_scope(state) is .Ready
+    match anvil.memory.memory_snapshot_for_scope(state) {
+        .Some(snapshot) => {
+            assert snapshot.facts.len() == 1
+            assert snapshot.facts[0].id == "fact-latest"
+        }
+        .None => assert false
+    }
+    assert state.pending_memory_snapshots.len() == 0
+}
+
+test "06.03 citation pills open the inspector highlighted, report missing records and restore focus" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.None, .Some("t1"))
+    let citations = Vec.new<anvil.contracts.MemoryCitation>()
+    citations.push(citation_record("fact-missing", .SavedMemory, "Missing cited summary."))
+    citations.push(citation_record("fact-present", .GeneralMemory, "Present cited summary."))
+    anvil.memory.record_turn_citations(mut state, "t1", "turn1", citations)
+    let pill0 = anvil.memory.turn_citation_pill_key("t1", "turn1", 0)
+    let effects = activate(mut state, frame, pill0.clone(), "")
+    assert state.inspector_open
+    assert anvil.memory.highlighted_memory(state) == .Some("fact-missing")
+    assert anvil.memory.inspected_turn(state) == .Some("turn1")
+    assert state.inspector_trigger_key == .Some(pill0.clone())
+    let cmds = dispatches(effects)
+    assert cmds.len() == 1
+    let cmd = cmds[0].clone()
+    assert cmd.op is .Memory
+    let snapshot = memory_snapshot_record(
+        .None
+        profile_record("")
+        [fact_record("fact-present", .None, .SavedMemory, "editor", "Present fact", true, .None, .None)]
+        []
+        []
+    )
+    let _ = send(mut state, frame, memory_reply(cmd, snapshot))
+    assert anvil.memory.inspector_missing_memory(state) == .Some("fact-missing")
+    // Present citation is found and highlighted; no reload is dispatched while ready.
+    let pill1 = anvil.memory.turn_citation_pill_key("t1", "turn1", 1)
+    let effects = activate(mut state, frame, pill1.clone(), "")
+    assert dispatches(effects).len() == 0
+    assert anvil.memory.highlighted_memory(state) == .Some("fact-present")
+    assert anvil.memory.inspector_missing_memory(state) is .None
+    // Closing clears transient highlight/turn and returns focus to the clicked pill.
+    let effects = activate(mut state, frame, anvil.memory.MEMORY_INSPECTOR_CLOSE_KEY, "")
+    assert !state.inspector_open
+    assert anvil.memory.highlighted_memory(state) is .None
+    assert anvil.memory.inspected_turn(state) is .None
+    assert one_str_eq(focus_keys(effects), pill1)
+    // Opening from the trigger and pressing Escape restores focus to that trigger control.
+    let _ = activate(mut state, frame, "memory-inspector-open", "")
+    assert state.inspector_open
+    let effects = activate(mut state, frame, "memory-inspector-escape", "")
+    assert !state.inspector_open
+    assert one_str_eq(focus_keys(effects), "memory-inspector-open")
+}
+
+test "06.03 selected turn citations follow live and archived turns and snapshot reconciliation" {
+    let state = anvil.memory.initial()
+    let frame = frame_for(.None, .Some("t1"))
+    let (turn, citations, is_latest) = anvil.memory.selected_turn_citations(state, frame)
+    assert turn is .None
+    assert citations.len() == 0
+    assert is_latest
+    anvil.memory.record_turn_citations(mut state, "t1", "turn-a", [citation_record("fact-a", .SavedMemory, "A.")])
+    anvil.memory.record_turn_citations(mut state, "t1", "turn-b", [citation_record("fact-b", .PastConversation, "B.")])
+    let (turn2, citations2, is_latest2) = anvil.memory.selected_turn_citations(state, frame)
+    assert turn2 == .Some("turn-b")
+    assert citations2.len() == 1
+    assert citations2[0].memory_id == "fact-b"
+    assert is_latest2
+    // Clicking an older pill selects that turn for inspection.
+    let older_pill = anvil.memory.turn_citation_pill_key("t1", "turn-a", 0)
+    let _ = activate(mut state, frame, older_pill, "")
+    let (turn3, citations3, is_latest3) = anvil.memory.selected_turn_citations(state, frame)
+    assert turn3 == .Some("turn-a")
+    assert citations3[0].memory_id == "fact-a"
+    assert !is_latest3
+    let _ = activate(mut state, frame, anvil.memory.MEMORY_INSPECTOR_CLOSE_KEY, "")
+    let (turn4, _, is_latest4) = anvil.memory.selected_turn_citations(state, frame)
+    assert turn4 == .Some("turn-b")
+    assert is_latest4
+    // A reconciled snapshot records archived turn citations and membership header.
+    let thread = thread_record("t1", "Conversation", .Some("p1"), .ReadOnly)
+    thread.active_leaf_turn_id = .Some("turn-archived")
+    let snapshot = anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: [
+            anvil.contracts.TurnRecord {
+                id: "turn-archived"
+                thread_id: "t1"
+                parent_turn_id: .None
+                client_message_id: "msg-1"
+                user_text: "Prompt"
+                status: .Completed
+                route: .None
+                model_id: "opencode-go/deepseek-v4.1-flash"
+                usage: .None
+                error: .None
+                created_at: "2026-12-16T09:00:00.000Z"
+                completed_at: .Some("2026-12-16T09:00:05.000Z")
+                items: []
+                sources: []
+                memory_citations: [citation_record("fact-archived", .SavedMemory, "Archived citation.")]
+                attachments: []
+            }
+        ]
+        active_path_turn_ids: ["turn-archived"]
+    }
+    let cmd = anvil.contracts.Command {
+        key: anvil.contracts.RequestKey {
+            scope: frame.scope.clone()
+            request_id: 11
+            operation: anvil.memory.OP_SELECTED_SNAPSHOT
+            entity: "t1"
+        }
+        owner: .Memory
+        op: .Snapshot
+    }
+    let effects = send(mut state, frame, reply_msg(cmd, .Snapshot(snapshot)))
+    assert dispatches(effects).len() == 0
+    let (turn5, citations5, _) = anvil.memory.selected_turn_citations(state, frame)
+    assert turn5 == .Some("turn-archived")
+    assert citations5[0].memory_id == "fact-archived"
+    assert state.stored_snapshot is .Some(_)
+    match state.stored_snapshot {
+        .Some(s) => assert s.thread.id == "t1" && s.thread.memory_mode == .ReadOnly
+        .None => assert false
+    }
+}

@@ -1,0 +1,825 @@
+namespace anvil.memory
+
+// 06.04 profile and temporal facts plus shared memory snapshot application.
+
+fn set_profile_error(mut s: State, message: str) {
+    s.profile_error = .Some(message.clone())
+}
+
+fn clear_profile_error(mut s: State) {
+    s.profile_error = .None
+}
+
+fn set_fact_error(mut s: State, message: str) {
+    s.fact_error = .Some(message.clone())
+}
+
+fn clear_fact_error(mut s: State) {
+    s.fact_error = .None
+}
+
+fn current_snapshot_fact(s: State, fact_id: str) -> Option<anvil.contracts.TemporalFact> {
+    let .Some(snapshot) = memory_snapshot_for_scope(s) else { return .None }
+    if index_of_fact(snapshot.facts, fact_id) is .Some(i) {
+        return .Some(snapshot.facts[i].clone())
+    }
+    .None
+}
+
+fn current_snapshot_episode_exists(s: State, episode_id: str) -> bool {
+    let .Some(snapshot) = memory_snapshot_for_scope(s) else { return false }
+    index_of_episode(snapshot.episodes, episode_id).is_some()
+}
+
+fn replace_fact_in_snapshot(mut s: State, fact: anvil.contracts.TemporalFact) {
+    let scope_key = memory_scope_key(s.effective_project)
+    match s.inspector_loaded_scope {
+        .Some(key) => {
+            if key != scope_key {
+                return
+            }
+        }
+        .None => return
+    }
+    let .Some(snapshot) = s.inspector_snapshot.clone() else { return }
+    let updated = snapshot.clone()
+    match index_of_fact(updated.facts, fact.id) {
+        .Some(i) => { updated.facts[i] = fact.clone() }
+        .None => { push_front(mut updated.facts, fact.clone()) }
+    }
+    s.inspector_snapshot = .Some(updated)
+}
+
+fn remove_fact_from_snapshot(mut s: State, fact_id: str) {
+    let scope_key = memory_scope_key(s.effective_project)
+    match s.inspector_loaded_scope {
+        .Some(key) => {
+            if key != scope_key {
+                return
+            }
+        }
+        .None => return
+    }
+    let .Some(snapshot) = s.inspector_snapshot.clone() else { return }
+    let updated = snapshot.clone()
+    if index_of_fact(updated.facts, fact_id) is .Some(i) {
+        let _ = updated.facts.try_remove(i)
+        s.inspector_snapshot = .Some(updated)
+    }
+}
+
+fn apply_profile_snapshot_to_snapshot(mut s: State, profile: anvil.contracts.UserProfile) {
+    let scope_key = memory_scope_key(s.effective_project)
+    match s.inspector_loaded_scope {
+        .Some(key) => {
+            if key != scope_key {
+                return
+            }
+        }
+        .None => return
+    }
+    let .Some(snapshot) = s.inspector_snapshot.clone() else { return }
+    let updated = snapshot.clone()
+    updated.profile = profile.clone()
+    s.inspector_snapshot = .Some(updated)
+}
+
+fn sync_facts_from_snapshot(mut s: State, scope_key: str, snapshot: anvil.contracts.MemoryInspectorSnapshot) {
+    let same_scope = false
+    if s.memory_facts.scope_key.clone() is .Some(key) {
+        if key == scope_key {
+            same_scope = true
+        }
+    }
+    if !same_scope {
+        s.memory_facts = facts_ui_for(scope_key, snapshot.profile.clone())
+    } else {
+        let baseline_opt = s.memory_facts.profile_baseline.clone()
+        let draft_vals = draft_values(s.memory_facts.profile.clone())
+        let server_values = profile_from_user(snapshot.profile.clone())
+        let clean = true
+        if baseline_opt is .Some(baseline) {
+            clean = profile_values_equal(draft_vals.clone(), baseline.clone())
+        }
+        if clean {
+            if !profile_values_equal(draft_vals.clone(), server_values.clone()) {
+                let old_domain = s.memory_facts.profile.new_domain.clone()
+                let old_level = s.memory_facts.profile.new_level
+                let replacement = draft_from_values(server_values.clone())
+                replacement.new_domain = old_domain
+                replacement.new_level = old_level
+                s.memory_facts.profile = replacement
+            }
+        } else if baseline_opt is .Some(baseline) {
+            let merged = merge_profile_values(draft_vals.clone(), baseline.clone(), server_values.clone())
+            if merged.custom_instructions != draft_vals.custom_instructions {
+                s.memory_facts.profile.custom_instructions = merged.custom_instructions.clone()
+            }
+            if merged.tone != draft_vals.tone {
+                s.memory_facts.profile.tone = merged.tone.clone()
+            }
+            if merged.conciseness != draft_vals.conciseness {
+                s.memory_facts.profile.conciseness = merged.conciseness
+            }
+            if merged.code_first != draft_vals.code_first {
+                s.memory_facts.profile.code_first = merged.code_first
+            }
+            if merged.units != draft_vals.units {
+                s.memory_facts.profile.units = merged.units
+            }
+            if !expertise_equal(merged.expertise.clone(), draft_vals.expertise.clone()) {
+                s.memory_facts.profile.expertise = merged.expertise.clone()
+            }
+        }
+        s.memory_facts.profile_baseline = .Some(server_values)
+        match s.memory_facts.editing_fact_id.clone() {
+            .Some(editing) => {
+                if index_of_fact(snapshot.facts, editing).is_none() {
+                    s.memory_facts.editing_fact_id = .None
+                    s.memory_facts.editing_statement = ""
+                }
+            }
+            .None => {}
+        }
+        match s.memory_facts.confirming_delete_fact_id.clone() {
+            .Some(confirming) => {
+                if index_of_fact(snapshot.facts, confirming).is_none() {
+                    s.memory_facts.confirming_delete_fact_id = .None
+                }
+            }
+            .None => {}
+        }
+    }
+    if s.memory_manage.confirming_delete_episode_id.clone() is .Some(confirming) {
+        if index_of_episode(snapshot.episodes, confirming).is_none() {
+            s.memory_manage.confirming_delete_episode_id = .None
+        }
+    }
+}
+
+fn remove_pending_snapshot(mut s: State, request_id: u64) -> Option<PendingMemorySnapshot> {
+    for i in 0u64..s.pending_memory_snapshots.len() {
+        if s.pending_memory_snapshots[i].request_id == request_id {
+            let target = s.pending_memory_snapshots[i].clone()
+            let _ = s.pending_memory_snapshots.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn apply_memory_snapshot_reply(mut s: State, request_id: u64, snapshot: anvil.contracts.MemoryInspectorSnapshot) -> Vec<anvil.contracts.Effect> {
+    let .Some(target) = remove_pending_snapshot(mut s, request_id) else { return [] }
+    let current_scope = memory_scope_key(s.effective_project)
+    if target.scope_key != current_scope || target.generation != s.inspector_generation {
+        return []
+    }
+    match s.inspector_status_scope {
+        .Some(key) => {
+            if key != current_scope {
+                return []
+            }
+        }
+        .None => return []
+    }
+    sync_facts_from_snapshot(mut s, current_scope.clone(), snapshot.clone())
+    s.inspector_snapshot = .Some(snapshot.clone())
+    s.inspector_loaded_scope = .Some(current_scope.clone())
+    s.inspector_status = .Ready
+    s.inspector_status_scope = .Some(current_scope)
+    []
+}
+
+fn fail_memory_snapshot(mut s: State, request_id: u64, message: str) {
+    let .Some(target) = remove_pending_snapshot(mut s, request_id) else { return }
+    let current_scope = memory_scope_key(s.effective_project)
+    if target.scope_key != current_scope || target.generation != s.inspector_generation {
+        return
+    }
+    match s.inspector_status_scope {
+        .Some(key) => {
+            if key != current_scope {
+                return
+            }
+        }
+        .None => return
+    }
+    s.inspector_status = .Failed(message.clone())
+}
+
+// ---------------------------------------------------------------------------
+// Profile and fact controls
+// ---------------------------------------------------------------------------
+
+fn handle_facts_control(mut s: State, control: str, value: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if control == MEMORY_PROFILE_OPEN_KEY {
+        if s.memory_facts.profile_editing || profile_update_in_flight(s) {
+            return []
+        }
+        s.memory_facts.profile_editing = true
+        clear_profile_error(mut s)
+        return [focus_effect(MEMORY_PROFILE_INSTRUCTIONS_KEY.clone())]
+    }
+    if control == MEMORY_PROFILE_CANCEL_KEY {
+        if profile_update_in_flight(s) {
+            return []
+        }
+        if s.memory_facts.profile_editing {
+            s.memory_facts.profile_editing = false
+            if s.memory_facts.profile_baseline.clone() is .Some(baseline) {
+                let new_domain = s.memory_facts.profile.new_domain.clone()
+                let new_level = s.memory_facts.profile.new_level
+                let draft = draft_from_values(baseline.clone())
+                draft.new_domain = new_domain
+                draft.new_level = new_level
+                s.memory_facts.profile = draft
+            }
+            clear_profile_error(mut s)
+            return [focus_effect(MEMORY_PROFILE_OPEN_KEY.clone())]
+        }
+        return []
+    }
+    if control == MEMORY_PROFILE_INSTRUCTIONS_KEY {
+        if !profile_update_in_flight(s) {
+            s.memory_facts.profile.custom_instructions = value.clone()
+        }
+        return []
+    }
+    if control == MEMORY_PROFILE_TONE_KEY {
+        if !profile_update_in_flight(s) {
+            s.memory_facts.profile.tone = value.clone()
+        }
+        return []
+    }
+    if control == MEMORY_PROFILE_CODE_FIRST_KEY {
+        if !profile_update_in_flight(s) {
+            s.memory_facts.profile.code_first = !s.memory_facts.profile.code_first
+        }
+        return []
+    }
+    if control == "memory-profile-conciseness" {
+        if !profile_update_in_flight(s) {
+            if value == "terse" {
+                s.memory_facts.profile.conciseness = .Terse
+            } else if value == "balanced" {
+                s.memory_facts.profile.conciseness = .Balanced
+            } else if value == "detailed" {
+                s.memory_facts.profile.conciseness = .Detailed
+            }
+        }
+        return []
+    }
+    if control == "memory-profile-units" {
+        if !profile_update_in_flight(s) {
+            if value == "auto" {
+                s.memory_facts.profile.units = .Auto
+            } else if value == "metric" {
+                s.memory_facts.profile.units = .Metric
+            } else if value == "imperial" {
+                s.memory_facts.profile.units = .Imperial
+            }
+        }
+        return []
+    }
+    if control == "memory-profile-level" {
+        if !profile_update_in_flight(s) {
+            if value == "beginner" {
+                s.memory_facts.profile.new_level = .Beginner
+            } else if value == "intermediate" {
+                s.memory_facts.profile.new_level = .Intermediate
+            } else if value == "expert" {
+                s.memory_facts.profile.new_level = .Expert
+            }
+        }
+        return []
+    }
+    if control == MEMORY_PROFILE_NEW_DOMAIN_KEY {
+        if !profile_update_in_flight(s) {
+            s.memory_facts.profile.new_domain = value.clone()
+        }
+        return []
+    }
+    if control == MEMORY_PROFILE_ADD_DOMAIN_KEY {
+        if profile_update_in_flight(s) {
+            return []
+        }
+        let key = std.text.lower(s.memory_facts.profile.new_domain.trim())
+        if key.is_empty() {
+            return []
+        }
+        let level = s.memory_facts.profile.new_level
+        let entries = s.memory_facts.profile.expertise.clone()
+        s.memory_facts.profile.expertise = expertise_set(move entries, key, level)
+        s.memory_facts.profile.new_domain = ""
+        return []
+    }
+    if control == "memory-profile-remove-domain" {
+        if profile_update_in_flight(s) {
+            return []
+        }
+        let entries = s.memory_facts.profile.expertise.clone()
+        s.memory_facts.profile.expertise = expertise_remove(entries, value)
+        return []
+    }
+    if control == MEMORY_PROFILE_SAVE_KEY {
+        return save_profile(mut s, frame)
+    }
+    if control == MEMORY_FACT_NEW_OPEN_KEY {
+        if s.memory_facts.new_fact_open {
+            if fact_create_in_flight(s) {
+                return []
+            }
+            close_new_fact(mut s)
+            return [focus_effect(MEMORY_FACT_NEW_OPEN_KEY.clone())]
+        }
+        if fact_create_in_flight(s) {
+            return []
+        }
+        s.memory_facts.new_fact_open = true
+        clear_fact_error(mut s)
+        return [focus_effect(MEMORY_FACT_NEW_ENTITY_KEY.clone())]
+    }
+    if control == MEMORY_FACT_NEW_CANCEL_KEY {
+        if fact_create_in_flight(s) {
+            return []
+        }
+        close_new_fact(mut s)
+        return [focus_effect(MEMORY_FACT_NEW_OPEN_KEY.clone())]
+    }
+    if control == MEMORY_FACT_NEW_ENTITY_KEY {
+        if !fact_create_in_flight(s) {
+            s.memory_facts.new_entity = value.clone()
+        }
+        return []
+    }
+    if control == MEMORY_FACT_NEW_STATEMENT_KEY {
+        if !fact_create_in_flight(s) {
+            s.memory_facts.new_statement = value.clone()
+        }
+        return []
+    }
+    if control == "memory-fact-new-bucket" {
+        if !fact_create_in_flight(s) {
+            if value == "saved" {
+                s.memory_facts.new_bucket = .SavedMemory
+            } else if value == "general" {
+                s.memory_facts.new_bucket = .GeneralMemory
+            }
+        }
+        return []
+    }
+    if control == MEMORY_FACT_NEW_PIN_KEY {
+        if !fact_create_in_flight(s) {
+            s.memory_facts.new_pinned = !s.memory_facts.new_pinned
+        }
+        return []
+    }
+    if control == MEMORY_FACT_NEW_SAVE_KEY {
+        return create_fact(mut s, frame)
+    }
+    if control == "memory-fact-edit" {
+        if fact_mutation_in_flight_for(s, value) {
+            return []
+        }
+        let .Some(fact) = current_snapshot_fact(s, value) else {
+            set_fact_error(mut s, "Fact is no longer available.".clone())
+            return []
+        }
+        s.memory_facts.editing_fact_id = .Some(fact.id.clone())
+        s.memory_facts.editing_statement = fact.statement.clone()
+        s.memory_facts.confirming_delete_fact_id = .None
+        clear_fact_error(mut s)
+        return [focus_effect(MEMORY_FACT_EDIT_INPUT_KEY.clone())]
+    }
+    if control == MEMORY_FACT_EDIT_INPUT_KEY {
+        let editing = s.memory_facts.editing_fact_id.clone()
+        match editing {
+            .Some(id) => {
+                if !fact_mutation_in_flight_for(s, id) {
+                    s.memory_facts.editing_statement = value.clone()
+                }
+            }
+            .None => {}
+        }
+        return []
+    }
+    if control == "memory-fact-edit-save" {
+        return save_fact_edit(mut s, frame)
+    }
+    if control == "memory-fact-edit-cancel" {
+        let .Some(id) = s.memory_facts.editing_fact_id.clone() else { return [] }
+        if fact_mutation_in_flight_for(s, id) {
+            return []
+        }
+        s.memory_facts.editing_fact_id = .None
+        s.memory_facts.editing_statement = ""
+        clear_fact_error(mut s)
+        return [focus_effect(memory_fact_edit_key(id))]
+    }
+    if control == "memory-fact-pin" {
+        if fact_mutation_in_flight_for(s, value) {
+            return []
+        }
+        let .Some(fact) = current_snapshot_fact(s, value) else {
+            set_fact_error(mut s, "Fact is no longer available.".clone())
+            return []
+        }
+        let request = anvil.contracts.UpdateTemporalFactRequest { pinned: .Some(!fact.pinned) }
+        return dispatch_fact_update(mut s, frame, fact.id, .Pinned, request)
+    }
+    if control == "memory-fact-archive" {
+        if fact_mutation_in_flight_for(s, value) {
+            return []
+        }
+        let .Some(fact) = current_snapshot_fact(s, value) else {
+            set_fact_error(mut s, "Fact is no longer available.".clone())
+            return []
+        }
+        if fact.valid_to.is_some() || fact.superseded_by_id.is_some() {
+            return []
+        }
+        let request = anvil.contracts.UpdateTemporalFactRequest { archived: .Some(true) }
+        return dispatch_fact_update(mut s, frame, fact.id, .Archived, request)
+    }
+    if control == "memory-fact-delete" {
+        if current_snapshot_fact(s, value) is .None {
+            set_fact_error(mut s, "Fact is no longer available.".clone())
+            return []
+        }
+        s.memory_facts.confirming_delete_fact_id = .Some(value.clone())
+        clear_fact_error(mut s)
+        return [focus_effect(memory_fact_delete_confirm_key(value.clone()))]
+    }
+    if control == "memory-fact-delete-cancel" {
+        let .Some(id) = s.memory_facts.confirming_delete_fact_id.clone() else { return [] }
+        if fact_delete_in_flight_for(s, id) {
+            return []
+        }
+        s.memory_facts.confirming_delete_fact_id = .None
+        clear_fact_error(mut s)
+        return [focus_effect(memory_fact_delete_key(id))]
+    }
+    if control == "memory-fact-delete-confirm" {
+        match s.memory_facts.confirming_delete_fact_id.clone() {
+            .Some(confirming) => {
+                if confirming != value {
+                    set_fact_error(mut s, "Confirm deletion before deleting this fact.".clone())
+                    return []
+                }
+            }
+            .None => {
+                set_fact_error(mut s, "Confirm deletion before deleting this fact.".clone())
+                return []
+            }
+        }
+        if fact_mutation_in_flight_for(s, value) {
+            return []
+        }
+        if current_snapshot_fact(s, value) is .None {
+            set_fact_error(mut s, "Fact is no longer available.".clone())
+            return []
+        }
+        let scope_key = memory_scope_key(s.effective_project)
+        let key = next_key(mut s, frame, OP_FACT_DELETE, value.clone())
+        let request_id = key.request_id
+        s.pending_fact_deletes.push(PendingFactDelete { request_id: request_id, scope_key: scope_key, fact_id: value.clone() })
+        clear_fact_error(mut s)
+        return [dispatch_effect(key, .DeleteFact)]
+    }
+    []
+}
+
+fn close_new_fact(mut s: State) {
+    s.memory_facts.new_fact_open = false
+    s.memory_facts.new_entity = ""
+    s.memory_facts.new_statement = ""
+    s.memory_facts.new_bucket = .SavedMemory
+    s.memory_facts.new_pinned = true
+    clear_fact_error(mut s)
+}
+
+fn save_profile(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if profile_update_in_flight(s) {
+        return []
+    }
+    let .Some(snapshot) = memory_snapshot_for_scope(s) else {
+        set_profile_error(mut s, "Profile is not loaded for this scope.".clone())
+        return []
+    }
+    let draft_vals = draft_values(s.memory_facts.profile.clone())
+    if std.text.char_count(draft_vals.custom_instructions) > 4000 {
+        set_profile_error(mut s, "Custom instructions must be 4000 characters or fewer.".clone())
+        return []
+    }
+    let baseline = match s.memory_facts.profile_baseline.clone() {
+        .Some(values) => values
+        .None => profile_from_user(snapshot.profile.clone())
+    }
+    let style = anvil.contracts.PartialStylePreferences {}
+    let style_changed = false
+    if draft_vals.conciseness != baseline.conciseness {
+        style.conciseness = .Some(draft_vals.conciseness)
+        style_changed = true
+    }
+    if draft_vals.code_first != baseline.code_first {
+        style.code_first = .Some(draft_vals.code_first)
+        style_changed = true
+    }
+    if draft_vals.tone != baseline.tone {
+        style.tone = .Some(draft_vals.tone.clone())
+        style_changed = true
+    }
+    if draft_vals.units != baseline.units {
+        style.units = .Some(draft_vals.units)
+        style_changed = true
+    }
+    let instructions_changed = draft_vals.custom_instructions != baseline.custom_instructions
+    let expertise_changed = !expertise_equal(draft_vals.expertise.clone(), baseline.expertise.clone())
+    let expertise_map: Option<Map<str, anvil.contracts.ExpertiseLevel>> = .None
+    if expertise_changed {
+        let built = Map.new<str, anvil.contracts.ExpertiseLevel>()
+        let entries = draft_vals.expertise.clone()
+        for entry in move entries {
+            built.insert(entry.domain, entry.level)
+        }
+        expertise_map = .Some(built)
+    }
+    let request = anvil.contracts.UpdateUserProfileRequest {
+        custom_instructions: if instructions_changed { .Some(draft_vals.custom_instructions.clone()) } else { .None }
+        expertise_map: expertise_map
+        style_preferences: if style_changed { .Some(style) } else { .None }
+    }
+    if request.custom_instructions.is_none() && request.expertise_map.is_none() && request.style_preferences.is_none() {
+        clear_profile_error(mut s)
+        return []
+    }
+    let scope_key = memory_scope_key(s.effective_project)
+    let key = next_key(mut s, frame, OP_PROFILE_UPDATE, "profile".clone())
+    let request_id = key.request_id
+    s.pending_profile_updates.push(PendingProfileUpdate {
+        request_id: request_id
+        scope_key: scope_key
+        submitted: draft_vals
+    })
+    clear_profile_error(mut s)
+    [dispatch_effect(key, .Profile(request))]
+}
+
+fn create_fact(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if fact_create_in_flight(s) {
+        return []
+    }
+    let entity = s.memory_facts.new_entity.trim().clone()
+    let statement = s.memory_facts.new_statement.trim().clone()
+    if entity.is_empty() {
+        set_fact_error(mut s, "Entity must not be empty.".clone())
+        return []
+    }
+    if std.text.char_count(entity) > 120 {
+        set_fact_error(mut s, "Entity must be 120 characters or fewer.".clone())
+        return []
+    }
+    if statement.is_empty() {
+        set_fact_error(mut s, "Statement must not be empty.".clone())
+        return []
+    }
+    if std.text.char_count(statement) > 1000 {
+        set_fact_error(mut s, "Statement must be 1000 characters or fewer.".clone())
+        return []
+    }
+    let project_field = match s.effective_project.clone() {
+        .Some(id) => anvil.contracts.NullableId.Id(id)
+        .None => anvil.contracts.NullableId.Null
+    }
+    let request = anvil.contracts.CreateTemporalFactRequest {
+        bucket: s.memory_facts.new_bucket
+        project_id: project_field
+        entity: entity
+        statement: statement
+        confidence: 0.95
+        pinned: s.memory_facts.new_pinned
+    }
+    let scope_key = memory_scope_key(s.effective_project)
+    let key = next_key(mut s, frame, OP_FACT_CREATE, "".clone())
+    let request_id = key.request_id
+    s.pending_fact_creates.push(PendingFactCreate { request_id: request_id, scope_key: scope_key })
+    clear_fact_error(mut s)
+    [dispatch_effect(key, .CreateFact(request))]
+}
+
+fn save_fact_edit(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let .Some(fact_id) = s.memory_facts.editing_fact_id.clone() else { return [] }
+    if fact_mutation_in_flight_for(s, fact_id) {
+        return []
+    }
+    if current_snapshot_fact(s, fact_id) is .None {
+        set_fact_error(mut s, "Fact is no longer available.".clone())
+        return []
+    }
+    let statement = s.memory_facts.editing_statement.trim().clone()
+    if statement.is_empty() {
+        set_fact_error(mut s, "Statement must not be empty.".clone())
+        return []
+    }
+    if std.text.char_count(statement) > 1000 {
+        set_fact_error(mut s, "Statement must be 1000 characters or fewer.".clone())
+        return []
+    }
+    let request = anvil.contracts.UpdateTemporalFactRequest { statement: .Some(statement) }
+    dispatch_fact_update(mut s, frame, fact_id, .Statement, request)
+}
+
+fn dispatch_fact_update(mut s: State, frame: anvil.contracts.FrameContext, fact_id: str, kind: FactUpdateKind, request: anvil.contracts.UpdateTemporalFactRequest) -> Vec<anvil.contracts.Effect> {
+    let scope_key = memory_scope_key(s.effective_project)
+    let key = next_key(mut s, frame, OP_FACT_UPDATE, fact_id.clone())
+    let request_id = key.request_id
+    s.pending_fact_updates.push(PendingFactUpdate {
+        request_id: request_id
+        scope_key: scope_key.clone()
+        fact_id: fact_id.clone()
+        kind: kind
+    })
+    clear_fact_error(mut s)
+    [dispatch_effect(key, .UpdateFact(request.clone()))]
+}
+
+// ---------------------------------------------------------------------------
+// Profile and fact replies
+// ---------------------------------------------------------------------------
+
+fn remove_pending_profile(mut s: State, request_id: u64) -> Option<PendingProfileUpdate> {
+    for i in 0u64..s.pending_profile_updates.len() {
+        if s.pending_profile_updates[i].request_id == request_id {
+            let target = s.pending_profile_updates[i].clone()
+            let _ = s.pending_profile_updates.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn pending_fact_update_exists(s: State, request_id: u64) -> bool {
+    for target in s.pending_fact_updates {
+        if target.request_id == request_id {
+            return true
+        }
+    }
+    false
+}
+
+fn remove_pending_fact_create(mut s: State, request_id: u64) -> Option<PendingFactCreate> {
+    for i in 0u64..s.pending_fact_creates.len() {
+        if s.pending_fact_creates[i].request_id == request_id {
+            let target = s.pending_fact_creates[i].clone()
+            let _ = s.pending_fact_creates.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn remove_pending_fact_update(mut s: State, request_id: u64) -> Option<PendingFactUpdate> {
+    for i in 0u64..s.pending_fact_updates.len() {
+        if s.pending_fact_updates[i].request_id == request_id {
+            let target = s.pending_fact_updates[i].clone()
+            let _ = s.pending_fact_updates.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn remove_pending_fact_delete(mut s: State, request_id: u64) -> Option<PendingFactDelete> {
+    for i in 0u64..s.pending_fact_deletes.len() {
+        if s.pending_fact_deletes[i].request_id == request_id {
+            let target = s.pending_fact_deletes[i].clone()
+            let _ = s.pending_fact_deletes.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn apply_profile_reply(mut s: State, request_id: u64, profile: anvil.contracts.UserProfile, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let .Some(target) = remove_pending_profile(mut s, request_id) else { return [] }
+    if target.scope_key != memory_scope_key(s.effective_project) {
+        return []
+    }
+    apply_profile_snapshot_to_snapshot(mut s, profile.clone())
+    let server_values = profile_from_user(profile.clone())
+    if profile_values_equal(draft_values(s.memory_facts.profile.clone()), target.submitted.clone()) {
+        let old_domain = s.memory_facts.profile.new_domain.clone()
+        let old_level = s.memory_facts.profile.new_level
+        let draft = draft_from_values(server_values.clone())
+        draft.new_domain = old_domain
+        draft.new_level = old_level
+        s.memory_facts.profile = draft
+    }
+    s.memory_facts.profile_baseline = .Some(server_values)
+    clear_profile_error(mut s)
+    [dispatch_memory_snapshot(mut s, frame, false)]
+}
+
+fn fail_profile(request_id: u64, message: str, scope_key: str, mut s: State) {
+    let .Some(target) = remove_pending_profile(mut s, request_id) else { return }
+    if target.scope_key != scope_key {
+        return
+    }
+    let text = "Could not save profile: $message"
+    set_profile_error(mut s, text)
+}
+
+fn apply_fact_create_reply(mut s: State, request_id: u64, fact: anvil.contracts.TemporalFact, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let .Some(target) = remove_pending_fact_create(mut s, request_id) else { return [] }
+    if target.scope_key != memory_scope_key(s.effective_project) {
+        return []
+    }
+    replace_fact_in_snapshot(mut s, fact)
+    close_new_fact(mut s)
+    clear_fact_error(mut s)
+    [dispatch_memory_snapshot(mut s, frame, false)]
+}
+
+fn fail_fact_create(request_id: u64, message: str, scope_key: str, mut s: State) {
+    let .Some(target) = remove_pending_fact_create(mut s, request_id) else { return }
+    if target.scope_key != scope_key {
+        return
+    }
+    let text = "Could not save fact: $message"
+    set_fact_error(mut s, text)
+}
+
+fn apply_fact_update_reply(mut s: State, request_id: u64, fact: anvil.contracts.TemporalFact, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let .Some(target) = remove_pending_fact_update(mut s, request_id) else { return [] }
+    if target.scope_key != memory_scope_key(s.effective_project) {
+        return []
+    }
+    if fact.id != target.fact_id {
+        set_fact_error(mut s, "Could not update fact: unexpected server response.".clone())
+        return []
+    }
+    replace_fact_in_snapshot(mut s, fact)
+    let is_statement = target.kind is .Statement
+    if is_statement {
+        match s.memory_facts.editing_fact_id {
+            .Some(id) => {
+                if id == target.fact_id {
+                    s.memory_facts.editing_fact_id = .None
+                    s.memory_facts.editing_statement = ""
+                }
+            }
+            .None => {}
+        }
+    }
+    clear_fact_error(mut s)
+    [dispatch_memory_snapshot(mut s, frame, false)]
+}
+
+fn fail_fact_update(request_id: u64, message: str, scope_key: str, mut s: State) {
+    let .Some(target) = remove_pending_fact_update(mut s, request_id) else { return }
+    if target.scope_key != scope_key {
+        return
+    }
+    let text = "Could not update fact: $message"
+    set_fact_error(mut s, text)
+}
+
+fn apply_fact_delete_reply(mut s: State, request_id: u64, deleted: bool, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let .Some(target) = remove_pending_fact_delete(mut s, request_id) else { return [] }
+    if target.scope_key != memory_scope_key(s.effective_project) {
+        return []
+    }
+    if !deleted {
+        set_fact_error(mut s, "Could not delete fact: the server did not delete the fact.".clone())
+        return []
+    }
+    remove_fact_from_snapshot(mut s, target.fact_id.clone())
+    match s.memory_facts.confirming_delete_fact_id.clone() {
+        .Some(id) => {
+            if id == target.fact_id {
+                s.memory_facts.confirming_delete_fact_id = .None
+            }
+        }
+        .None => {}
+    }
+    match s.memory_facts.editing_fact_id.clone() {
+        .Some(id) => {
+            if id == target.fact_id {
+                s.memory_facts.editing_fact_id = .None
+                s.memory_facts.editing_statement = ""
+            }
+        }
+        .None => {}
+    }
+    clear_fact_error(mut s)
+    [dispatch_memory_snapshot(mut s, frame, false)]
+}
+
+fn fail_fact_delete(request_id: u64, message: str, scope_key: str, mut s: State) {
+    let .Some(target) = remove_pending_fact_delete(mut s, request_id) else { return }
+    if target.scope_key != scope_key {
+        return
+    }
+    let text = "Could not delete fact: $message"
+    set_fact_error(mut s, text)
+}

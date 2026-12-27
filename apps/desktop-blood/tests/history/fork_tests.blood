@@ -1,0 +1,291 @@
+﻿namespace anvil.tests.history
+
+const FORK_SOURCE: str = "thread-fork-source"
+const FORK_ROOT_TURN: str = "turn-fork-root"
+const FORK_MIDDLE_TURN: str = "turn-fork-middle"
+const FORK_LEAF_TURN: str = "turn-fork-leaf"
+const FORK_COPY: str = "thread-fork-copy"
+const FORK_COPY_ROOT: str = "turn-fork-copy-root"
+const FORK_COPY_MIDDLE: str = "turn-fork-copy-middle"
+const FORK_COPY_LEAF: str = "turn-fork-copy-leaf"
+const FORK_OTHER: str = "thread-fork-other"
+const FORK_OTHER_TURN: str = "turn-fork-other-root"
+
+fn fork_source_pair() -> (anvil.contracts.ThreadSummary, Vec<anvil.contracts.TurnRecord>) {
+    let sum = summary(FORK_SOURCE, "Fork history review", "2026-12-16T10:00:00.000Z", .Some(FORK_LEAF_TURN))
+    let turns: Vec<anvil.contracts.TurnRecord> = [
+        make_turn(FORK_SOURCE, FORK_ROOT_TURN, .None, "Root question before the fork", "Root answer."),
+        make_turn(FORK_SOURCE, FORK_MIDDLE_TURN, .Some(FORK_ROOT_TURN), "Middle question with a citation", "Middle answer."),
+        make_turn(FORK_SOURCE, FORK_LEAF_TURN, .Some(FORK_MIDDLE_TURN), "Original leaf question", "Original leaf answer."),
+    ]
+    (sum, turns)
+}
+
+fn fork_source_state() -> anvil.history.State {
+    let s = base_state()
+    let (sum, turns) = fork_source_pair()
+    let snap = snapshot_with(sum, turns, [FORK_ROOT_TURN.clone(), FORK_MIDDLE_TURN.clone(), FORK_LEAF_TURN.clone()])
+    anvil.history.attach_snapshot(mut s, snap)
+    s.selected_thread_id = .Some(FORK_SOURCE)
+    s
+}
+
+fn fork_middle_snapshot() -> anvil.contracts.ThreadSnapshot {
+    let sum = summary(FORK_COPY, "Forked history review", "2026-12-16T10:05:00.000Z", .Some(FORK_COPY_MIDDLE))
+    let turns: Vec<anvil.contracts.TurnRecord> = [
+        make_turn(FORK_COPY, FORK_COPY_ROOT, .None, "Root question before the fork", "Root answer."),
+        make_turn(FORK_COPY, FORK_COPY_MIDDLE, .Some(FORK_COPY_ROOT), "Middle question with a citation", "Middle answer."),
+    ]
+    snapshot_with(sum, turns, [FORK_COPY_ROOT.clone(), FORK_COPY_MIDDLE.clone()])
+}
+
+fn fork_root_snapshot() -> anvil.contracts.ThreadSnapshot {
+    let sum = summary("thread-root-fork", "Root fork", "2026-12-16T10:06:00.000Z", .None)
+    snapshot_with(sum, [], [])
+}
+
+fn fork_other_snapshot() -> anvil.contracts.ThreadSnapshot {
+    let sum = summary(FORK_OTHER, "Another conversation", "2026-12-16T11:00:00.000Z", .Some(FORK_OTHER_TURN))
+    let turns: Vec<anvil.contracts.TurnRecord> = [make_turn(FORK_OTHER, FORK_OTHER_TURN, .None, "Another question", "Another answer.")]
+    snapshot_with(sum, turns, [FORK_OTHER_TURN.clone()])
+}
+
+test "05.03 fork middle turn selects new thread, refreshes rail and preserves original" {
+    let s = fork_source_state()
+    let f = frame(.Some(FORK_SOURCE))
+    assert anvil.history.branch_from_here(mut s, FORK_SOURCE, FORK_ROOT_TURN.clone())
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_FORK_TURN
+        value: anvil.history.pair(FORK_SOURCE, FORK_MIDDLE_TURN.clone())
+    }, f)
+    assert command_count(effects) == 1u64
+    let cmd = first_command(effects)
+    let key = cmd.key.clone()
+    assert cmd.owner == .History
+    assert cmd.key.operation == "fork_thread"
+    assert cmd.key.entity == FORK_SOURCE
+    match cmd.op {
+        .Fork(request) => {
+            assert request.from_turn_id == .Some(FORK_MIDDLE_TURN.clone())
+            assert request.title is .None
+        }
+        _ => assert false
+    }
+    assert s.pending_forks.len() == 1u64
+    assert anvil.history.fork_in_flight_for(s, FORK_SOURCE)
+    assert anvil.history.fork_pending_for_turn(s, FORK_SOURCE, FORK_MIDDLE_TURN.clone())
+    // Rapid double click sends nothing further.
+    let duplicate = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_FORK_TURN
+        value: anvil.history.pair(FORK_SOURCE, FORK_MIDDLE_TURN.clone())
+    }, f)
+    assert command_count(duplicate) == 0u64
+
+    let fork_snap = fork_middle_snapshot()
+    let reply = anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Snapshot(fork_snap.clone()) }
+    let applied = anvil.history.receive(mut s, reply, f)
+    assert s.pending_forks.len() == 0u64
+    assert s.selected_thread_id == .Some(FORK_COPY.clone())
+    assert route_count(applied.clone()) == 1u64
+    let .Some(route) = first_route(applied.clone()) else { assert false; return }
+    match route {
+        .SelectThread(id) => assert id == FORK_COPY
+        _ => assert false
+    }
+    let .Some(selected) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert selected.thread.id == FORK_COPY
+    assert selected.active_path_turn_ids == [FORK_COPY_ROOT.clone(), FORK_COPY_MIDDLE.clone()]
+    assert selected.turns[0].parent_turn_id is .None
+    assert selected.turns[1].parent_turn_id == .Some(FORK_COPY_ROOT.clone())
+    // Original stays intact and its branch parent cleared on in-scope fork success.
+    let .Some(original) = anvil.history.snapshot_for(s, FORK_SOURCE) else { assert false; return }
+    assert original.active_path_turn_ids == [FORK_ROOT_TURN.clone(), FORK_MIDDLE_TURN.clone(), FORK_LEAF_TURN.clone()]
+    assert anvil.history.parent_for_next_send(s, FORK_SOURCE) is .Omitted
+    assert anvil.history.thread_known(s, FORK_COPY.clone())
+    assert anvil.history.thread_known(s, FORK_SOURCE.clone())
+
+    // Rail refresh request follows and can be answered with the server list.
+    assert command_count(applied) == 1u64
+    let refresh_cmd = first_command(anvil.history.refresh_threads(mut s, frame(.Some(FORK_COPY))))
+    let list: Vec<anvil.contracts.ThreadSummary> = [fork_snap.thread.clone(), original.thread.clone()]
+    let list_reply = anvil.contracts.BackendMsg { key: refresh_cmd.key.clone(), owner: .History, reply: .Threads(anvil.contracts.ThreadsResponse { threads: list }) }
+    let _ = anvil.history.receive(mut s, list_reply, frame(.Some(FORK_COPY)))
+    assert s.threads.len() == 2u64
+    assert s.threads[0].id == FORK_COPY
+}
+
+test "05.03 appending in the fork updates only the fork and keeps original unchanged" {
+    let s = fork_source_state()
+    let f = frame(.Some(FORK_SOURCE))
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_FORK_TURN
+        value: anvil.history.pair(FORK_SOURCE, FORK_MIDDLE_TURN.clone())
+    }, f)
+    let key = first_command(effects).key.clone()
+    let fork_snap = fork_middle_snapshot()
+    let _ = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Snapshot(fork_snap.clone()) }, f)
+
+    // Simulate the appended turn snapshot arriving through a refresh reply.
+    let f_fork = frame(.Some(FORK_COPY))
+    let refresh_effects = anvil.history.refresh_thread(mut s, f_fork, FORK_COPY)
+    let refresh_key = first_command(refresh_effects).key.clone()
+    let sum = summary(FORK_COPY, "Forked history review", "2026-12-16T10:10:00.000Z", .Some(FORK_COPY_LEAF))
+    let turns: Vec<anvil.contracts.TurnRecord> = [
+        make_turn(FORK_COPY, FORK_COPY_ROOT, .None, "Root question before the fork", "Root answer."),
+        make_turn(FORK_COPY, FORK_COPY_MIDDLE, .Some(FORK_COPY_ROOT), "Middle question with a citation", "Middle answer."),
+        make_turn(FORK_COPY, FORK_COPY_LEAF, .Some(FORK_COPY_MIDDLE), "Append in the fork", "Accepted fork append answer."),
+    ]
+    let appended = snapshot_with(sum, turns, [FORK_COPY_ROOT.clone(), FORK_COPY_MIDDLE.clone(), FORK_COPY_LEAF.clone()])
+    let _ = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: refresh_key, owner: .History, reply: .Snapshot(appended.clone()) }, f_fork)
+    let .Some(selected) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert selected.active_path_turn_ids == [FORK_COPY_ROOT.clone(), FORK_COPY_MIDDLE.clone(), FORK_COPY_LEAF.clone()]
+    assert selected.turns[2].parent_turn_id == .Some(FORK_COPY_MIDDLE.clone())
+    assert FORK_COPY_LEAF != FORK_LEAF_TURN
+    let .Some(original) = anvil.history.snapshot_for(s, FORK_SOURCE) else { assert false; return }
+    assert original.turns.len() == 3u64
+    assert original.active_path_turn_ids == [FORK_ROOT_TURN.clone(), FORK_MIDDLE_TURN.clone(), FORK_LEAF_TURN.clone()]
+    // Server list after append retains both independent summaries.
+    let refreshed = anvil.history.refresh_threads(mut s, f_fork)
+    let rk = first_command(refreshed).key.clone()
+    let _ = anvil.history.receive(mut s, anvil.contracts.BackendMsg {
+        key: rk
+        owner: .History
+        reply: .Threads(anvil.contracts.ThreadsResponse { threads: [appended.thread.clone(), original.thread.clone()] })
+    }, f_fork)
+    assert s.threads.len() == 2u64
+    assert anvil.history.thread_title(s, FORK_SOURCE) == .Some("Fork history review")
+    assert anvil.history.thread_title(s, FORK_COPY) == .Some("Forked history review")
+}
+
+test "05.03 null root fork creates empty new thread and rejects invalid titles" {
+    let s = fork_source_state()
+    let f = frame(.Some(FORK_SOURCE))
+    let blank = anvil.history.fork_from_root(mut s, f, FORK_SOURCE, .Some("   "))
+    assert command_count(blank) == 0u64
+    assert anvil.history.fork_error_for_turn(s, FORK_SOURCE, .None) == .Some("Could not fork conversation: Title must not be empty.")
+    let long_title = ""
+    for i in 0..161u64 {
+        if i >= 0u64 { long_title.push("a") }
+    }
+    let too_long = anvil.history.fork_from_root(mut s, f, FORK_SOURCE, .Some(long_title))
+    assert command_count(too_long) == 0u64
+    assert anvil.history.fork_error_for_turn(s, FORK_SOURCE, .None) == .Some("Could not fork conversation: Title must be 160 characters or fewer.")
+    let bad_turn = anvil.history.fork_from_turn(mut s, f, FORK_SOURCE, "turn-missing")
+    assert command_count(bad_turn) == 0u64
+
+    let effects = anvil.history.fork_from_root(mut s, f, FORK_SOURCE, .Some("  Root fork  "))
+    assert command_count(effects) == 1u64
+    let cmd = first_command(effects)
+    let key = cmd.key.clone()
+    match cmd.op {
+        .Fork(request) => {
+            assert request.from_turn_id is .None
+            assert request.title == .Some("Root fork".clone())
+        }
+        _ => assert false
+    }
+    let root_fork = fork_root_snapshot()
+    let applied = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Snapshot(root_fork.clone()) }, f)
+    assert s.selected_thread_id == .Some("thread-root-fork".clone())
+    let .Some(selected) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert selected.turns.len() == 0u64
+    assert selected.active_path_turn_ids.len() == 0u64
+    let .Some(original) = anvil.history.snapshot_for(s, FORK_SOURCE) else { assert false; return }
+    assert original.turns.len() == 3u64
+    assert route_count(applied) == 1u64
+    assert anvil.history.fork_error_for_turn(s, FORK_SOURCE, .None) is .None
+}
+
+test "05.03 rejected fork preserves original state and shows scoped error" {
+    let s = fork_source_state()
+    let f = frame(.Some(FORK_SOURCE))
+    let effects = anvil.history.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .History
+        control: anvil.history.CONTROL_FORK_TURN
+        value: anvil.history.pair(FORK_SOURCE, FORK_MIDDLE_TURN.clone())
+    }, f)
+    let key = first_command(effects).key.clone()
+    let before = anvil.history.snapshot_for(s, FORK_SOURCE)
+    let threads_before = s.threads.len()
+    let failed = anvil.history.receive(mut s, anvil.contracts.BackendMsg {
+        key: key
+        owner: .History
+        reply: .Failed(fault(.InvalidRequest, "simulated fork refusal"))
+    }, f)
+    assert failed.len() == 0u64
+    assert s.pending_forks.len() == 0u64
+    assert s.selected_thread_id == .Some(FORK_SOURCE.clone())
+    assert same_snapshot(anvil.history.snapshot_for(s, FORK_SOURCE), before)
+    assert s.threads.len() == threads_before
+    assert anvil.history.fork_error_for_turn(s, FORK_SOURCE, .Some(FORK_MIDDLE_TURN.clone())) == .Some("Could not fork conversation: simulated fork refusal")
+    assert !anvil.history.fork_in_flight_for(s, FORK_SOURCE)
+}
+
+test "05.03 fork reply does not hijack a newer selection or a new-chat draft" {
+    let s = fork_source_state()
+    let other = fork_other_snapshot()
+    anvil.history.attach_snapshot(mut s, other.clone())
+    let f_source = frame(.Some(FORK_SOURCE))
+    let f_other = frame(.Some(FORK_OTHER))
+    let effects = anvil.history.fork_from_turn(mut s, f_source, FORK_SOURCE, FORK_MIDDLE_TURN.clone())
+    let key = first_command(effects).key.clone()
+    let _ = anvil.history.update(mut s, anvil.contracts.Intent.SelectThread(FORK_OTHER), f_other)
+    assert s.selected_thread_id == .Some(FORK_OTHER.clone())
+    assert anvil.history.set_branch_parent_for(mut s, FORK_OTHER, .Some(.Turn(FORK_OTHER_TURN.clone())))
+    let fork_snap = fork_middle_snapshot()
+    let applied = anvil.history.receive(mut s, anvil.contracts.BackendMsg { key: key, owner: .History, reply: .Snapshot(fork_snap.clone()) }, f_other)
+    assert s.selected_thread_id == .Some(FORK_OTHER.clone())
+    assert route_count(applied.clone()) == 0u64
+    let .Some(selected) = anvil.history.selected_snapshot(s) else { assert false; return }
+    assert selected.thread.id == FORK_OTHER
+    assert anvil.history.thread_known(s, FORK_COPY.clone())
+    assert anvil.history.thread_title(s, FORK_COPY) == .Some("Forked history review")
+    assert expect_turn_parent(anvil.history.parent_for_next_send(s, FORK_OTHER), FORK_OTHER_TURN.clone())
+    assert anvil.history.fork_error_for_turn(s, FORK_OTHER, .None) is .None
+    assert command_count(applied) == 1u64
+
+    // New chat started while a root fork is in flight keeps the new-chat selection.
+    let s2 = fork_source_state()
+    let f2 = frame(.Some(FORK_SOURCE))
+    let effects2 = anvil.history.fork_from_turn(mut s2, f2, FORK_SOURCE, FORK_MIDDLE_TURN.clone())
+    let key2 = first_command(effects2).key.clone()
+    assert anvil.history.start_new_chat(mut s2)
+    assert s2.selected_thread_id is .None
+    let applied2 = anvil.history.receive(mut s2, anvil.contracts.BackendMsg { key: key2, owner: .History, reply: .Snapshot(fork_snap.clone()) }, frame(.None))
+    assert s2.selected_thread_id is .None
+    assert route_count(applied2) == 0u64
+    assert anvil.history.thread_known(s2, FORK_COPY.clone())
+    assert s2.threads.len() == 2u64
+}
+
+test "05.03 pending fork blocks delete and uncertain failure requires rail reconciliation" {
+    let s = fork_source_state()
+    let f = frame(.Some(FORK_SOURCE))
+    let effects = anvil.history.fork_from_turn(mut s, f, FORK_SOURCE, FORK_MIDDLE_TURN.clone())
+    let key = first_command(effects).key.clone()
+    assert anvil.history.delete_thread_blocked_reason(s, FORK_SOURCE) == .Some("Wait for the current fork to finish before deleting")
+    assert command_count(anvil.history.confirm_delete_thread(mut s, f, FORK_SOURCE)) == 0u64
+
+    let failed = anvil.contracts.BackendMsg {
+        key: key
+        owner: .History
+        reply: .Failed(fault(.Transport, "connection reset"))
+    }
+    let reconcile = anvil.history.receive(mut s, failed, f)
+    assert anvil.history.fork_error_for_turn(s, FORK_SOURCE, .Some(FORK_MIDDLE_TURN.clone())) == .Some("Could not fork conversation: connection reset")
+    assert s.reconcile_blocks.contains(FORK_SOURCE.clone())
+    assert command_count(reconcile.clone()) == 1u64
+    let threads_key = first_command(reconcile).key.clone()
+    assert anvil.history.delete_thread_blocked_reason(s, FORK_SOURCE) == .Some("Refresh server state before deleting")
+    let list_reply = anvil.contracts.BackendMsg {
+        key: threads_key
+        owner: .History
+        reply: .Threads(anvil.contracts.ThreadsResponse { threads: [s.snapshots[0].thread.clone()] })
+    }
+    let _ = anvil.history.receive(mut s, list_reply, f)
+    assert !s.reconcile_blocks.contains(FORK_SOURCE.clone())
+    assert anvil.history.delete_thread_blocked_reason(s, FORK_SOURCE) is .None
+}

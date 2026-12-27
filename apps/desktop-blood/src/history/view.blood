@@ -1,0 +1,211 @@
+﻿namespace anvil.history
+
+// History lane view: conversation list with rename/delete confirmations,
+// branch position/navigation controls, branch-from-here banner, fork actions
+// and scoped error/reconciliation status. Every control emits an Activate
+// intent with a stable lane-owned control key.
+
+fn render_rename_panel(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+    let tid = thread_id.clone()
+    let panel_key = thread_rename_panel_key(tid.clone())
+    v.col(panel_key, ui.Box { gap: 4.0 }) { mut v =>
+        v.text("history-rename-heading-${tid}", "Rename conversation", ui.StyleId.none())
+        v.field(thread_rename_input_key(tid.clone()), "Thread title", s.rename_title, ui.FieldSpec {}, |move value| {
+            anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_INPUT, value: value }
+        })
+        v.row("history-rename-buttons-${tid}", ui.Box { gap: 4.0 }) { mut v =>
+            v.button(thread_rename_save_key(tid.clone()), "Save", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_SAVE, value: tid.clone() })
+            v.button(thread_rename_cancel_key(tid.clone()), "Cancel", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_CANCEL, value: tid.clone() })
+        }
+        match thread_action_error(s, tid.clone()) {
+            .Some(message) => v.text(thread_action_error_key(tid.clone()), message, ui.StyleId.none())
+            .None => {}
+        }
+    }
+}
+
+fn render_delete_panel(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+    let tid = thread_id.clone()
+    let panel_key = thread_delete_panel_key(tid.clone())
+    let blocked = delete_thread_blocked_reason(s, tid.clone())
+    let has_blocked = match blocked.clone() {
+        .Some(_value) => true
+        .None => false
+    }
+    let blocked_reason = match blocked.clone() {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+    let title = match thread_title(s, tid.clone()) {
+        .Some(value) => value
+        .None => tid.clone()
+    }
+    v.col(panel_key, ui.Box { gap: 4.0 }) { mut v =>
+        v.text("history-delete-heading-${tid}", "Delete \"${title}\"?", ui.StyleId.none())
+        if has_blocked {
+            v.text(thread_delete_reason_key(tid.clone()), blocked_reason.clone(), ui.StyleId.none())
+        }
+        v.row("history-delete-buttons-${tid}", ui.Box { gap: 4.0 }) { mut v =>
+            v.button(thread_delete_confirm_key(tid.clone()), "Delete", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_CONFIRM, value: tid.clone() })
+            if has_blocked {
+                v.describe(ui.DISABLED, blocked_reason.clone())
+            }
+            v.button(thread_delete_cancel_key(tid.clone()), "Cancel", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_CANCEL, value: tid.clone() })
+        }
+        match thread_action_error(s, tid.clone()) {
+            .Some(message) => v.text(thread_action_error_key(tid.clone()), message, ui.StyleId.none())
+            .None => {}
+        }
+    }
+}
+
+fn render_threads(s: State, mut v: ui.View<anvil.contracts.Intent>) {
+    v.col("history-threads", ui.Box { gap: 4.0 }) { mut v =>
+        if s.threads.len() == 0u64 {
+            v.text("history-threads-empty", "No conversations yet.", ui.StyleId.none())
+        }
+        for i in 0..s.threads.len() {
+            let thread_id = s.threads[i].id.clone()
+            let title = s.threads[i].title.clone()
+            let selected = s.selected_thread_id == .Some(thread_id.clone())
+            let label = if selected { "${title} (Selected)" } else { title.clone() }
+            let row_key = "history-thread-${thread_id}"
+            v.row(row_key, ui.Box { gap: 4.0 }) { mut v =>
+                v.button(thread_row_key(thread_id.clone()), label, anvil.contracts.Intent.SelectThread(thread_id.clone()))
+                v.button(thread_actions_key(thread_id.clone()), "Actions", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_THREAD_MENU, value: thread_id.clone() })
+            }
+        }
+        if s.thread_menu_open.clone() is .Some(menu_thread) {
+            let tid = menu_thread.clone()
+            v.row(thread_menu_key(tid.clone()), ui.Box { gap: 4.0 }) { mut v =>
+                v.button(thread_rename_open_key(tid.clone()), "Rename", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_OPEN, value: tid.clone() })
+                v.button(thread_delete_open_key(tid.clone()), "Delete", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_OPEN, value: tid.clone() })
+            }
+        }
+        if s.renaming_thread_id.clone() is .Some(rename_thread) {
+            render_rename_panel(s, rename_thread, mut v)
+        }
+        if s.delete_confirmation_thread_id.clone() is .Some(delete_thread) {
+            render_delete_panel(s, delete_thread, mut v)
+        }
+    }
+}
+
+fn render_branch_controls(s: State, snapshot_ix: u64, thread_id: str, turn_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+    let .Some(info) = branch_info_in(s.snapshots[snapshot_ix], turn_id.clone()) else { return }
+    let blocked = branch_switch_blocked_reason(s, thread_id.clone())
+    let has_blocked = match blocked.clone() {
+        .Some(_value) => true
+        .None => false
+    }
+    let blocked_reason = match blocked.clone() {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+    let prev_target = previous_sibling_leaf(s.snapshots[snapshot_ix], turn_id.clone())
+    let next_target = next_sibling_leaf(s.snapshots[snapshot_ix], turn_id.clone())
+    v.text(branch_group_key(thread_id.clone(), turn_id.clone()), branch_group_label(info.clone()), ui.StyleId.none())
+    v.row("history-branch-nav-${thread_id}-${turn_id}", ui.Box { gap: 4.0 }) { mut v =>
+        v.button(branch_prev_key(thread_id.clone(), turn_id.clone()), "Previous branch", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_PREV, value: pair(thread_id.clone(), turn_id.clone()) })
+        if has_blocked {
+            v.describe(ui.DISABLED, blocked_reason.clone())
+        } else if prev_target is .None {
+            v.describe(ui.DISABLED, "Already at the first sibling branch")
+        }
+        v.text(branch_counter_key(thread_id.clone(), turn_id.clone()), branch_counter_text(info.clone()), ui.StyleId.none())
+        v.button(branch_next_key(thread_id.clone(), turn_id.clone()), "Next branch", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_NEXT, value: pair(thread_id.clone(), turn_id.clone()) })
+        if has_blocked {
+            v.describe(ui.DISABLED, blocked_reason.clone())
+        } else if next_target is .None {
+            v.describe(ui.DISABLED, "Already at the last sibling branch")
+        }
+    }
+    v.button(branch_from_here_key(thread_id.clone(), turn_id.clone()), "Branch from here", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_FROM_HERE, value: pair(thread_id.clone(), turn_id.clone()) })
+    if has_blocked {
+        v.describe(ui.DISABLED, blocked_reason.clone())
+    }
+    let fork_busy = fork_in_flight_for(s, thread_id.clone()) || delete_in_flight_for(s, thread_id.clone())
+    v.button(fork_key(thread_id.clone(), turn_id.clone()), "Fork as a new chat", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_FORK_TURN, value: pair(thread_id.clone(), turn_id.clone()) })
+    if fork_busy {
+        v.describe(ui.DISABLED, "Waiting for the current fork to finish")
+    }
+    if fork_pending_for_turn(s, thread_id.clone(), turn_id.clone()) {
+        v.text(fork_status_key(thread_id.clone(), turn_id.clone()), "Forking conversation...", ui.StyleId.none())
+    } else if fork_error_for_turn(s, thread_id.clone(), .Some(turn_id.clone())) is .Some(message) {
+        v.text(fork_status_key(thread_id.clone(), turn_id.clone()), message, ui.StyleId.none())
+    }
+}
+
+fn render_selected(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+    let tid = thread_id.clone()
+    v.col("history-selected", ui.Box { gap: 6.0 }) { mut v =>
+        let title = match thread_title(s, tid.clone()) {
+            .Some(value) => value
+            .None => "Conversation".clone()
+        }
+        v.text(selected_title_key(), title, ui.StyleId.none())
+        if branch_parent_for(s, tid.clone()) is .Some(parent) {
+            let banner = match parent {
+                .Root => "Branch parent is root. Next message starts a new root branch."
+                .Turn(id) => "Branching from turn ${id}"
+                .Omitted => ""
+            }
+            v.text(branch_banner_key(.Some(tid.clone())), banner, ui.StyleId.none())
+            v.button(branch_cancel_key(.Some(tid.clone())), "Cancel branching", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_CANCEL, value: tid.clone() })
+        }
+        if reconcile_block_reason(s, tid.clone()) is .Some(reason) {
+            v.text(reconcile_block_key(tid.clone()), reason, ui.StyleId.none())
+            v.button(reconcile_action_key(tid.clone()), "Refresh server state", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RECONCILE, value: tid.clone() })
+        }
+        if branch_error(s, tid.clone()) is .Some(message) {
+            v.text(branch_error_key(tid.clone()), message, ui.StyleId.none())
+        }
+        let root_busy = fork_in_flight_for(s, tid.clone()) || delete_in_flight_for(s, tid.clone())
+        v.button(fork_root_key(tid.clone()), "Fork from start", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_FORK_ROOT, value: tid.clone() })
+        if root_busy {
+            v.describe(ui.DISABLED, "Waiting for the current fork to finish")
+        }
+        if fork_root_in_flight(s, tid.clone()) {
+            v.text(fork_root_status_key(tid.clone()), "Forking conversation...", ui.StyleId.none())
+        } else if fork_error_for_turn(s, tid.clone(), .None) is .Some(message) {
+            v.text(fork_root_status_key(tid.clone()), message, ui.StyleId.none())
+        }
+        if snapshot_index(s, tid.clone()) is .Some(snap_ix) {
+            let active_ids = s.snapshots[snap_ix].active_path_turn_ids.clone()
+            let seen: Vec<str> = []
+            for i in 0..active_ids.len() {
+                let turn_id = active_ids[i].clone()
+                if seen.contains(turn_id.clone()) { continue }
+                seen.push(turn_id.clone())
+                let .Some(turn_ix) = find_turn_index(s.snapshots[snap_ix], turn_id.clone()) else { continue }
+                let user_text = s.snapshots[snap_ix].turns[turn_ix].user_text.clone()
+                let turn_id_inner = turn_id.clone()
+                v.col("history-turn-${turn_id}", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("history-turn-user-${turn_id_inner}", "Turn ${turn_id_inner}: ${user_text}", ui.StyleId.none())
+                    render_branch_controls(s, snap_ix, tid.clone(), turn_id_inner.clone(), mut v)
+                }
+            }
+        } else {
+            v.text(selected_empty_key(), "No saved history for this conversation yet.", ui.StyleId.none())
+        }
+    }
+}
+
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let theme = if frame.dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let root_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) })
+    v.col("history-root", ui.Box { h: .Fill, gap: 8.0, style: root_style }) { mut v =>
+        v.text("history-heading", "Conversation history", ui.StyleId.none())
+        v.row("history-toolbar", ui.Box { gap: 8.0 }) { mut v =>
+            v.button(refresh_threads_key(), "Refresh conversations", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_REFRESH_THREADS, value: "" })
+        }
+        v.scroll("history-scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            render_threads(s, mut v)
+            if s.selected_thread_id.clone() is .Some(thread_id) {
+                render_selected(s, thread_id, mut v)
+            } else {
+                v.text(selected_empty_key(), "Select a conversation to inspect its history.", ui.StyleId.none())
+            }
+        }
+    }
+}

@@ -1,0 +1,168 @@
+namespace anvil.history
+
+// Stable lane-owned control keys, node keys and small payload encoders.
+// All node keys are prefixed with "history-" so they can be composed beside
+// other lane views without duplicate-key collisions.
+
+pub const CONTROL_BRANCH_PREV: str = "history-branch-prev"
+pub const CONTROL_BRANCH_NEXT: str = "history-branch-next"
+pub const CONTROL_BRANCH_FROM_HERE: str = "history-branch-from-here"
+pub const CONTROL_BRANCH_CANCEL: str = "history-branch-cancel"
+pub const CONTROL_FORK_TURN: str = "history-fork-turn"
+pub const CONTROL_FORK_ROOT: str = "history-fork-root"
+pub const CONTROL_THREAD_MENU: str = "history-thread-menu"
+pub const CONTROL_RENAME_OPEN: str = "history-rename-open"
+pub const CONTROL_RENAME_INPUT: str = "history-rename-input"
+pub const CONTROL_RENAME_SAVE: str = "history-rename-save"
+pub const CONTROL_RENAME_CANCEL: str = "history-rename-cancel"
+pub const CONTROL_DELETE_OPEN: str = "history-delete-open"
+pub const CONTROL_DELETE_CONFIRM: str = "history-delete-confirm"
+pub const CONTROL_DELETE_CANCEL: str = "history-delete-cancel"
+pub const CONTROL_RECONCILE: str = "history-reconcile"
+pub const CONTROL_REFRESH_THREADS: str = "history-refresh-threads"
+
+/// Pending/error/status cross-feature control keys emitted through Effect.Route.
+pub const NEW_CHAT_CONTROL: str = "new-chat"
+pub const FORK_ROOT_TITLE_HINT: str = ""
+
+pub fn pair(a: str, b: str) -> str {
+    "$a\n$b"
+}
+
+pub fn unpair(value: str) -> Option<(str, str)> {
+    let parts = value.split("\n")
+    if parts.len() == 2u64 {
+        return .Some((parts[0].clone(), parts[1].clone()))
+    }
+    .None
+}
+
+pub fn branch_group_key(thread_id: str, turn_id: str) -> str {
+    "history-answer-${thread_id}-${turn_id}-branch"
+}
+
+pub fn branch_counter_key(thread_id: str, turn_id: str) -> str {
+    "history-answer-${thread_id}-${turn_id}-branch-position"
+}
+
+pub fn branch_prev_key(thread_id: str, turn_id: str) -> str {
+    "history-answer-${thread_id}-${turn_id}-branch-prev"
+}
+
+pub fn branch_next_key(thread_id: str, turn_id: str) -> str {
+    "history-answer-${thread_id}-${turn_id}-branch-next"
+}
+
+pub fn branch_from_here_key(thread_id: str, turn_id: str) -> str {
+    "history-answer-${thread_id}-${turn_id}-branch-from-here"
+}
+
+pub fn fork_key(thread_id: str, turn_id: str) -> str {
+    "history-answer-${thread_id}-${turn_id}-fork"
+}
+
+pub fn fork_status_key(thread_id: str, turn_id: str) -> str {
+    "history-answer-${thread_id}-${turn_id}-fork-status"
+}
+
+pub fn fork_root_key(thread_id: str) -> str {
+    "history-thread-${thread_id}-fork-root"
+}
+
+pub fn fork_root_status_key(thread_id: str) -> str {
+    "history-thread-${thread_id}-fork-root-status"
+}
+
+pub fn branch_banner_key(thread_id: Option<str>) -> str {
+    match thread_id {
+        .Some(id) => "history-branch-banner-${id}"
+        .None => "history-branch-banner-new"
+    }
+}
+
+pub fn branch_cancel_key(thread_id: Option<str>) -> str {
+    match thread_id {
+        .Some(id) => "history-branch-cancel-${id}"
+        .None => "history-branch-cancel-new"
+    }
+}
+
+pub fn branch_error_key(thread_id: str) -> str {
+    "history-branch-error-${thread_id}"
+}
+
+pub fn reconcile_block_key(thread_id: str) -> str {
+    "history-reconcile-block-${thread_id}"
+}
+
+pub fn reconcile_action_key(thread_id: str) -> str {
+    "history-reconcile-action-${thread_id}"
+}
+
+pub fn thread_row_key(thread_id: str) -> str {
+    "history-thread-row-${thread_id}"
+}
+
+pub fn thread_actions_key(thread_id: str) -> str {
+    "history-thread-actions-${thread_id}"
+}
+
+pub fn thread_menu_key(thread_id: str) -> str {
+    "history-thread-menu-${thread_id}"
+}
+
+pub fn thread_rename_open_key(thread_id: str) -> str {
+    "history-thread-rename-open-${thread_id}"
+}
+
+pub fn thread_delete_open_key(thread_id: str) -> str {
+    "history-thread-delete-open-${thread_id}"
+}
+
+pub fn thread_rename_panel_key(thread_id: str) -> str {
+    "history-thread-rename-panel-${thread_id}"
+}
+
+pub fn thread_rename_input_key(thread_id: str) -> str {
+    "history-thread-rename-input-${thread_id}"
+}
+
+pub fn thread_rename_save_key(thread_id: str) -> str {
+    "history-thread-rename-save-${thread_id}"
+}
+
+pub fn thread_rename_cancel_key(thread_id: str) -> str {
+    "history-thread-rename-cancel-${thread_id}"
+}
+
+pub fn thread_delete_panel_key(thread_id: str) -> str {
+    "history-thread-delete-panel-${thread_id}"
+}
+
+pub fn thread_delete_confirm_key(thread_id: str) -> str {
+    "history-thread-delete-confirm-${thread_id}"
+}
+
+pub fn thread_delete_cancel_key(thread_id: str) -> str {
+    "history-thread-delete-cancel-${thread_id}"
+}
+
+pub fn thread_delete_reason_key(thread_id: str) -> str {
+    "history-thread-delete-reason-${thread_id}"
+}
+
+pub fn thread_action_error_key(thread_id: str) -> str {
+    "history-thread-action-error-${thread_id}"
+}
+
+pub fn selected_title_key() -> str {
+    "history-selected-title"
+}
+
+pub fn selected_empty_key() -> str {
+    "history-selected-empty"
+}
+
+pub fn refresh_threads_key() -> str {
+    "history-refresh-threads"
+}

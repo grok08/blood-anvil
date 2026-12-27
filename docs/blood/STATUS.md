@@ -43,15 +43,15 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 04.03 | answers | review | 18 isolated passes across lane, integrated replay pending |
 | 04.04 | answers | review | 18 isolated passes across lane, integrated replay pending |
 | 04.05 | answers | review | 18 isolated passes across lane, integrated replay pending |
-| 05.01 | history | pending | — |
-| 05.02 | history | pending | — |
-| 05.03 | history | pending | — |
-| 05.04 | history | pending | — |
-| 06.01 | memory | pending | — |
-| 06.02 | memory | pending | — |
-| 06.03 | memory | pending | — |
-| 06.04 | memory | pending | — |
-| 06.05 | memory | pending | — |
+| 05.01 | history | review | 45 isolated passes across lane, integrated replay pending |
+| 05.02 | history | review | 45 isolated passes across lane, integrated replay pending |
+| 05.03 | history | review | 45 isolated passes across lane, integrated replay pending |
+| 05.04 | history | review | 45 isolated passes across lane, integrated replay pending |
+| 06.01 | memory | review | 35 isolated passes across lane, integrated replay pending |
+| 06.02 | memory | review | 35 isolated passes across lane, integrated replay pending |
+| 06.03 | memory | review | 35 isolated passes across lane, integrated replay pending |
+| 06.04 | memory | review | 35 isolated passes across lane, integrated replay pending |
+| 06.05 | memory | review | 35 isolated passes across lane, integrated replay pending |
 | 07.01 | transport | review | 49 passes with schema, integrated replay pending |
 | 07.02 | files | review | 29 isolated passes across lane, integrated replay pending |
 | 07.03 | files | review | 29 isolated passes across lane, integrated replay pending |
@@ -98,8 +98,8 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 7 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Afea97c4a-55f2-43df-877c-b297c2ee826e | chat | Under review | source submitted | 32 Blood and 5 Bun passes | pending | native transport replay |
 | 8 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A94a3b34e-42b0-498c-8b54-0b51183b8ae8 | rich | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 9 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A5dc1a5cc-2886-4638-8c25-6acf90c110cc | answers | Under review | source submitted | 18 isolated passes | pending | rich, host and chat routing |
-| 10 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2c1a7feb-6aea-4fa3-8750-af6f549895f0 | history | Repairing | submitted | exit 1 | pending | diagnostics sent |
-| 11 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A091d9364-6f53-456a-868a-629bf0d9b0b5 | memory | Repairing | partial | check exit 1 | pending | diagnostics requested |
+| 10 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2c1a7feb-6aea-4fa3-8750-af6f549895f0 | history | Under review | source submitted | 45 isolated passes, check passed | pending | native integration |
+| 11 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A091d9364-6f53-456a-868a-629bf0d9b0b5 | memory | Under review | source submitted | 35 isolated passes, check passed | pending | native integration |
 | 12 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A0663b4b5-1c97-45b6-9a04-78630e2eed41 | files | Under review | source submitted | 29 isolated passes | pending | native host replay |
 | 13 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Af7c78547-32ec-4645-a923-d95a014b07f6 | artifacts | Awaiting build | pending review | pending | pending | results outstanding |
 | 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Under review | source submitted | 40 isolated passes, check passed | pending | integrated replay |
@@ -270,3 +270,9 @@ and fixtures. Runner counted 22 passes. The worker reports 15 default and
 6 opt-in checks ran, with one GUI case returning early. Provisional installer
 SHA-256 81a35d6bef19aca0dd82d433006c039830f5c27fa17b5891145ac182842c0477
 matches the manifest. Rebuild and requalify against the integrated binary.
+
+### History and memory checkpoint
+
+History 0df092432d8342c1ae75aec459f11ecc passed 45/45. Memory
+446ea8cce01f4ab4a256f9d9b64869c5 passed 35/35. Both checks passed.
+Snapshot hashes matched. Integrated navigation and persistence remain open.

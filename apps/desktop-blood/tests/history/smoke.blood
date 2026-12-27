@@ -1,0 +1,10 @@
+namespace anvil.tests.history
+
+test "history module compiles and initial state is empty" {
+    let s = anvil.history.initial()
+    assert s.selected_thread_id is .None
+    assert s.threads.len() == 0u64
+    assert anvil.history.has_pending_work(s) == false
+    let .Ok(title) = anvil.history.normalize_thread_title("  Title  ") else { assert false; return }
+    assert title == "Title"
+}

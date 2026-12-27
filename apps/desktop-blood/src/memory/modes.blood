@@ -1,0 +1,211 @@
+namespace anvil.memory
+
+// 06.02 thread memory mode: full/read_only/incognito for existing threads
+// (acknowledged PATCH) and new chats (carried on create), serialized per thread
+// with the latest queued switch, and draft-protection routing for incognito.
+
+fn remove_pending_memory_mode(mut s: State, request_id: u64) -> Option<PendingMemoryMode> {
+    for i in 0u64..s.pending_memory_modes.len() {
+        if s.pending_memory_modes[i].request_id == request_id {
+            let target = s.pending_memory_modes[i].clone()
+            let _ = s.pending_memory_modes.try_remove(i)
+            return .Some(target)
+        }
+    }
+    .None
+}
+
+fn pending_mode_latest_for(s: State, thread_id: str) -> Option<anvil.contracts.ThreadMemoryMode> {
+    let best_order: u64 = 0
+    let found: Option<anvil.contracts.ThreadMemoryMode> = .None
+    for entry in s.pending_memory_modes {
+        if entry.thread_id == thread_id && entry.order >= best_order {
+            best_order = entry.order
+            found = .Some(entry.mode)
+        }
+    }
+    found
+}
+
+fn queued_index_for(s: State, thread_id: str) -> Option<u64> {
+    for i in 0u64..s.queued_memory_modes.len() {
+        if s.queued_memory_modes[i].thread_id == thread_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn clear_mode_error(mut s: State, thread_id: str) {
+    if index_of_mode_error(s.memory_mode_errors, thread_id) is .Some(i) {
+        let _ = s.memory_mode_errors.try_remove(i)
+    }
+}
+
+fn set_mode_error(mut s: State, thread_id: str, message: str) {
+    if index_of_mode_error(s.memory_mode_errors, thread_id) is .Some(i) {
+        s.memory_mode_errors[i].message = message.clone()
+        return
+    }
+    s.memory_mode_errors.push(ModeError { thread_id: thread_id.clone(), message: message.clone() })
+}
+
+fn add_local_incognito(mut s: State, scope_key: str) {
+    if !str_in_vec(s.local_incognito_scopes, scope_key) {
+        s.local_incognito_scopes.push(scope_key.clone())
+    }
+}
+
+fn remove_local_incognito(mut s: State, scope_key: str) {
+    let out: Vec<str> = []
+    let source = s.local_incognito_scopes.clone()
+    for item in source {
+        if item != scope_key {
+            out.push(item.clone())
+        }
+    }
+    s.local_incognito_scopes = move out
+}
+
+fn set_mode_entry(mut s: State, entries_are_thread: bool, scope_key: str, mode: anvil.contracts.ThreadMemoryMode) {
+    if entries_are_thread {
+        if index_of_mode(s.thread_memory_modes, scope_key) is .Some(i) {
+            s.thread_memory_modes[i].mode = mode
+            return
+        }
+        s.thread_memory_modes.push(ModeEntry { key: scope_key.clone(), mode: mode })
+    } else {
+        if index_of_mode(s.new_chat_modes, scope_key) is .Some(i) {
+            if mode == .Full {
+                let _ = s.new_chat_modes.try_remove(i)
+            } else {
+                s.new_chat_modes[i].mode = mode
+            }
+            return
+        }
+        if mode != .Full {
+            s.new_chat_modes.push(ModeEntry { key: scope_key.clone(), mode: mode })
+        }
+    }
+}
+
+fn dispatch_mode_request(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, mode: anvil.contracts.ThreadMemoryMode) -> anvil.contracts.Effect {
+    s.order_seq += 1
+    let order = s.order_seq
+    let key = next_key_for_thread(mut s, frame, thread_id.clone(), OP_THREAD_MEMORY_MODE, thread_id.clone())
+    let request_id = key.request_id
+    s.pending_memory_modes.push(PendingMemoryMode {
+        request_id: request_id
+        thread_id: thread_id.clone()
+        mode: mode
+        order: order
+    })
+    clear_mode_error(mut s, thread_id)
+    // Shared contract has no dedicated memory-mode operation; UpdateThread carries the same
+    // memoryMode payload and RequestKey.operation distinguishes the memory-mode route.
+    let request = anvil.contracts.UpdateThreadRequest { memory_mode: .Some(mode) }
+    dispatch_effect(key, .UpdateThread(request))
+}
+
+fn dispatch_queued_mode(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str) -> Vec<anvil.contracts.Effect> {
+    let .Some(i) = queued_index_for(s, thread_id) else { return [] }
+    let queued = s.queued_memory_modes[i].clone()
+    let _ = s.queued_memory_modes.try_remove(i)
+    let effect = dispatch_mode_request(mut s, frame, thread_id, queued.mode)
+    [effect]
+}
+
+fn handle_mode_control(mut s: State, control: str, value: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if control == MEMORY_MODE_TRIGGER_KEY {
+        s.memory_mode_menu_open = !s.memory_mode_menu_open
+        return []
+    }
+    if control == "memory-mode-escape" {
+        if s.memory_mode_menu_open {
+            s.memory_mode_menu_open = false
+            return [focus_effect(MEMORY_MODE_TRIGGER_KEY.clone())]
+        }
+        return []
+    }
+    if control == "memory-mode-option" {
+        let .Some(mode) = mode_from_wire(value) else { return [] }
+        return select_memory_mode(mut s, mode, frame)
+    }
+    []
+}
+
+fn select_memory_mode(mut s: State, mode: anvil.contracts.ThreadMemoryMode, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    s.memory_mode_menu_open = false
+    let .Some(thread_id) = frame.scope.thread_id.clone() else {
+        let key = new_chat_scope_key(s, frame)
+        set_mode_entry(mut s, false, key.clone(), mode)
+        let effects: Vec<anvil.contracts.Effect> = []
+        if mode == .Incognito {
+            add_local_incognito(mut s, key.clone())
+            effects.push(route_effect(activate_intent(.Composer, ROUTE_COMPOSER_DRAFT_INCOGNITO_ON, key.clone())))
+        } else {
+            remove_local_incognito(mut s, key.clone())
+            effects.push(route_effect(activate_intent(.Composer, ROUTE_COMPOSER_DRAFT_INCOGNITO_OFF, key.clone())))
+        }
+        effects.push(focus_effect(MEMORY_MODE_TRIGGER_KEY.clone()))
+        return effects
+    }
+    if !thread_known(s, thread_id) {
+        return []
+    }
+    if pending_mode_latest_for(s, thread_id) is .Some(pending_mode) {
+        if mode == pending_mode {
+            if queued_index_for(s, thread_id) is .Some(i) {
+                let _ = s.queued_memory_modes.try_remove(i)
+            }
+            return [focus_effect(MEMORY_MODE_TRIGGER_KEY.clone())]
+        }
+        if queued_index_for(s, thread_id) is .Some(i) {
+            if s.queued_memory_modes[i].mode == mode {
+                return [focus_effect(MEMORY_MODE_TRIGGER_KEY.clone())]
+            }
+            s.queued_memory_modes[i].mode = mode
+        } else {
+            s.queued_memory_modes.push(QueuedMode { thread_id: thread_id.clone(), mode: mode })
+        }
+        clear_mode_error(mut s, thread_id)
+        return [focus_effect(MEMORY_MODE_TRIGGER_KEY.clone())]
+    }
+    if active_memory_mode(s, frame) == mode {
+        clear_mode_error(mut s, thread_id)
+        return [focus_effect(MEMORY_MODE_TRIGGER_KEY.clone())]
+    }
+    let dispatch = dispatch_mode_request(mut s, frame, thread_id, mode)
+    [dispatch, focus_effect(MEMORY_MODE_TRIGGER_KEY.clone())]
+}
+
+fn apply_memory_mode_failure(mut s: State, target: PendingMemoryMode, message: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    // A failure is reported only when no newer queued switch is waiting; the queued switch is
+    // dispatched next either way.
+    let thread_id = target.thread_id.clone()
+    if queued_index_for(s, thread_id) is .None {
+        let text = "Could not change memory mode: $message"
+        set_mode_error(mut s, thread_id, text)
+    }
+    dispatch_queued_mode(mut s, frame, target.thread_id)
+}
+
+fn apply_memory_mode_success(mut s: State, target: PendingMemoryMode, thread: anvil.contracts.ThreadSummary, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    let scope = thread_scope_key(frame, thread.id.clone())
+    if thread.memory_mode != .Incognito {
+        remove_local_incognito(mut s, scope.clone())
+    }
+    set_mode_entry(mut s, true, scope, thread.memory_mode)
+    update_thread_entry(mut s, thread.clone())
+    clear_mode_error(mut s, target.thread_id.clone())
+    let route_control = if thread.memory_mode == .Incognito {
+        ROUTE_COMPOSER_DRAFT_INCOGNITO_ON
+    } else {
+        ROUTE_COMPOSER_DRAFT_INCOGNITO_OFF
+    }
+    effects.push(route_effect(activate_intent(.Composer, route_control, thread.id.clone())))
+    let more = dispatch_queued_mode(mut s, frame, target.thread_id)
+    effects.append_move(move more)
+    effects
+}
