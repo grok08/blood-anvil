@@ -1,3 +1,11 @@
+# Blood Anvil fork instructions
+
+This checkout is an independent desktop port. All orchestration and implementation belongs exclusively in `C:\Users\Umesh Chandra\pet-peeves\blood-anvil` on `blood/implementation`. Run `./scripts/blood/preflight.ps1` from the fork root before writing. On mismatch stop and report. Never use sibling checkouts or their live servers, profiles, environment files, credentials or Git metadata. No remotes, publishing, push, linked worktrees or changes to main. Restrict worker writes to the assigned lane. Only the lead commits.
+
+Read [the orchestration brief](docs/blood/ORCHESTRATOR.md), [implementation plan](docs/blood/PLAN.md), [contracts](docs/blood/CONTRACTS.md), [ownership](docs/blood/LANES.md) and [coverage](docs/blood/COVERAGE.md). Keep implementation in `apps/desktop-blood/`, new scripts in `scripts/blood/` and tracking in `docs/blood/`. The existing Rust client, server, web app, packages, probes and historical desktop docs are read-only references. Original phase cards define behaviors. Their edit paths, stop instructions, approvals and existing pass results apply only to the old implementation.
+
+For a requested DeepSeek delegation call `delegate_task` with `target: { providerInstanceId: "opencode", model: "opencode-go/deepseek-v4.1-flash", options: { variant: "high" } }`. Do not substitute another model. Only delegate when requested by the user or the active orchestration assignment. Workers never recursively delegate.
+
 # Anvil repository guide
 
 Read these files before changing matching subsystems:
