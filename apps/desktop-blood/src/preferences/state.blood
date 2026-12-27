@@ -1,0 +1,891 @@
+namespace anvil.preferences
+
+// Lane state, intents, effects, deterministic scenes and server scoping for
+// behavioral IDs 10.03 and 10.04. All state transitions are pure.
+
+pub const CONTROL_FOCUS: str = "focus"
+pub const CONTROL_COMPOSING: str = "composing"
+pub const CONTROL_PLATFORM: str = "platform"
+pub const CONTROL_SHORTCUT_NEW_CHAT: str = "shortcut-new-chat"
+pub const CONTROL_SHORTCUT_TOGGLE_SIDEBAR: str = "shortcut-toggle-sidebar"
+pub const CONTROL_SHORTCUT_QUICK_SWITCHER: str = "shortcut-quick-switcher"
+pub const CONTROL_KEY_ESCAPE: str = "key-escape"
+pub const CONTROL_OPEN_SETTINGS: str = "settings-open"
+pub const CONTROL_CLOSE_SETTINGS: str = "settings-close"
+pub const CONTROL_SWITCHER_QUERY: str = "switcher-query"
+pub const CONTROL_SWITCHER_UP: str = "switcher-up"
+pub const CONTROL_SWITCHER_DOWN: str = "switcher-down"
+pub const CONTROL_SWITCHER_SELECT: str = "switcher-select"
+pub const CONTROL_SWITCHER_DISMISS: str = "switcher-dismiss"
+pub const CONTROL_SWITCHER_PICK: str = "switcher-pick"
+pub const CONTROL_THEME_TOGGLE: str = "theme-toggle"
+pub const CONTROL_THEME_LIGHT: str = "theme-light"
+pub const CONTROL_THEME_DARK: str = "theme-dark"
+pub const CONTROL_TEXT_SCALE: str = "text-scale"
+pub const CONTROL_APPEARANCE_RESET: str = "appearance-reset"
+pub const CONTROL_SERVER_INPUT: str = "server-input"
+pub const CONTROL_SERVER_SWITCH: str = "server-switch"
+pub const CONTROL_SERVER_RESET: str = "server-reset"
+pub const CONTROL_PREFERENCES_RETRY: str = "preferences-retry"
+pub const CONTROL_LIVE_WORK: str = "live-work"
+pub const CONTROL_NOOP: str = "noop"
+
+// Mirror the reference control keys so lead composition and scenes can reuse them.
+pub const SWITCHER_BACKDROP_KEY: str = "switcher-backdrop"
+pub const SWITCHER_DIALOG_KEY: str = "switcher-dialog"
+pub const SWITCHER_TITLE_KEY: str = "switcher-title"
+pub const SWITCHER_SHORTCUTS_KEY: str = "switcher-shortcuts"
+pub const SWITCHER_SEARCH_KEY: str = "switcher-search"
+pub const SWITCHER_STATUS_KEY: str = "switcher-status"
+pub const SWITCHER_LIST_KEY: str = "switcher-list"
+pub const SWITCHER_EMPTY_KEY: str = "switcher-empty"
+pub const SWITCHER_HINT_KEY: str = "switcher-hint"
+pub const SWITCHER_CLOSE_KEY: str = "switcher-close"
+
+pub const SETTINGS_DIALOG_KEY: str = "settings-dialog"
+pub const SETTINGS_DIALOG_TITLE_KEY: str = "settings-title"
+pub const SETTINGS_DIALOG_CLOSE_KEY: str = "settings-close"
+pub const SETTINGS_PREFERENCES_SECTION_KEY: str = "settings-preferences-section"
+pub const SETTINGS_PREFERENCES_TITLE_KEY: str = "settings-preferences-title"
+pub const SETTINGS_THEME_GROUP_KEY: str = "settings-theme-group"
+pub const SETTINGS_THEME_CURRENT_KEY: str = "settings-theme-current"
+pub const SETTINGS_THEME_LIGHT_KEY: str = "settings-theme-light"
+pub const SETTINGS_THEME_DARK_KEY: str = "settings-theme-dark"
+pub const SETTINGS_SCALE_GROUP_KEY: str = "settings-scale-group"
+pub const SETTINGS_SCALE_CURRENT_KEY: str = "settings-scale-current"
+pub const SETTINGS_APPEARANCE_RESET_KEY: str = "settings-appearance-reset"
+pub const SETTINGS_SERVER_SECTION_KEY: str = "settings-server-section"
+pub const SETTINGS_SERVER_TITLE_KEY: str = "settings-server-title"
+pub const SETTINGS_SERVER_CURRENT_KEY: str = "settings-server-current"
+pub const SETTINGS_SERVER_SAVED_KEY: str = "settings-server-saved"
+pub const SETTINGS_SERVER_INPUT_KEY: str = "settings-server-input"
+pub const SETTINGS_SERVER_SWITCH_KEY: str = "settings-server-switch"
+pub const SETTINGS_SERVER_RESET_KEY: str = "settings-server-reset"
+pub const SETTINGS_SERVER_BLOCKED_KEY: str = "settings-server-blocked"
+pub const SETTINGS_SERVER_ERROR_KEY: str = "settings-server-error"
+pub const SETTINGS_SERVER_PRECEDENCE_KEY: str = "settings-server-precedence"
+pub const SETTINGS_PREFERENCES_WARNING_KEY: str = "settings-preferences-warning"
+pub const SETTINGS_PREFERENCES_ERROR_KEY: str = "settings-preferences-error"
+pub const SETTINGS_PREFERENCES_RETRY_KEY: str = "settings-preferences-retry"
+
+pub const SETTINGS_SERVER_PRECEDENCE_COPY: str = "Server precedence: --server, then ANVIL_SERVER_URL, then saved preference, then http://127.0.0.1:3001. CLI or environment overrides apply to this run without overwriting the saved preference."
+
+pub fn text_scale_option_key(percent: u64) -> str {
+    "settings-scale-option-${percent}"
+}
+
+pub fn theme_option_key(theme: ThemePreference) -> str {
+    match theme {
+        .Light => SETTINGS_THEME_LIGHT_KEY.clone()
+        .Dark => SETTINGS_THEME_DARK_KEY.clone()
+    }
+}
+
+pub fn switcher_option_key(thread_id: str) -> str {
+    "switcher-option-${thread_id}"
+}
+
+pub fn switcher_option_title_key(thread_id: str) -> str {
+    "switcher-option-${thread_id}-title"
+}
+
+pub fn switcher_option_id_key(thread_id: str) -> str {
+    "switcher-option-${thread_id}-id"
+}
+
+pub fn switcher_option_selected_key(thread_id: str) -> str {
+    "switcher-option-${thread_id}-selected"
+}
+
+pub struct SwitcherThread {
+    pub id: str
+    pub title: str
+}
+
+pub struct QuickSwitcher {
+    pub open: bool = false
+    pub query: str = ""
+    pub selected_thread_id: Option<str> = .None
+    pub return_focus: Option<str> = .None
+    pub session: u64 = 0
+}
+
+pub struct LiveTurn {
+    pub thread_id: str
+    pub turn_id: str
+}
+
+@derive(Copy, Eq)
+pub struct LiveWork {
+    pub pending_live_turn: bool = false
+    pub running_live_turn: bool = false
+    pub active_stream: bool = false
+    pub pending_request: bool = false
+    pub running_comparison: bool = false
+    pub pending_write: bool = false
+    pub pending_interrupt: bool = false
+    pub uploading_attachment: bool = false
+}
+
+pub struct ServerSwitch {
+    pub previous: str
+    pub next: str
+    pub generation: u64
+}
+
+pub struct State {
+    pub preferences: Preferences
+    pub preferences_load_warning: Option<str>
+    pub prefs_store: PreferencesStore
+    pub active_server: str
+    pub server_source: ServerSource
+    pub server_generation: u64
+    pub server_url_input: str
+    pub server_switch_error: Option<str>
+    pub pending_server_switch: Option<ServerSwitch>
+    pub settings_open: bool
+    pub switcher: QuickSwitcher
+    pub focus: FocusState
+    pub shortcuts: ShortcutRegistry
+    pub platform: Platform
+    pub composing: bool
+    pub text_focus: bool
+    pub sidebar_open: bool
+    pub navigation_seq: u64
+    pub new_chat_seq: u64
+    pub threads: Vec<SwitcherThread>
+    pub removed_thread_ids: Vec<str>
+    pub selected_thread_id: Option<str>
+    pub selected_snapshot_title: Option<str>
+    pub selected_project_id: Option<str>
+    pub live_turns: Vec<LiveTurn>
+    pub stopping_selected: bool
+    pub health_version: Option<str>
+    pub catalog_default_model: Option<str>
+    pub projects_count: u64
+    pub scoped_drafts: Map<str, str>
+    pub live_work: LiveWork
+    pub last_closed_overlay: Option<str>
+}
+
+pub fn initial() -> State {
+    let defaults = Preferences.defaults()
+    let server = anvil.contracts.default_server_url()
+    State {
+        preferences: defaults
+        preferences_load_warning: .None
+        prefs_store: PreferencesStore.new()
+        active_server: server.clone()
+        server_source: .Default
+        server_generation: 1u64
+        server_url_input: server
+        server_switch_error: .None
+        pending_server_switch: .None
+        settings_open: false
+        switcher: QuickSwitcher {}
+        focus: FocusState {}
+        shortcuts: default_shortcuts()
+        platform: .Windows
+        composing: false
+        text_focus: false
+        sidebar_open: true
+        navigation_seq: 0u64
+        new_chat_seq: 0u64
+        threads: []
+        removed_thread_ids: []
+        selected_thread_id: .None
+        selected_snapshot_title: .None
+        selected_project_id: .None
+        live_turns: []
+        stopping_selected: false
+        health_version: .None
+        catalog_default_model: .None
+        projects_count: 0u64
+        scoped_drafts: Map.new()
+        live_work: LiveWork {}
+        last_closed_overlay: .None
+    }
+}
+
+pub fn from_load(loaded: PreferencesLoad, resolved: ResolvedServer, attach: bool) -> State {
+    let s = initial()
+    s.preferences = loaded.preferences.clone()
+    s.preferences_load_warning = loaded.warning.clone()
+    s.active_server = resolved.origin.clone()
+    s.server_source = resolved.source
+    s.server_url_input = resolved.origin.clone()
+    s.prefs_store = PreferencesStore.new()
+    if attach {
+        s.prefs_store.attach(loaded.preferences.clone())
+    }
+    s
+}
+
+pub fn apply_loaded(mut s: State, loaded: PreferencesLoad, resolved: ResolvedServer) {
+    s.preferences = loaded.preferences.clone()
+    s.preferences_load_warning = loaded.warning.clone()
+    s.active_server = resolved.origin.clone()
+    s.server_source = resolved.source
+    s.server_url_input = resolved.origin.clone()
+    s.server_switch_error = .None
+    s.prefs_store.attach(loaded.preferences.clone())
+}
+
+pub fn attach_store(mut s: State) {
+    let baseline = s.preferences.clone()
+    s.prefs_store.attach(baseline)
+}
+
+pub fn note_focus(mut s: State, key: str) {
+    s.focus.note(key)
+}
+
+pub fn set_platform(mut s: State, platform: Platform) {
+    s.platform = platform
+}
+
+pub fn set_composing(mut s: State, composing: bool) {
+    s.composing = composing
+}
+
+pub fn set_threads(mut s: State, threads: Vec<SwitcherThread>) {
+    s.threads = threads.clone()
+}
+
+pub fn set_threads_from_summaries(mut s: State, summaries: Vec<anvil.contracts.ThreadSummary>) {
+    let out: Vec<SwitcherThread> = []
+    for t in summaries {
+        out.push(SwitcherThread { id: t.id.clone(), title: t.title.clone() })
+    }
+    s.threads = out
+}
+
+pub fn remove_thread(mut s: State, thread_id: str) {
+    s.removed_thread_ids.push(thread_id.clone())
+    if s.selected_thread_id is .Some(selected) && selected == thread_id {
+        s.selected_thread_id = .None
+        s.selected_snapshot_title = .None
+    }
+}
+
+pub fn set_live_work(mut s: State, work: LiveWork) {
+    s.live_work = work
+}
+
+pub fn set_live_turns(mut s: State, turns: Vec<LiveTurn>) {
+    s.live_turns = turns.clone()
+}
+
+pub fn select_thread(mut s: State, thread_id: str) {
+    if thread_id.trim().len() == 0u64 {
+        return
+    }
+    s.selected_thread_id = .Some(thread_id.clone())
+    s.stopping_selected = false
+}
+
+pub fn stop_target_for_selected(s: State) -> Option<LiveTurn> {
+    if s.selected_thread_id is .Some(selected) {
+        for t in s.live_turns {
+            if t.thread_id == selected {
+                return .Some(LiveTurn { thread_id: t.thread_id.clone(), turn_id: t.turn_id.clone() })
+            }
+        }
+    }
+    .None
+}
+
+pub fn request_stop_selected(mut s: State) -> Option<anvil.contracts.Effect> {
+    if s.stopping_selected {
+        return .None
+    }
+    match stop_target_for_selected(s) {
+        .Some(target) => {
+            s.stopping_selected = true
+            .Some(anvil.contracts.Effect.Route(anvil.contracts.Intent.Stop(target.turn_id.clone())))
+        }
+        .None => .None
+    }
+}
+
+pub fn draft_scope_key(server: str, thread_id: Option<str>) -> str {
+    match thread_id {
+        .Some(id) => "${server}|thread:${id}"
+        .None => "${server}|new"
+    }
+}
+
+pub fn current_draft(s: State) -> str {
+    let key = draft_scope_key(s.active_server.clone(), s.selected_thread_id.clone())
+    match s.scoped_drafts.get_view(key) {
+        .Some(v) => v.to_owned()
+        .None => "".clone()
+    }
+}
+
+pub fn scoped_draft(s: State, key: str) -> Option<str> {
+    match s.scoped_drafts.get_view(key) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+pub fn set_current_draft(mut s: State, text: str) {
+    let key = draft_scope_key(s.active_server.clone(), s.selected_thread_id.clone())
+    s.scoped_drafts.insert(key, text.clone())
+}
+
+pub fn current_scope(s: State) -> anvil.contracts.Scope {
+    anvil.contracts.Scope { server: s.active_server.clone(), generation: s.server_generation, thread_id: s.selected_thread_id.clone() }
+}
+
+pub fn is_current_scope(s: State, scope: anvil.contracts.Scope) -> bool {
+    scope.server == s.active_server && scope.generation == s.server_generation
+}
+
+priv fn clear_server_caches(mut s: State) {
+    s.selected_thread_id = .None
+    s.selected_snapshot_title = .None
+    s.selected_project_id = .None
+    s.threads = []
+    s.health_version = .None
+    s.catalog_default_model = .None
+    s.projects_count = 0u64
+    s.live_turns = []
+    s.stopping_selected = false
+}
+
+// ---------------------------------------------------------------------------
+// Preferences mutations
+// ---------------------------------------------------------------------------
+
+priv fn persist_preferences(mut s: State, force: bool) {
+    if !s.prefs_store.attached {
+        return
+    }
+    let desired = s.preferences.clone()
+    if force {
+        let _ = s.prefs_store.queue_save_force(desired)
+    } else {
+        let _ = s.prefs_store.queue_save(desired)
+    }
+}
+
+pub fn set_theme_preference(mut s: State, theme: ThemePreference) -> bool {
+    if s.preferences.theme == theme {
+        return false
+    }
+    s.preferences.theme = theme
+    persist_preferences(mut s, false)
+    true
+}
+
+pub fn toggle_theme_preference(mut s: State) -> bool {
+    if s.preferences.theme == .Dark {
+        set_theme_preference(mut s, .Light)
+    } else {
+        set_theme_preference(mut s, .Dark)
+    }
+}
+
+pub fn set_text_scale_percent(mut s: State, percent: u64) -> bool {
+    if percent < MIN_TEXT_SCALE_PERCENT || percent > MAX_TEXT_SCALE_PERCENT {
+        return false
+    }
+    if s.preferences.text_scale_percent == percent {
+        return false
+    }
+    s.preferences.text_scale_percent = percent
+    persist_preferences(mut s, false)
+    true
+}
+
+pub fn reset_appearance_preferences(mut s: State) -> bool {
+    let changed = s.preferences.theme != .Light || s.preferences.text_scale_percent != DEFAULT_TEXT_SCALE_PERCENT
+    s.preferences.theme = .Light
+    s.preferences.text_scale_percent = DEFAULT_TEXT_SCALE_PERCENT
+    // Explicit reset always persists so a corrupt baseline is rewritten.
+    persist_preferences(mut s, true)
+    changed || s.prefs_store.attached
+}
+
+pub fn retry_preferences_save(mut s: State) -> bool {
+    if !s.prefs_store.attached {
+        return false
+    }
+    persist_preferences(mut s, true)
+    true
+}
+
+pub fn apply_preferences_ack(mut s: State, ack: PreferencesAck) -> bool {
+    let was_ok = ack.result is .Ok(_)
+    let changed = s.prefs_store.apply_ack(ack)
+    if was_ok && s.prefs_store.latest_revision == s.prefs_store.acked_revision && s.prefs_store.last_error is .None {
+        s.preferences_load_warning = .None
+    }
+    changed
+}
+
+pub fn preferences_save_error(s: State) -> Option<str> {
+    s.prefs_store.last_error()
+}
+
+pub fn preferences_warning(s: State) -> Option<str> {
+    s.preferences_load_warning.clone()
+}
+
+pub fn take_pending_save(mut s: State) -> Option<PendingSave> {
+    s.prefs_store.take_pending_save()
+}
+
+// ---------------------------------------------------------------------------
+// Server selection
+// ---------------------------------------------------------------------------
+
+pub fn server_switch_blocked_reason(s: State) -> Option<str> {
+    if s.live_work.running_comparison {
+        return .Some("Wait for the comparison to finish before switching servers.".clone())
+    }
+    let lw = s.live_work
+    if lw.pending_live_turn || lw.running_live_turn || lw.active_stream || lw.pending_request ||
+        lw.pending_write || lw.pending_interrupt || lw.uploading_attachment {
+        return .Some("Wait for the current turn, stream, approval, interrupt, upload, or pending request to finish before switching servers.".clone())
+    }
+    .None
+}
+
+pub fn set_live_work_flags(mut s: State, flags: str) {
+    let work = LiveWork {}
+    for raw in flags.split(",") {
+        let name = raw.trim()
+        if name == "pending-turn" || name == "pending_live_turn" { work.pending_live_turn = true }
+        else if name == "running-turn" || name == "running_live_turn" { work.running_live_turn = true }
+        else if name == "stream" || name == "active_stream" { work.active_stream = true }
+        else if name == "request" || name == "pending_request" { work.pending_request = true }
+        else if name == "comparison" || name == "running_comparison" { work.running_comparison = true }
+        else if name == "write" || name == "pending_write" { work.pending_write = true }
+        else if name == "interrupt" || name == "pending_interrupt" { work.pending_interrupt = true }
+        else if name == "upload" || name == "uploading_attachment" { work.uploading_attachment = true }
+    }
+    s.live_work = work
+}
+
+pub fn switch_server(mut s: State, raw_url: str) -> bool {
+    if server_switch_blocked_reason(s) is .Some(reason) {
+        s.server_switch_error = .Some(reason)
+        return false
+    }
+    match validate_server_origin(raw_url) {
+        .Err(error) => {
+            s.server_switch_error = .Some(error.message)
+            false
+        }
+        .Ok(origin) => {
+            let previous = s.active_server.clone()
+            clear_server_caches(mut s)
+            s.active_server = origin.clone()
+            s.server_generation += 1u64
+            s.server_source = .SavedPreference
+            s.preferences.server_url = .Some(origin.clone())
+            s.server_url_input = origin.clone()
+            s.server_switch_error = .None
+            s.pending_server_switch = .Some(ServerSwitch { previous: previous, next: origin, generation: s.server_generation })
+            persist_preferences(mut s, true)
+            true
+        }
+    }
+}
+
+pub fn reset_server_preference(mut s: State) -> bool {
+    if server_switch_blocked_reason(s) is .Some(reason) {
+        s.server_switch_error = .Some(reason)
+        return false
+    }
+    let target = anvil.contracts.default_server_url()
+    let previous = s.active_server.clone()
+    clear_server_caches(mut s)
+    s.active_server = target.clone()
+    s.server_generation += 1u64
+    s.server_source = .Default
+    s.preferences.server_url = .None
+    s.server_url_input = target.clone()
+    s.server_switch_error = .None
+    s.pending_server_switch = .Some(ServerSwitch { previous: previous, next: target, generation: s.server_generation })
+    persist_preferences(mut s, true)
+    true
+}
+
+pub fn take_server_switch(mut s: State) -> Option<ServerSwitch> {
+    let out = s.pending_server_switch.clone()
+    s.pending_server_switch = .None
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Focus, settings and escape routing
+// ---------------------------------------------------------------------------
+
+pub fn open_settings(mut s: State) -> Vec<anvil.contracts.Effect> {
+    if s.settings_open {
+        s.focus.current = .Some(FOCUS_SETTINGS_FIRST.clone())
+        return [anvil.contracts.Effect.Focus(FOCUS_SETTINGS_FIRST)]
+    }
+    s.settings_open = true
+    let _ = push_overlay(mut s.focus, OVERLAY_SETTINGS, .Some(FOCUS_SETTINGS_FIRST.clone()))
+    [anvil.contracts.Effect.Focus(FOCUS_SETTINGS_FIRST)]
+}
+
+pub fn close_settings(mut s: State) -> Vec<anvil.contracts.Effect> {
+    if !s.settings_open {
+        return []
+    }
+    s.settings_open = false
+    s.last_closed_overlay = .Some(OVERLAY_SETTINGS.clone())
+    let restore = close_overlay(mut s.focus, OVERLAY_SETTINGS)
+    match restore {
+        .Some(r) => [anvil.contracts.Effect.Focus(r.target)]
+        .None => [anvil.contracts.Effect.Focus(FOCUS_COMPOSER)]
+    }
+}
+
+pub fn take_closed_overlay(mut s: State) -> Option<str> {
+    let out = s.last_closed_overlay.clone()
+    s.last_closed_overlay = .None
+    out
+}
+
+pub fn perform_new_chat(mut s: State) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if s.switcher.open {
+        let closed = dismiss_quick_switcher(mut s)
+        for e in closed { effects.push(e.clone()) }
+    }
+    s.selected_thread_id = .None
+    s.selected_snapshot_title = .None
+    s.stopping_selected = false
+    s.navigation_seq += 1u64
+    s.new_chat_seq += 1u64
+    effects
+}
+
+pub fn perform_shortcut_action(mut s: State, action: ShortcutAction) -> Vec<anvil.contracts.Effect> {
+    match action {
+        .NewChat => perform_new_chat(mut s)
+        .ToggleSidebar => {
+            s.sidebar_open = !s.sidebar_open
+            []
+        }
+        .QuickSwitcher => open_quick_switcher(mut s)
+    }
+}
+
+// Routes plain Escape to the topmost overlay first and then to an eligible stop.
+pub fn escape_priority(mut s: State) -> Vec<anvil.contracts.Effect> {
+    if s.focus.overlays.len() > 0u64 {
+        let restore = pop_top_overlay(mut s.focus)
+        match restore {
+            .Some(r) => {
+                s.last_closed_overlay = .Some(r.closed.clone())
+                if r.closed == OVERLAY_SETTINGS {
+                    s.settings_open = false
+                }
+                if r.closed == OVERLAY_SWITCHER {
+                    s.switcher.open = false
+                    s.switcher.query = ""
+                    s.switcher.selected_thread_id = .None
+                    s.switcher.return_focus = .None
+                }
+                return [anvil.contracts.Effect.Focus(r.target.clone())]
+            }
+            .None => {}
+        }
+    }
+    match request_stop_selected(mut s) {
+        .Some(e) => [e]
+        .None => []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Key dispatch and intent/control routing
+// ---------------------------------------------------------------------------
+
+pub fn handle_key_event(mut s: State, ev: ShortcutEvent, platform: Platform) -> KeyOutcome {
+    if ev.composing {
+        return KeyOutcome { consumed: false, decision: .Ignore, effects: [] }
+    }
+    let decision = resolve_shortcut(s.shortcuts, ev, platform)
+    match decision {
+        .Act { action } => {
+            let effects = perform_shortcut_action(mut s, action)
+            KeyOutcome { consumed: true, decision: decision, effects: effects }
+        }
+        .ConsumeNoAction => KeyOutcome { consumed: true, decision: decision, effects: [] }
+        .Ignore => {
+            if s.switcher.open && remote_mods_empty(ev.mods) {
+                match ev.key {
+                    ShortcutKey.Up => {
+                        let _ = switcher_move_selection(mut s, -1)
+                        return KeyOutcome { consumed: true, decision: .Ignore, effects: [] }
+                    }
+                    ShortcutKey.Down => {
+                        let _ = switcher_move_selection(mut s, 1)
+                        return KeyOutcome { consumed: true, decision: .Ignore, effects: [] }
+                    }
+                    ShortcutKey.Enter => {
+                        if ev.repeat {
+                            return KeyOutcome { consumed: true, decision: .Ignore, effects: [] }
+                        }
+                        let effects = switcher_select_current(mut s)
+                        return KeyOutcome { consumed: true, decision: .Ignore, effects: effects }
+                    }
+                    ShortcutKey.Escape => {
+                        if ev.repeat {
+                            return KeyOutcome { consumed: true, decision: .Ignore, effects: [] }
+                        }
+                        let effects = dismiss_quick_switcher(mut s)
+                        return KeyOutcome { consumed: true, decision: .Ignore, effects: effects }
+                    }
+                    _ => {}
+                }
+            }
+            if ev.key == ShortcutKey.Escape && remote_mods_empty(ev.mods) {
+                if ev.repeat {
+                    return KeyOutcome { consumed: true, decision: .Ignore, effects: [] }
+                }
+                let effects = escape_priority(mut s)
+                let consumed = effects.len() > 0u64
+                return KeyOutcome { consumed: consumed, decision: .Ignore, effects: effects }
+            }
+            KeyOutcome { consumed: false, decision: .Ignore, effects: [] }
+        }
+    }
+}
+
+priv fn parse_platform(value: str) -> Platform {
+    let v = std.text.lower(value.trim())
+    if v == "mac" || v == "macos" { .Mac } else if v == "linux" { .Linux } else { .Windows }
+}
+
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    match intent {
+        .Activate { owner, control, value } => {
+            if owner != .Preferences {
+                return []
+            }
+            handle_control(mut s, control, value)
+        }
+        .Navigate(panel) => {
+            if panel == .Preferences { open_settings(mut s) } else { [] }
+        }
+        .SelectThread(id) => {
+            select_thread(mut s, id)
+            []
+        }
+        .Submit(_) | .Steer(_) | .Tick(_) => []
+        .Stop(turn_id) => {
+            if stop_target_for_selected(s) is .Some(target) && target.turn_id == turn_id {
+                s.stopping_selected = true
+            }
+            []
+        }
+    }
+}
+
+priv fn composition_blocks(control: str) -> bool {
+    control == CONTROL_SHORTCUT_NEW_CHAT || control == CONTROL_SHORTCUT_TOGGLE_SIDEBAR ||
+        control == CONTROL_SHORTCUT_QUICK_SWITCHER || control == CONTROL_KEY_ESCAPE ||
+        control == CONTROL_SWITCHER_UP || control == CONTROL_SWITCHER_DOWN ||
+        control == CONTROL_SWITCHER_SELECT || control == CONTROL_SWITCHER_DISMISS ||
+        control == CONTROL_SWITCHER_PICK
+}
+
+priv fn handle_control(mut s: State, control: str, value: str) -> Vec<anvil.contracts.Effect> {
+    if s.composing && composition_blocks(control) {
+        return []
+    }
+    if control == CONTROL_FOCUS {
+        note_focus(mut s, value)
+        []
+    } else if control == CONTROL_COMPOSING {
+        s.composing = value == "true" || value == "1"
+        []
+    } else if control == CONTROL_PLATFORM {
+        s.platform = parse_platform(value)
+        []
+    } else if control == CONTROL_SHORTCUT_NEW_CHAT {
+        perform_new_chat(mut s)
+    } else if control == CONTROL_SHORTCUT_TOGGLE_SIDEBAR {
+        s.sidebar_open = !s.sidebar_open
+        []
+    } else if control == CONTROL_SHORTCUT_QUICK_SWITCHER {
+        open_quick_switcher(mut s)
+    } else if control == CONTROL_KEY_ESCAPE {
+        if s.switcher.open {
+            dismiss_quick_switcher(mut s)
+        } else {
+            escape_priority(mut s)
+        }
+    } else if control == CONTROL_OPEN_SETTINGS {
+        open_settings(mut s)
+    } else if control == CONTROL_CLOSE_SETTINGS {
+        close_settings(mut s)
+    } else if control == CONTROL_SWITCHER_QUERY {
+        s.switcher.query = value.clone()
+        switcher_query_changed(mut s)
+        []
+    } else if control == CONTROL_SWITCHER_UP {
+        let _ = switcher_move_selection(mut s, -1)
+        []
+    } else if control == CONTROL_SWITCHER_DOWN {
+        let _ = switcher_move_selection(mut s, 1)
+        []
+    } else if control == CONTROL_SWITCHER_SELECT {
+        switcher_select_current(mut s)
+    } else if control == CONTROL_SWITCHER_DISMISS {
+        dismiss_quick_switcher(mut s)
+    } else if control == CONTROL_SWITCHER_PICK {
+        select_switcher_thread(mut s, value)
+    } else if control == CONTROL_THEME_TOGGLE {
+        let _ = toggle_theme_preference(mut s)
+        []
+    } else if control == CONTROL_THEME_LIGHT {
+        let _ = set_theme_preference(mut s, .Light)
+        []
+    } else if control == CONTROL_THEME_DARK {
+        let _ = set_theme_preference(mut s, .Dark)
+        []
+    } else if control == CONTROL_TEXT_SCALE {
+        let raw = value.trim()
+        if raw.len() > 0u64 {
+            match parse_u64_optional(raw) {
+                .Some(percent) => { let _ = set_text_scale_percent(mut s, percent) }
+                .None => {}
+            }
+        }
+        []
+    } else if control == CONTROL_APPEARANCE_RESET {
+        let _ = reset_appearance_preferences(mut s)
+        []
+    } else if control == CONTROL_SERVER_INPUT {
+        s.server_url_input = value.clone()
+        []
+    } else if control == CONTROL_SERVER_SWITCH {
+        let input = s.server_url_input.clone()
+        let _ = switch_server(mut s, input)
+        []
+    } else if control == CONTROL_SERVER_RESET {
+        let _ = reset_server_preference(mut s)
+        []
+    } else if control == CONTROL_PREFERENCES_RETRY {
+        let _ = retry_preferences_save(mut s)
+        []
+    } else if control == CONTROL_LIVE_WORK {
+        set_live_work_flags(mut s, value)
+        []
+    } else if control == CONTROL_NOOP {
+        []
+    } else {
+        []
+    }
+}
+
+priv fn parse_u64_optional(text: str) -> Option<u64> {
+    let ok = true
+    let value = try {
+        let n = std.num.parse_u64(text)?
+        n
+    } catch {
+        std.Malformed { .. } => { ok = false; 0u64 }
+        std.Overflow {} => { ok = false; 0u64 }
+    }
+    if ok { .Some(value) } else { .None }
+}
+
+priv fn safe_failure_message(fault: anvil.contracts.Fault) -> str {
+    let trimmed = fault.message.trim()
+    if trimmed.len() > 0u64 {
+        trimmed.clone()
+    } else {
+        "unknown filesystem error".clone()
+    }
+}
+
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let operation = msg.key.operation.clone()
+    if operation == PREFERENCES_SAVE_OPERATION || operation.starts_with("preferences.") {
+        if msg.owner != .Preferences {
+            return []
+        }
+        let revision = msg.key.request_id
+        let result: Result<(), str> = match msg.reply {
+            .Flag(ok) => {
+                if ok {
+                    .Ok(())
+                } else {
+                    .Err("Could not save settings; changes remain applied in memory.".clone())
+                }
+            }
+            .Failed(fault) => .Err(safe_failure_message(fault))
+            _ => return []
+        }
+        let _ = apply_preferences_ack(mut s, PreferencesAck { revision: revision, result: result })
+        return []
+    }
+    if !is_current_scope(s, msg.key.scope.clone()) {
+        return []
+    }
+    match msg.reply {
+        .Health(health) => { s.health_version = .Some(health.version.clone()) }
+        .Models(catalog) => { s.catalog_default_model = .Some(catalog.default_model_id.clone()) }
+        .Projects(response) => { s.projects_count = response.projects.len() }
+        .Threads(response) => {
+            let out: Vec<SwitcherThread> = []
+            for t in response.threads {
+                out.push(SwitcherThread { id: t.id.clone(), title: t.title.clone() })
+            }
+            s.threads = out
+        }
+        _ => {}
+    }
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic zero-network scene examples for lead scene registry
+// ---------------------------------------------------------------------------
+
+pub fn scene_settings(dark: bool) -> State {
+    let s = initial()
+    s.preferences.theme = if dark { .Dark } else { .Light }
+    s.preferences.text_scale_percent = DEFAULT_TEXT_SCALE_PERCENT
+    let default_origin = anvil.contracts.default_server_url()
+    s.preferences.server_url = .Some(default_origin.clone())
+    s.server_source = .SavedPreference
+    s.server_url_input = default_origin
+    let baseline = s.preferences.clone()
+    s.prefs_store.attach(baseline)
+    s.settings_open = true
+    let _ = push_overlay(mut s.focus, OVERLAY_SETTINGS, .Some(FOCUS_SETTINGS_FIRST.clone()))
+    s.focus.current = .Some(FOCUS_SETTINGS_FIRST.clone())
+    s
+}
+
+pub fn scene_switcher() -> State {
+    let s = initial()
+    s.threads = [
+        SwitcherThread { id: "thread-switcher-bun-1", title: "Bun test runner upgrade notes" }
+        SwitcherThread { id: "thread-switcher-bun-2", title: "Bun test runner upgrade notes" }
+        SwitcherThread { id: "thread-switcher-bun-3", title: "Bun failure triage" }
+        SwitcherThread { id: "thread-switcher-other", title: "SQLite WAL checklist" }
+    ]
+    s.selected_project_id = .Some("project-1")
+    s.selected_thread_id = .Some("thread-switcher-bun-2")
+    s.selected_snapshot_title = .Some("Bun test runner upgrade notes")
+    s.focus.current = .Some(FOCUS_COMPOSER.clone())
+    let _ = open_quick_switcher(mut s)
+    s.switcher.query = "bun"
+    switcher_query_changed(mut s)
+    s.switcher.selected_thread_id = .Some("thread-switcher-bun-2")
+    s
+}

@@ -1,0 +1,706 @@
+namespace anvil.preferences
+
+// Lane-owned preferences model, validation, codec, persistence state machine,
+// and startup precedence. Pure state transitions never perform file or network
+// I/O; the lead runs `load_preferences_file` / `save_preferences_file` off the
+// UI thread and feeds acknowledgements back through `receive`.
+
+pub const PREFERENCES_DIR_ID: str = "anvil-blood"
+pub const PREFERENCES_FILE_NAME: str = "preferences.v1"
+pub const MAX_PREFERENCES_FILE_BYTES: u64 = 65_536
+pub const PREFERENCES_SCHEMA_VERSION: u64 = 1
+pub const DEFAULT_TEXT_SCALE_PERCENT: u64 = 100
+pub const MIN_TEXT_SCALE_PERCENT: u64 = 80
+pub const MAX_TEXT_SCALE_PERCENT: u64 = 120
+pub const TEXT_SCALE_PRESETS: [u64; 3] = [80, 100, 120]
+pub const PREFERENCES_HEADER: str = "ANVIL-PREFERENCES-V1"
+pub const PREFERENCES_SAVE_OPERATION: str = "preferences.save"
+
+pub const WARNING_UNREADABLE: str = "Saved settings could not be read; defaults are in use."
+pub const WARNING_CORRUPT: str = "Saved settings were corrupt; defaults are in use."
+pub const WARNING_UNSUPPORTED: str = "Saved settings were unreadable or from an unsupported version; defaults are in use."
+pub const WARNING_MISSING_VERSION: str = "Saved settings are missing a schema version; defaults are in use."
+pub const WARNING_TOO_LARGE: str = "Saved settings file is too large; defaults are in use."
+
+@derive(Copy, Eq)
+pub enum ThemePreference {
+    Light
+    Dark
+}
+
+pub fn ThemePreference.wire_value(t: ThemePreference) -> str {
+    match t {
+        .Light => "light"
+        .Dark => "dark"
+    }
+}
+
+pub fn ThemePreference.label(t: ThemePreference) -> str {
+    match t {
+        .Light => "Light"
+        .Dark => "Dark"
+    }
+}
+
+pub fn ThemePreference.is_dark(t: ThemePreference) -> bool {
+    t == .Dark
+}
+
+@derive(Eq)
+pub struct Preferences {
+    pub theme: ThemePreference = .Light
+    pub text_scale_percent: u64 = DEFAULT_TEXT_SCALE_PERCENT
+    pub server_url: Option<str> = .None
+}
+
+pub fn Preferences.defaults() -> Preferences {
+    Preferences { theme: .Light, text_scale_percent: DEFAULT_TEXT_SCALE_PERCENT, server_url: .None }
+}
+
+pub fn Preferences.text_scale(p: Preferences) -> f32 {
+    let percent = if p.text_scale_percent < MIN_TEXT_SCALE_PERCENT {
+        MIN_TEXT_SCALE_PERCENT
+    } else if p.text_scale_percent > MAX_TEXT_SCALE_PERCENT {
+        MAX_TEXT_SCALE_PERCENT
+    } else {
+        p.text_scale_percent
+    }
+    percent.to_f32() / 100.0
+}
+
+@derive(Eq)
+pub struct PreferencesLoad {
+    pub preferences: Preferences
+    pub warning: Option<str>
+}
+
+pub fn PreferencesLoad.defaults() -> PreferencesLoad {
+    PreferencesLoad { preferences: Preferences.defaults(), warning: .None }
+}
+
+pub fn PreferencesLoad.with_warning(message: str) -> PreferencesLoad {
+    PreferencesLoad { preferences: Preferences.defaults(), warning: .Some(message.clone()) }
+}
+
+pub fn validate_preferences(p: Preferences) -> PreferencesLoad {
+    let out = Preferences { theme: p.theme, text_scale_percent: p.text_scale_percent, server_url: .None }
+    let warnings: str = ""
+    if out.text_scale_percent < MIN_TEXT_SCALE_PERCENT || out.text_scale_percent > MAX_TEXT_SCALE_PERCENT {
+        out.text_scale_percent = DEFAULT_TEXT_SCALE_PERCENT
+        warnings.push("Saved text scale was out of range; the default 100% scale is in use.")
+    }
+    if p.server_url is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() > 0u64 {
+            match validate_server_origin(trimmed) {
+                .Ok(origin) => { out.server_url = .Some(origin) }
+                .Err(_) => {
+                    out.server_url = .None
+                    if warnings.len() > 0u64 { warnings.push(" ") }
+                    warnings.push("Saved server preference was invalid and was ignored.")
+                }
+            }
+        }
+    }
+    PreferencesLoad {
+        preferences: out
+        warning: if warnings.len() > 0u64 { .Some(warnings) } else { .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server URL validation and startup precedence
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ServerUrlProblem {
+    Empty
+    Scheme
+    Credentials
+    Shape
+    Host
+    Port
+}
+
+@derive(Eq)
+pub struct ServerUrlError {
+    pub problem: ServerUrlProblem
+    pub message: str
+}
+
+pub fn server_url_problem(error: ServerUrlError) -> ServerUrlProblem {
+    error.problem
+}
+
+priv fn server_error(problem: ServerUrlProblem, message: str) -> ServerUrlError {
+    ServerUrlError { problem: problem, message: message.clone() }
+}
+
+pub fn validate_server_origin(raw: str) -> Result<str, ServerUrlError> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 {
+        return .Err(server_error(.Empty, "Enter a server URL."))
+    }
+    if !trimmed.starts_with("http://") {
+        return .Err(server_error(.Scheme, "Invalid server URL: use an http:// loopback address with an explicit port."))
+    }
+    let rest = trimmed["http://".len()..]
+    let cut = authority_end(rest)
+    let authority = rest[0..cut]
+    let tail = rest[cut..]
+    if authority.contains("@") {
+        return .Err(server_error(.Credentials, "Invalid server URL: credentials are not allowed in a server address."))
+    }
+    if tail.len() > 0u64 {
+        if tail == "/" {
+            // A single trailing slash is normalized away.
+        } else {
+            return .Err(server_error(.Shape, "Invalid server URL: the address must not include a path, query, or fragment."))
+        }
+    }
+    if authority.len() == 0u64 {
+        return .Err(server_error(.Shape, "Invalid server URL: include a loopback host and an explicit port."))
+    }
+
+    let host: str = ""
+    let port_text: str = ""
+    if authority.starts_with("[") {
+        let close = find_byte(authority, ']')
+        if close is .None {
+            return .Err(server_error(.Host, "Invalid server URL: only loopback hosts 127.0.0.1, localhost, and [::1] are allowed."))
+        }
+        let close_at = close ?? 0u64
+        let host_text = authority[1..close_at]
+        if host_text != "::1" {
+            return .Err(server_error(.Host, "Invalid server URL: only loopback hosts 127.0.0.1, localhost, and [::1] are allowed."))
+        }
+        host = "[::1]"
+        let after = authority[close_at + 1u64..]
+        if !after.starts_with(":") {
+            return .Err(server_error(.Port, "Invalid server URL: include an explicit port between 1 and 65535."))
+        }
+        port_text = after[1..].clone()
+    } else {
+        let colon = find_byte(authority, ':')
+        if colon is .None {
+            return .Err(server_error(.Port, "Invalid server URL: include an explicit port between 1 and 65535."))
+        }
+        let colon_at = colon ?? 0u64
+        let host_raw = authority[0..colon_at]
+        port_text = authority[colon_at + 1u64..].clone()
+        if host_raw != "127.0.0.1" && std.text.lower(host_raw) != "localhost" {
+            return .Err(server_error(.Host, "Invalid server URL: only loopback hosts 127.0.0.1, localhost, and [::1] are allowed."))
+        }
+        if host_raw == "127.0.0.1" {
+            host = "127.0.0.1"
+        } else {
+            host = "localhost"
+        }
+    }
+
+    if port_text.len() == 0u64 || port_text.len() > 5u64 {
+        return .Err(server_error(.Port, "Invalid server URL: include an explicit port between 1 and 65535."))
+    }
+    for i in 0..port_text.len() {
+        let b = port_text.byte(i)
+        if b < '0' || b > '9' {
+            return .Err(server_error(.Port, "Invalid server URL: include an explicit port between 1 and 65535."))
+        }
+    }
+    let port = parse_u64_opt(port_text) ?? 0u64
+    if port < 1u64 || port > 65535u64 {
+        return .Err(server_error(.Port, "Invalid server URL: include an explicit port between 1 and 65535."))
+    }
+    .Ok("http://${host}:${port}")
+}
+
+priv fn authority_end(rest: str) -> u64 {
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            return i
+        }
+    }
+    rest.len()
+}
+
+priv fn find_byte(s: str, wanted: u8) -> Option<u64> {
+    for i in 0..s.len() {
+        if s.byte(i) == wanted {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum ServerSource {
+    Cli
+    Environment
+    SavedPreference
+    Default
+}
+
+pub fn ServerSource.label(s: ServerSource) -> str {
+    match s {
+        .Cli => "cli"
+        .Environment => "environment"
+        .SavedPreference => "saved_preference"
+        .Default => "default"
+    }
+}
+
+@derive(Eq)
+pub struct ResolvedServer {
+    pub origin: str
+    pub source: ServerSource
+}
+
+pub fn resolve_startup_server(
+    cli_server: Option<str>,
+    env_server: Option<str>,
+    saved_preference: Option<str>,
+) -> Result<ResolvedServer, ServerUrlError> {
+    if cli_server is .Some(raw) {
+        return match validate_server_origin(raw) {
+            .Ok(origin) => .Ok(ResolvedServer { origin: origin, source: .Cli })
+            .Err(e) => .Err(e)
+        }
+    }
+    if env_server is .Some(raw) {
+        return match validate_server_origin(raw) {
+            .Ok(origin) => .Ok(ResolvedServer { origin: origin, source: .Environment })
+            .Err(e) => .Err(e)
+        }
+    }
+    if saved_preference is .Some(raw) {
+        return match validate_server_origin(raw) {
+            .Ok(origin) => .Ok(ResolvedServer { origin: origin, source: .SavedPreference })
+            .Err(e) => .Err(e)
+        }
+    }
+    .Ok(ResolvedServer { origin: anvil.contracts.default_server_url(), source: .Default })
+}
+
+// Extracts the last `--server URL` or `--server=URL` value from retained CLI
+// arguments. Unknown flags are ignored here and preserved by the runtime.
+pub fn extract_cli_server(args: Vec<str>) -> Result<Option<str>, ServerUrlError> {
+    let found: Option<str> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--server" {
+            if i + 1u64 >= args.len() {
+                return .Err(server_error(.Shape, "Invalid server URL: --server requires a value."))
+            }
+            found = .Some(args[i + 1u64].clone())
+            i += 2u64
+        } else if arg.starts_with("--server=") {
+            found = .Some(arg["--server=".len()..].clone())
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    .Ok(found)
+}
+
+// ---------------------------------------------------------------------------
+// Versioned line-oriented codec with escaped fields
+// ---------------------------------------------------------------------------
+
+pub fn preferences_path(data_dir: str) -> str {
+    std.path.join(data_dir, PREFERENCES_FILE_NAME)
+}
+
+priv fn escape_field(value: str) -> str {
+    let out: str = ""
+    for c in value.chars() {
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+priv fn unescape_field(raw: str) -> Option<str> {
+    let out: str = ""
+    let at: u64 = 0
+    while at < raw.len() {
+        let d = std.text.decode_char(raw, at)
+        if d.c == '\\' {
+            at += d.len
+            if at >= raw.len() {
+                return .None
+            }
+            let n = std.text.decode_char(raw, at)
+            if n.c == '\\' {
+                out.push("\\")
+            } else if n.c == 'n' {
+                out.push("\n")
+            } else if n.c == 'r' {
+                out.push("\r")
+            } else if n.c == 't' {
+                out.push("\t")
+            } else {
+                return .None
+            }
+            at += n.len
+        } else if d.c == '\t' || d.c == '\r' {
+            return .None
+        } else {
+            out.push_char(d.c)
+            at += d.len
+        }
+    }
+    .Some(out)
+}
+
+pub fn encode_preferences(p: Preferences) -> str {
+    let out: str = ""
+    out.push(PREFERENCES_HEADER)
+    out.push("\nversion\t${PREFERENCES_SCHEMA_VERSION}\n")
+    out.push("theme\t")
+    out.push(p.theme.wire_value())
+    out.push("\ntext_scale\t${p.text_scale_percent}\n")
+    if p.server_url is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() > 0u64 {
+            out.push("server_url\t")
+            out.push(escape_field(trimmed))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn strip_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        line[0..line.len() - 1u64].clone()
+    } else {
+        line.clone()
+    }
+}
+
+pub fn decode_preferences(raw: str) -> PreferencesLoad {
+    let lines = raw.split("\n")
+    if lines.len() == 0u64 {
+        return PreferencesLoad.with_warning(WARNING_UNREADABLE)
+    }
+    let header = strip_cr(lines[0])
+    if header != PREFERENCES_HEADER {
+        return PreferencesLoad.with_warning(WARNING_UNSUPPORTED)
+    }
+
+    let version: Option<u64> = .None
+    let theme_raw: Option<str> = .None
+    let scale_raw: Option<str> = .None
+    let server_raw: Option<str> = .None
+
+    for idx in 1..lines.len() {
+        let line = strip_cr(lines[idx])
+        if line.len() == 0u64 {
+            continue
+        }
+        let parts = line.split("\t")
+        if parts.len() != 2u64 {
+            return PreferencesLoad.with_warning(WARNING_CORRUPT)
+        }
+        let key_raw = parts[0]
+        let value_raw = parts[1]
+        if key_raw.len() == 0u64 {
+            return PreferencesLoad.with_warning(WARNING_CORRUPT)
+        }
+        let key = match unescape_field(key_raw) {
+            .Some(k) => k
+            .None => return PreferencesLoad.with_warning(WARNING_CORRUPT)
+        }
+        if key == "version" || key == "theme" || key == "text_scale" || key == "server_url" {
+            let value = match unescape_field(value_raw) {
+                .Some(v) => v
+                .None => return PreferencesLoad.with_warning(WARNING_CORRUPT)
+            }
+            if key == "version" {
+                if version.is_some() {
+                    return PreferencesLoad.with_warning(WARNING_CORRUPT)
+                }
+                match parse_u64_opt(value.trim()) {
+                    .Some(n) => version = .Some(n)
+                    .None => return PreferencesLoad.with_warning(WARNING_CORRUPT)
+                }
+            } else if key == "theme" {
+                theme_raw = .Some(value)
+            } else if key == "text_scale" {
+                scale_raw = .Some(value)
+            } else {
+                server_raw = .Some(value)
+            }
+        } else {
+            // Unknown future fields are ignored when well-formed.
+            if unescape_field(value_raw) is .None {
+                return PreferencesLoad.with_warning(WARNING_CORRUPT)
+            }
+        }
+    }
+
+    if version is .None {
+        return PreferencesLoad.with_warning(WARNING_MISSING_VERSION)
+    }
+    let version_value = version ?? 0u64
+    if version_value != PREFERENCES_SCHEMA_VERSION {
+        return PreferencesLoad.with_warning("Saved settings use unsupported version ${version_value}; defaults are in use.")
+    }
+
+    let warnings: str = ""
+    let theme: ThemePreference = .Light
+    if theme_raw is .Some(raw_theme) {
+        let t = raw_theme.trim()
+        if t == "light" {
+            theme = .Light
+        } else if t == "dark" {
+            theme = .Dark
+        } else {
+            theme = .Light
+            warnings.push("Saved theme was invalid; using Light.")
+        }
+    }
+    let text_scale: u64 = DEFAULT_TEXT_SCALE_PERCENT
+    if scale_raw is .Some(raw_scale) {
+        match parse_u64_opt(raw_scale.trim()) {
+            .Some(n) => {
+                if n >= MIN_TEXT_SCALE_PERCENT && n <= MAX_TEXT_SCALE_PERCENT {
+                    text_scale = n
+                } else {
+                    if warnings.len() > 0u64 { warnings.push(" ") }
+                    warnings.push("Saved text scale was invalid or out of range; using 100%.")
+                }
+            }
+            .None => {
+                if warnings.len() > 0u64 { warnings.push(" ") }
+                warnings.push("Saved text scale was invalid or out of range; using 100%.")
+            }
+        }
+    }
+    let server_url: Option<str> = .None
+    if server_raw is .Some(raw_server) {
+        let s = raw_server.trim()
+        if s.len() > 0u64 {
+            match validate_server_origin(s) {
+                .Ok(origin) => { server_url = .Some(origin) }
+                .Err(_) => {
+                    server_url = .None
+                    if warnings.len() > 0u64 { warnings.push(" ") }
+                    warnings.push("Saved server preference was invalid and was ignored.")
+                }
+            }
+        }
+    }
+    PreferencesLoad {
+        preferences: Preferences { theme: theme, text_scale_percent: text_scale, server_url: server_url }
+        warning: if warnings.len() > 0u64 { .Some(warnings) } else { .None }
+    }
+}
+
+priv fn parse_u64_opt(text: str) -> Option<u64> {
+    let ok = true
+    let value = try {
+        let n = std.num.parse_u64(text)?
+        n
+    } catch {
+        std.Malformed { .. } => { ok = false; 0u64 }
+        std.Overflow {} => { ok = false; 0u64 }
+    }
+    if ok { .Some(value) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Atomic file helpers. Call from a worker thread, never from view or update.
+// ---------------------------------------------------------------------------
+
+pub fn load_preferences_file(path: str) -> PreferencesLoad needs { std.sys.Fs } {
+    let present = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return PreferencesLoad.with_warning(WARNING_UNREADABLE)
+    }
+    if !present {
+        return PreferencesLoad.defaults()
+    }
+    let stat = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        std.sys.IoError { .. } => return PreferencesLoad.with_warning(WARNING_UNREADABLE)
+    }
+    if stat.len > MAX_PREFERENCES_FILE_BYTES {
+        return PreferencesLoad.with_warning(WARNING_TOO_LARGE)
+    }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_PREFERENCES_FILE_BYTES + 1u64)?
+    } catch {
+        std.sys.IoError { .. } => return PreferencesLoad.with_warning(WARNING_UNREADABLE)
+    }
+    if bytes.len() > MAX_PREFERENCES_FILE_BYTES {
+        return PreferencesLoad.with_warning(WARNING_TOO_LARGE)
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return PreferencesLoad.with_warning(WARNING_UNREADABLE)
+    }
+    decode_preferences(text)
+}
+
+pub fn save_preferences_file(path: str, p: Preferences) -> Result<(), str> needs { std.sys.Fs } {
+    let encoded = encode_preferences(p)
+    if encoded.len() > MAX_PREFERENCES_FILE_BYTES {
+        return .Err("preferences file exceeds the ${MAX_PREFERENCES_FILE_BYTES} byte limit")
+    }
+    let parent = try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound {} => ""
+    }
+    if parent.len() > 0u64 {
+        let made = try {
+            std.sys.Fs.make_dir_all(parent)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => return .Err("Could not create settings directory: ${std.sys.IoKind.message(kind)}")
+        }
+    }
+    let bytes = std.bytes.of_str(encoded)
+    let written = try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not save settings: ${std.sys.IoKind.message(kind)}")
+    }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Off-thread save schedule: revisions, coalescing, acknowledgements
+// ---------------------------------------------------------------------------
+
+pub struct PreferencesAck {
+    pub revision: u64
+    pub result: Result<(), str>
+}
+
+pub struct PendingSave {
+    pub revision: u64
+    pub preferences: Preferences
+}
+
+pub struct PreferencesStore {
+    pub attached: bool = false
+    pub next_revision: u64 = 0
+    pub latest_revision: u64 = 0
+    pub acked_revision: u64 = 0
+    pub last_scheduled: Preferences
+    pub last_error: Option<str> = .None
+    pub pending: Option<PendingSave> = .None
+}
+
+pub fn PreferencesStore.new() -> PreferencesStore {
+    PreferencesStore {
+        attached: false
+        next_revision: 0
+        latest_revision: 0
+        acked_revision: 0
+        last_scheduled: Preferences.defaults()
+        last_error: .None
+        pending: .None
+    }
+}
+
+pub fn PreferencesStore.attach(mut s: PreferencesStore, loaded: Preferences) {
+    s.attached = true
+    s.next_revision = 0
+    s.latest_revision = 0
+    s.acked_revision = 0
+    s.last_scheduled = loaded.clone()
+    s.last_error = .None
+    s.pending = .None
+}
+
+pub fn PreferencesStore.has_repository(s: PreferencesStore) -> bool {
+    s.attached
+}
+
+pub fn PreferencesStore.is_saving(s: PreferencesStore) -> bool {
+    s.attached && s.latest_revision > s.acked_revision
+}
+
+pub fn PreferencesStore.next_revision(s: PreferencesStore) -> u64 { s.next_revision }
+pub fn PreferencesStore.latest_revision(s: PreferencesStore) -> u64 { s.latest_revision }
+pub fn PreferencesStore.acked_revision(s: PreferencesStore) -> u64 { s.acked_revision }
+pub fn PreferencesStore.last_error(s: PreferencesStore) -> Option<str> { s.last_error.clone() }
+pub fn PreferencesStore.scheduled_snapshot(s: PreferencesStore) -> Preferences { s.last_scheduled.clone() }
+
+pub fn PreferencesStore.queue_save(mut s: PreferencesStore, desired: Preferences) -> bool {
+    queue_inner(mut s, desired, false)
+}
+
+pub fn PreferencesStore.queue_save_force(mut s: PreferencesStore, desired: Preferences) -> bool {
+    queue_inner(mut s, desired, true)
+}
+
+priv fn queue_inner(mut s: PreferencesStore, desired: Preferences, force: bool) -> bool {
+    if !s.attached {
+        return false
+    }
+    let had_error = s.last_error.is_some()
+    if !force && desired == s.last_scheduled && !had_error {
+        return false
+    }
+    let was_saving = s.is_saving()
+    s.next_revision += 1u64
+    let revision = s.next_revision
+    s.latest_revision = revision
+    s.last_scheduled = desired.clone()
+    s.last_error = .None
+    s.pending = .Some(PendingSave { revision: revision, preferences: desired.clone() })
+    !was_saving || had_error
+}
+
+pub fn PreferencesStore.take_pending_save(mut s: PreferencesStore) -> Option<PendingSave> {
+    let out = s.pending.clone()
+    s.pending = .None
+    out
+}
+
+pub fn PreferencesStore.apply_ack(mut s: PreferencesStore, ack: PreferencesAck) -> bool {
+    if ack.revision == 0u64 || ack.revision > s.latest_revision || ack.revision <= s.acked_revision {
+        return false
+    }
+    match ack.result {
+        .Ok(_) => {
+            let was_saving = s.is_saving()
+            let had_error = s.last_error.is_some()
+            s.acked_revision = ack.revision
+            if ack.revision == s.latest_revision {
+                s.last_error = .None
+            }
+            let now_saving = s.is_saving()
+            (was_saving && !now_saving) || (had_error && s.last_error.is_none())
+        }
+        .Err(message) => {
+            if ack.revision != s.latest_revision {
+                return false
+            }
+            s.acked_revision = ack.revision
+            let changed = s.last_error != .Some(message.clone())
+            s.last_error = .Some(message.clone())
+            changed
+        }
+    }
+}

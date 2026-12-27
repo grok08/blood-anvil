@@ -1,0 +1,400 @@
+namespace anvil.tests.preferences
+
+struct ViewApp {
+    pub state: anvil.preferences.State
+    pub width: f32
+    pub height: f32
+}
+
+priv fn view_app_frame(app: ViewApp) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.preferences.current_scope(app.state)
+        now_seconds: 0.0
+        width: app.width
+        height: app.height
+        dark: app.state.preferences.theme.is_dark()
+    }
+}
+
+priv fn view_draw(app: ViewApp, mut v: ui.View<anvil.contracts.Intent>) {
+    let f = view_app_frame(app)
+    anvil.preferences.view(app.state.clone(), f, mut v)
+}
+
+priv fn view_on(
+    mut app: ViewApp,
+    move intent: anvil.contracts.Intent,
+    move cmds: ui.Cmds<anvil.contracts.Intent>,
+) -> ui.Cmds<anvil.contracts.Intent> {
+    let f = view_app_frame(app)
+    let effects = anvil.preferences.update(mut app.state, intent, f)
+    for e in effects {
+        match e {
+            .Focus(target) => {
+                match anvil.preferences.focus_target_id(target) {
+                    .Some(id) => cmds.focus(id)
+                    .None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    move cmds
+}
+
+priv fn render_view(app: ViewApp) -> ui.Scene<anvil.contracts.Intent> {
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, app.width, app.height)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    w
+}
+
+priv fn settle_view(mut w: ui.Scene<anvil.contracts.Intent>, app: ViewApp) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+}
+
+priv fn view_settings_dialog_id() -> ui.Id {
+    ui.key("preferences-root").child("settings-layer").child(anvil.preferences.SETTINGS_DIALOG_KEY)
+}
+
+priv fn view_settings_content_id() -> ui.Id {
+    view_settings_dialog_id().child("settings-scroll").child("settings-content")
+}
+
+priv fn view_prefs_section_id() -> ui.Id {
+    view_settings_content_id().child(anvil.preferences.SETTINGS_PREFERENCES_SECTION_KEY)
+}
+
+priv fn view_server_section_id() -> ui.Id {
+    view_prefs_section_id().child(anvil.preferences.SETTINGS_SERVER_SECTION_KEY)
+}
+
+priv fn view_switcher_dialog_id() -> ui.Id {
+    ui.key("preferences-root").child(anvil.preferences.SWITCHER_BACKDROP_KEY).child("switcher-center").child(anvil.preferences.SWITCHER_DIALOG_KEY)
+}
+
+priv fn view_switcher_list_id() -> ui.Id {
+    view_switcher_dialog_id().child("switcher-scroll").child(anvil.preferences.SWITCHER_LIST_KEY)
+}
+
+priv fn view_switcher_option_id(thread_id: str) -> ui.Id {
+    view_switcher_list_id().child(anvil.preferences.switcher_option_key(thread_id))
+}
+
+priv fn view_switcher_selected_id(thread_id: str) -> ui.Id {
+    view_switcher_option_id(thread_id).child(anvil.preferences.switcher_option_selected_key(thread_id))
+}
+
+priv fn check_present(w: ui.Scene<anvil.contracts.Intent>, id: ui.Id, width: f32) {
+    match w.rect_of(id) {
+        .Some(r) => {
+            assert r.w > 0.0 && r.h > 0.0
+            assert r.x >= -0.5
+            assert r.x + r.w <= width + 0.5
+        }
+        .None => assert false
+    }
+}
+
+priv fn check_absent(w: ui.Scene<anvil.contracts.Intent>, id: ui.Id) {
+    assert w.rect_of(id) is .None
+}
+
+test "settings view renders appearance and server controls in wide compact light and dark layouts" {
+    for dark in [false, true] {
+        let state = anvil.preferences.scene_settings(dark)
+        let app = ViewApp { state: state, width: 1024.0, height: 720.0 }
+        let w = render_view(app)
+        assert w.node_count() > 0u64
+        let dialog = view_settings_dialog_id()
+        check_present(w, dialog, 1024.0)
+        check_present(w, dialog.child("settings-header-row").child(anvil.preferences.SETTINGS_DIALOG_TITLE_KEY), 1024.0)
+        check_present(w, dialog.child("settings-header-row").child(anvil.preferences.SETTINGS_DIALOG_CLOSE_KEY), 1024.0)
+        let section = view_prefs_section_id()
+        check_present(w, section, 1024.0)
+        check_present(w, section.child(anvil.preferences.SETTINGS_PREFERENCES_TITLE_KEY), 1024.0)
+        check_present(w, section.child("settings-theme-block").child(anvil.preferences.SETTINGS_THEME_CURRENT_KEY), 1024.0)
+        check_present(w, section.child("settings-theme-block").child(anvil.preferences.SETTINGS_THEME_GROUP_KEY), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_THEME_LIGHT_KEY), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_THEME_DARK_KEY), 1024.0)
+        check_present(w, section.child("settings-scale-block").child(anvil.preferences.SETTINGS_SCALE_CURRENT_KEY), 1024.0)
+        check_present(w, section.child("settings-scale-block").child(anvil.preferences.SETTINGS_SCALE_GROUP_KEY), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.text_scale_option_key(80u64)), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.text_scale_option_key(100u64)), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.text_scale_option_key(120u64)), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_APPEARANCE_RESET_KEY), 1024.0)
+        let server = view_server_section_id()
+        check_present(w, server, 1024.0)
+        check_present(w, server.child(anvil.preferences.SETTINGS_SERVER_TITLE_KEY), 1024.0)
+        check_present(w, server.child(anvil.preferences.SETTINGS_SERVER_CURRENT_KEY), 1024.0)
+        check_present(w, server.child(anvil.preferences.SETTINGS_SERVER_SAVED_KEY), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_SERVER_INPUT_KEY), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_SERVER_SWITCH_KEY), 1024.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_SERVER_RESET_KEY), 1024.0)
+        check_present(w, server.child(anvil.preferences.SETTINGS_SERVER_PRECEDENCE_KEY), 1024.0)
+        check_absent(w, section.child(anvil.preferences.SETTINGS_PREFERENCES_WARNING_KEY))
+        check_absent(w, section.child(anvil.preferences.SETTINGS_PREFERENCES_ERROR_KEY))
+        check_absent(w, server.child(anvil.preferences.SETTINGS_SERVER_BLOCKED_KEY))
+        check_absent(w, server.child(anvil.preferences.SETTINGS_SERVER_ERROR_KEY))
+    }
+
+    // Deterministic: repeated render produces the same key bounds and node count.
+    let first_state = anvil.preferences.scene_settings(false)
+    let a1 = ViewApp { state: first_state.clone(), width: 1024.0, height: 720.0 }
+    let w1 = render_view(a1)
+    let a2 = ViewApp { state: first_state, width: 1024.0, height: 720.0 }
+    let w2 = render_view(a2)
+    assert w1.node_count() == w2.node_count()
+    match (w1.rect_of(view_settings_dialog_id()), w2.rect_of(view_settings_dialog_id())) {
+        (.Some(r1), .Some(r2)) => assert r1.x == r2.x && r1.y == r2.y && r1.w == r2.w && r1.h == r2.h
+        _ => assert false
+    }
+
+    for size in [(720.0_f32, 640.0_f32), (480.0_f32, 720.0_f32)] {
+        let state = anvil.preferences.scene_settings(false)
+        let app = ViewApp { state: state, width: size.0, height: size.1 }
+        let w = render_view(app)
+        check_present(w, view_settings_dialog_id(), size.0)
+        let dialog = view_settings_dialog_id()
+        check_present(w, dialog.child("settings-header-row").child(anvil.preferences.SETTINGS_DIALOG_CLOSE_KEY), size.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_THEME_DARK_KEY), size.0)
+        check_present(w, view_prefs_section_id().child("settings-scale-block").child(anvil.preferences.SETTINGS_SCALE_GROUP_KEY), size.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_APPEARANCE_RESET_KEY), size.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_SERVER_INPUT_KEY), size.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_SERVER_SWITCH_KEY), size.0)
+        check_present(w, focus_or_fail(anvil.preferences.SETTINGS_SERVER_RESET_KEY), size.0)
+    }
+}
+
+priv fn focus_or_fail(target: str) -> ui.Id {
+    match anvil.preferences.focus_target_id(target) {
+        .Some(id) => id
+        .None => {
+            assert false
+            ui.Id.none()
+        }
+    }
+}
+
+test "settings controls update theme scale reset server and reject invalid input without secrets" {
+    let state = anvil.preferences.scene_settings(false)
+    let app = ViewApp { state: state, width: 1024.0, height: 720.0 }
+    let w = render_view(app)
+
+    w.input_with(mut app, ui.Input.Activate { id: focus_or_fail(anvil.preferences.SETTINGS_THEME_DARK_KEY) }, view_draw, view_on)
+    assert app.state.preferences.theme == .Dark
+    assert app.state.prefs_store.latest_revision == 1u64
+    w.input_with(mut app, ui.Input.Activate { id: focus_or_fail(anvil.preferences.text_scale_option_key(120u64)) }, view_draw, view_on)
+    assert app.state.preferences.text_scale_percent == 120u64
+    assert app.state.prefs_store.latest_revision == 2u64
+    w.input_with(mut app, ui.Input.Activate { id: focus_or_fail(anvil.preferences.SETTINGS_APPEARANCE_RESET_KEY) }, view_draw, view_on)
+    assert app.state.preferences.theme == .Light
+    assert app.state.preferences.text_scale_percent == 100u64
+    assert app.state.prefs_store.latest_revision == 3u64
+
+    // Invalid server input preserves typed text and shows a safe error without secrets.
+    w = render_view(app)
+    app.state.server_url_input = "http://user:secret@127.0.0.1:4010"
+    w = render_view(app)
+    w.input_with(mut app, ui.Input.Activate { id: focus_or_fail(anvil.preferences.SETTINGS_SERVER_SWITCH_KEY) }, view_draw, view_on)
+    assert app.state.server_url_input == "http://user:secret@127.0.0.1:4010"
+    assert app.state.active_server == anvil.contracts.default_server_url()
+    assert app.state.server_generation == 1u64
+    match app.state.server_switch_error {
+        .Some(error) => {
+            assert error.contains("credentials")
+            assert !error.contains("secret")
+            assert !error.contains("127.0.0.1")
+        }
+        .None => assert false
+    }
+    w = render_view(app)
+    check_present(w, view_server_section_id().child(anvil.preferences.SETTINGS_SERVER_ERROR_KEY), 1024.0)
+
+    // A valid explicit switch updates the active server and rebuilds the view.
+    app.state.server_url_input = "http://127.0.0.1:4020"
+    w = render_view(app)
+    w.input_with(mut app, ui.Input.Activate { id: focus_or_fail(anvil.preferences.SETTINGS_SERVER_SWITCH_KEY) }, view_draw, view_on)
+    assert app.state.active_server == "http://127.0.0.1:4020"
+    assert app.state.server_generation == 2u64
+    match app.state.preferences.server_url {
+        .Some(url) => assert url == "http://127.0.0.1:4020"
+        .None => assert false
+    }
+    assert anvil.preferences.take_server_switch(mut app.state) is .Some(_)
+    assert anvil.preferences.take_pending_save(mut app.state) is .Some(_)
+    w = render_view(app)
+    check_absent(w, view_server_section_id().child(anvil.preferences.SETTINGS_SERVER_ERROR_KEY))
+}
+
+test "blocked server switch disables controls shows live-work explanation and preserves state" {
+    let state = anvil.preferences.scene_settings(false)
+    anvil.preferences.set_live_work_flags(mut state, "running-turn")
+    let gen = state.server_generation
+    let prefs = state.preferences.clone()
+    let app = ViewApp { state: state, width: 1024.0, height: 720.0 }
+    let w = render_view(app)
+    let blocked_id = view_server_section_id().child(anvil.preferences.SETTINGS_SERVER_BLOCKED_KEY)
+    check_present(w, blocked_id, 1024.0)
+    check_present(w, focus_or_fail(anvil.preferences.SETTINGS_SERVER_SWITCH_KEY), 1024.0)
+    check_present(w, focus_or_fail(anvil.preferences.SETTINGS_SERVER_RESET_KEY), 1024.0)
+    assert anvil.preferences.server_switch_blocked_reason(app.state) is .Some(_)
+    assert !anvil.preferences.switch_server(mut app.state, "http://127.0.0.1:4020")
+    assert !anvil.preferences.reset_server_preference(mut app.state)
+    assert app.state.server_generation == gen
+    assert app.state.active_server == anvil.contracts.default_server_url()
+    assert app.state.preferences == prefs
+    assert app.state.prefs_store.next_revision == 0u64
+    match anvil.preferences.server_switch_blocked_reason(app.state) {
+        .Some(reason) => assert reason.contains("Wait")
+        .None => assert false
+    }
+}
+
+test "settings focus opens switcher over dialog and restores focus on dismissal" {
+    let state = anvil.preferences.scene_settings(false)
+    let app = ViewApp { state: state, width: 1024.0, height: 720.0 }
+    let w = render_view(app)
+    let close_id = focus_or_fail(anvil.preferences.SETTINGS_DIALOG_CLOSE_KEY)
+    w.input_with(mut app, ui.Input.Focus { id: close_id }, view_draw, view_on)
+    let _ = anvil.preferences.update(mut app.state, anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: "focus"
+        value: anvil.preferences.SETTINGS_DIALOG_CLOSE_KEY
+    }, view_app_frame(app))
+    ui.dispatch_with(mut w, mut app, anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: anvil.preferences.CONTROL_SHORTCUT_QUICK_SWITCHER
+        value: ""
+    }, view_draw, view_on)
+    assert app.state.switcher.open
+    settle_view(mut w, app)
+    let search_id = focus_or_fail(anvil.preferences.FOCUS_SWITCHER_SEARCH)
+    assert w.focused() == search_id
+    assert w.rect_of(view_settings_dialog_id()) is .Some(_)
+
+    ui.dispatch_with(mut w, mut app, anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: anvil.preferences.CONTROL_SWITCHER_DISMISS
+        value: ""
+    }, view_draw, view_on)
+    assert !app.state.switcher.open
+    settle_view(mut w, app)
+    assert w.focused() == close_id
+    assert w.rect_of(view_settings_dialog_id()) is .Some(_)
+}
+
+test "switcher view shows matching options selection status and empty state safely" {
+    let state = anvil.preferences.scene_switcher()
+    let app = ViewApp { state: state, width: 1024.0, height: 720.0 }
+    let w = render_view(app)
+    let dialog = view_switcher_dialog_id()
+    check_present(w, ui.key("preferences-root").child(anvil.preferences.SWITCHER_BACKDROP_KEY), 1024.0)
+    check_present(w, dialog, 1024.0)
+    check_present(w, dialog.child("switcher-header-row").child(anvil.preferences.SWITCHER_TITLE_KEY), 1024.0)
+    check_present(w, dialog.child("switcher-header-row").child(anvil.preferences.SWITCHER_CLOSE_KEY), 1024.0)
+    check_present(w, dialog.child(anvil.preferences.SWITCHER_SHORTCUTS_KEY), 1024.0)
+    check_present(w, focus_or_fail(anvil.preferences.FOCUS_SWITCHER_SEARCH), 1024.0)
+    check_present(w, dialog.child(anvil.preferences.SWITCHER_STATUS_KEY), 1024.0)
+    check_present(w, dialog.child(anvil.preferences.SWITCHER_HINT_KEY), 1024.0)
+    check_present(w, view_switcher_list_id(), 1024.0)
+    check_present(w, view_switcher_option_id("thread-switcher-bun-1"), 1024.0)
+    check_present(w, view_switcher_option_id("thread-switcher-bun-2"), 1024.0)
+    check_present(w, view_switcher_option_id("thread-switcher-bun-3"), 1024.0)
+    check_present(w, view_switcher_selected_id("thread-switcher-bun-2"), 1024.0)
+    check_absent(w, view_switcher_selected_id("thread-switcher-bun-1"))
+    check_absent(w, view_switcher_option_id("thread-switcher-other"))
+    check_absent(w, view_switcher_dialog_id().child("switcher-scroll").child(anvil.preferences.SWITCHER_LIST_KEY).child(anvil.preferences.SWITCHER_EMPTY_KEY))
+
+    // No-results state keeps the switcher open with a visible empty key and no option rows.
+    let no_results = anvil.preferences.scene_switcher()
+    no_results.switcher.query = "zzz-no-match"
+    anvil.preferences.switcher_query_changed(mut no_results)
+    let app2 = ViewApp { state: no_results, width: 1024.0, height: 720.0 }
+    let w2 = render_view(app2)
+    check_present(w2, view_switcher_dialog_id().child("switcher-scroll").child(anvil.preferences.SWITCHER_LIST_KEY).child(anvil.preferences.SWITCHER_EMPTY_KEY), 1024.0)
+    check_absent(w2, dialog.child(anvil.preferences.SWITCHER_STATUS_KEY))
+    check_absent(w2, view_switcher_option_id("thread-switcher-other"))
+    check_absent(w2, view_switcher_option_id("thread-switcher-bun-1"))
+
+    // Empty thread list shows a visible empty state and no status line.
+    let empty = anvil.preferences.initial()
+    empty.focus.current = .Some("composer")
+    let _ = anvil.preferences.open_quick_switcher(mut empty)
+    let app3 = ViewApp { state: empty, width: 1024.0, height: 720.0 }
+    let w3 = render_view(app3)
+    check_present(w3, view_switcher_dialog_id().child("switcher-scroll").child(anvil.preferences.SWITCHER_LIST_KEY).child(anvil.preferences.SWITCHER_EMPTY_KEY), 1024.0)
+    check_absent(w3, view_switcher_dialog_id().child(anvil.preferences.SWITCHER_STATUS_KEY))
+
+    // Dark theme and compact sizes keep every switcher key inside the viewport.
+    for size in [(1024.0_f32, 720.0_f32), (720.0_f32, 640.0_f32), (480.0_f32, 720.0_f32)] {
+        let s = anvil.preferences.scene_switcher()
+        s.preferences.theme = .Dark
+        let a = ViewApp { state: s, width: size.0, height: size.1 }
+        let sw = render_view(a)
+        check_present(sw, view_switcher_dialog_id(), size.0)
+        check_present(sw, focus_or_fail(anvil.preferences.FOCUS_SWITCHER_SEARCH), size.0)
+        check_present(sw, focus_or_fail(anvil.preferences.SWITCHER_CLOSE_KEY), size.0)
+        check_present(sw, view_switcher_option_id("thread-switcher-bun-2"), size.0)
+        check_present(sw, view_switcher_selected_id("thread-switcher-bun-2"), size.0)
+    }
+}
+
+test "switcher view keyboard navigation click selection close and IME preedit guard" {
+    let state = anvil.preferences.scene_switcher()
+    let app = ViewApp { state: state, width: 1024.0, height: 720.0 }
+    let w = render_view(app)
+    let search_id = focus_or_fail(anvil.preferences.FOCUS_SWITCHER_SEARCH)
+    w.input_with(mut app, ui.Input.Focus { id: search_id }, view_draw, view_on)
+    // Down moves from bun-2 to bun-3, Up returns to bun-2.
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down, mods: ui.Mods {} }, view_draw, view_on)
+    match app.state.switcher.selected_thread_id { .Some(id) => assert id == "thread-switcher-bun-3", .None => assert false }
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Up, mods: ui.Mods {} }, view_draw, view_on)
+    match app.state.switcher.selected_thread_id { .Some(id) => assert id == "thread-switcher-bun-2", .None => assert false }
+
+    // IME preedit composition blocks switcher navigation and Escape.
+    app.state.composing = true
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Down, mods: ui.Mods {} }, view_draw, view_on)
+    match app.state.switcher.selected_thread_id { .Some(id) => assert id == "thread-switcher-bun-2", .None => assert false }
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, view_draw, view_on)
+    assert app.state.switcher.open
+    app.state.composing = false
+
+    // Enter selects the stable ID, closes the switcher and routes selection.
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }, view_draw, view_on)
+    assert !app.state.switcher.open
+    assert app.state.switcher.query == ""
+    match app.state.selected_thread_id { .Some(id) => assert id == "thread-switcher-bun-2", .None => assert false }
+
+    // Reopen, dismiss with shell Escape key, then reopen and click an option row.
+    let _ = anvil.preferences.open_quick_switcher(mut app.state)
+    app.state.switcher.selected_thread_id = .Some("thread-switcher-bun-2")
+    w = render_view(app)
+    let s2 = focus_or_fail(anvil.preferences.FOCUS_SWITCHER_SEARCH)
+    w.input_with(mut app, ui.Input.Focus { id: s2 }, view_draw, view_on)
+    w.input_with(mut app, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, view_draw, view_on)
+    assert !app.state.switcher.open
+
+    app.state.focus.current = .Some("composer")
+    let _ = anvil.preferences.open_quick_switcher(mut app.state)
+    w = render_view(app)
+    let option_id = view_switcher_option_id("thread-switcher-bun-3")
+    w.input_with(mut app, ui.Input.Activate { id: option_id }, view_draw, view_on)
+    assert !app.state.switcher.open
+    match app.state.selected_thread_id { .Some(id) => assert id == "thread-switcher-bun-3", .None => assert false }
+
+    // Enter on the focused Close button dismisses without selecting the highlighted result.
+    let before = anvil.preferences.scene_switcher()
+    let app_close = ViewApp { state: before, width: 1024.0, height: 720.0 }
+    let wc = render_view(app_close)
+    let close_id = focus_or_fail(anvil.preferences.SWITCHER_CLOSE_KEY)
+    wc.input_with(mut app_close, ui.Input.Focus { id: close_id }, view_draw, view_on)
+    wc.input_with(mut app_close, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }, view_draw, view_on)
+    assert !app_close.state.switcher.open
+    match app_close.state.selected_thread_id {
+        .Some(id) => assert id == "thread-switcher-bun-2"
+        .None => assert false
+    }
+}

@@ -1,0 +1,532 @@
+namespace anvil.tests.preferences
+
+priv fn event_letter(letter: u32, mods: anvil.preferences.Modifiers) -> anvil.preferences.ShortcutEvent {
+    anvil.preferences.ShortcutEvent {
+        key: anvil.preferences.ShortcutKey.Letter(letter)
+        mods: mods
+        repeat: false
+        composing: false
+        text_focus: false
+    }
+}
+
+priv fn event_key(key: anvil.preferences.ShortcutKey, mods: anvil.preferences.Modifiers) -> anvil.preferences.ShortcutEvent {
+    anvil.preferences.ShortcutEvent {
+        key: key
+        mods: mods
+        repeat: false
+        composing: false
+        text_focus: false
+    }
+}
+
+priv fn primary_mods(platform: anvil.preferences.Platform) -> anvil.preferences.Modifiers {
+    match platform {
+        .Mac => anvil.preferences.Modifiers { cmd: true, logo: true }
+        .Windows | .Linux => anvil.preferences.Modifiers { cmd: true, ctrl: true }
+    }
+}
+
+priv fn wrong_platform_mods(platform: anvil.preferences.Platform) -> anvil.preferences.Modifiers {
+    match platform {
+        .Mac => anvil.preferences.Modifiers { cmd: true, ctrl: true }
+        .Windows | .Linux => anvil.preferences.Modifiers { cmd: true, logo: true }
+    }
+}
+
+priv fn plain_mods() -> anvil.preferences.Modifiers {
+    anvil.preferences.Modifiers {}
+}
+
+priv fn has_select_route(effects: Vec<anvil.contracts.Effect>, thread_id: str) -> bool {
+    for e in effects {
+        match e {
+            .Route(anvil.contracts.Intent.SelectThread(id)) => {
+                if id == thread_id { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn has_stop_route(effects: Vec<anvil.contracts.Effect>, turn_id: str) -> bool {
+    for e in effects {
+        match e {
+            .Route(anvil.contracts.Intent.Stop(id)) => {
+                if id == turn_id { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn has_focus_effect(effects: Vec<anvil.contracts.Effect>, target: str) -> bool {
+    for e in effects {
+        match e {
+            .Focus(key) => {
+                if key == target { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn seeded_state() -> anvil.preferences.State {
+    let s = anvil.preferences.initial()
+    s.selected_project_id = .Some("project-scope")
+    s.threads = [
+        anvil.preferences.SwitcherThread { id: "thread-dup-a", title: "Bun release notes" }
+        anvil.preferences.SwitcherThread { id: "thread-dup-b", title: "Bun release notes" }
+        anvil.preferences.SwitcherThread { id: "thread-similar", title: "Bun release retrospective" }
+        anvil.preferences.SwitcherThread { id: "thread-other", title: "SQLite WAL checklist" }
+    ]
+    s.selected_thread_id = .Some("thread-other")
+    s
+}
+
+priv fn frame_for(s: anvil.preferences.State) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.preferences.current_scope(s)
+        now_seconds: 0.0
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+test "platform chord mappings accept both primary forms and reject extra or wrong modifiers" {
+    let reg = anvil.preferences.default_shortcuts()
+    assert anvil.preferences.validate_shortcuts(reg)
+    assert reg.bindings.len() == 3u64
+
+    for platform in [anvil.preferences.Platform.Windows, anvil.preferences.Platform.Linux, anvil.preferences.Platform.Mac] {
+        let primary = primary_mods(platform)
+        assert anvil.preferences.exact_primary_modifier(primary, platform)
+        assert anvil.preferences.exact_primary_modifier(anvil.preferences.Modifiers { cmd: true }, platform)
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('k'), primary, platform) == .Some(.QuickSwitcher)
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('n'), primary, platform) == .Some(.NewChat)
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('b'), primary, platform) == .Some(.ToggleSidebar)
+        // Uppercase letters resolve identically.
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('K'), primary, platform) == .Some(.QuickSwitcher)
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('x'), primary, platform) is .None
+
+        let wrong = wrong_platform_mods(platform)
+        assert !anvil.preferences.exact_primary_modifier(wrong, platform)
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('k'), wrong, platform) is .None
+
+        let shifted = primary
+        shifted.shift = true
+        assert !anvil.preferences.exact_primary_modifier(shifted, platform)
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('b'), shifted, platform) is .None
+
+        let alted = primary
+        alted.alt = true
+        assert !anvil.preferences.exact_primary_modifier(alted, platform)
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('n'), alted, platform) is .None
+
+        // Extra modifier in the opposite platform slot is rejected.
+        let extra = primary
+        if platform == .Mac {
+            extra.ctrl = true
+        } else {
+            extra.logo = true
+        }
+        assert !anvil.preferences.exact_primary_modifier(extra, platform)
+        assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('k'), extra, platform) is .None
+    }
+}
+
+test "central registry rejects duplicate accelerators and validation catches conflicts" {
+    let reg = anvil.preferences.default_shortcuts()
+    let duplicate = anvil.preferences.ShortcutBinding { action: .QuickSwitcher, key: anvil.preferences.ShortcutKey.Letter('n') }
+    assert !anvil.preferences.ShortcutRegistry.register(mut reg, duplicate)
+    let same_action_dup = anvil.preferences.ShortcutBinding { action: .NewChat, key: anvil.preferences.ShortcutKey.Letter('n') }
+    assert anvil.preferences.ShortcutRegistry.register(mut reg, same_action_dup)
+    let new_binding = anvil.preferences.ShortcutBinding { action: .NewChat, key: anvil.preferences.ShortcutKey.Letter('j') }
+    assert anvil.preferences.ShortcutRegistry.register(mut reg, new_binding)
+    assert anvil.preferences.validate_shortcuts(reg)
+    assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('j'), anvil.preferences.Modifiers { cmd: true }, .Windows) == .Some(.NewChat)
+    assert anvil.preferences.shortcut_for_event(reg, anvil.preferences.ShortcutKey.Letter('n'), anvil.preferences.Modifiers { cmd: true }, .Windows) is .None
+
+    let broken = anvil.preferences.ShortcutRegistry { bindings: [
+        anvil.preferences.ShortcutBinding { action: .NewChat, key: anvil.preferences.ShortcutKey.Letter('k') }
+        anvil.preferences.ShortcutBinding { action: .ToggleSidebar, key: anvil.preferences.ShortcutKey.Letter('b') }
+        anvil.preferences.ShortcutBinding { action: .QuickSwitcher, key: anvil.preferences.ShortcutKey.Letter('k') }
+    ] }
+    assert !anvil.preferences.validate_shortcuts(broken)
+}
+
+test "repeat composing preedit and editor shortcuts never fire global actions" {
+    let reg = anvil.preferences.default_shortcuts()
+    let primary = primary_mods(.Windows)
+    let repeated = event_letter('n', primary)
+    repeated.repeat = true
+    assert anvil.preferences.resolve_shortcut(reg, repeated, .Windows) == .ConsumeNoAction
+
+    let composing = event_letter('k', primary)
+    composing.composing = true
+    assert anvil.preferences.resolve_shortcut(reg, composing, .Windows) == .Ignore
+    let composing_esc = anvil.preferences.ShortcutEvent {
+        key: .Escape
+        mods: plain_mods()
+        repeat: false
+        composing: true
+        text_focus: false
+    }
+    assert anvil.preferences.resolve_shortcut(reg, composing_esc, .Windows) == .Ignore
+
+    // Editor shortcuts such as select-all and undo are not registered globally.
+    assert anvil.preferences.resolve_shortcut(reg, event_letter('a', primary), .Windows) == .Ignore
+    assert anvil.preferences.resolve_shortcut(reg, event_letter('z', primary), .Windows) == .Ignore
+    // Plain typed letters are left for the focused field.
+    assert anvil.preferences.resolve_shortcut(reg, event_letter('n', plain_mods()), .Windows) == .Ignore
+    assert anvil.preferences.resolve_shortcut(reg, event_letter('b', plain_mods()), .Windows) == .Ignore
+    assert anvil.preferences.resolve_shortcut(reg, event_letter('k', plain_mods()), .Windows) == .Ignore
+
+    // Primary shortcuts remain available while a text field holds focus (not composing).
+    let in_field = event_letter('k', primary)
+    in_field.text_focus = true
+    assert anvil.preferences.resolve_shortcut(reg, in_field, .Windows) == .Act { action: .QuickSwitcher }
+
+    let s = seeded_state()
+    let preedit = event_letter('k', primary)
+    preedit.composing = true
+    let outcome = anvil.preferences.handle_key_event(mut s, preedit, .Windows)
+    assert !outcome.consumed
+    assert !s.switcher.open
+    assert outcome.effects.len() == 0u64
+
+    let preedit_esc = anvil.preferences.ShortcutEvent {
+        key: .Escape
+        mods: plain_mods()
+        repeat: false
+        composing: true
+        text_focus: false
+    }
+    s.live_turns = [anvil.preferences.LiveTurn { thread_id: "thread-other", turn_id: "turn-live" }]
+    let esc_outcome = anvil.preferences.handle_key_event(mut s, preedit_esc, .Windows)
+    assert !esc_outcome.consumed
+    assert !s.stopping_selected
+    assert esc_outcome.effects.len() == 0u64
+}
+
+test "shortcuts open switcher toggle sidebar start new chat once and keep background turn" {
+    let s = seeded_state()
+    s.selected_thread_id = .Some("thread-dup-a")
+    s.live_turns = [
+        anvil.preferences.LiveTurn { thread_id: "thread-dup-a", turn_id: "turn-live-1" }
+        anvil.preferences.LiveTurn { thread_id: "thread-bg", turn_id: "turn-bg-1" }
+    ]
+    anvil.preferences.set_current_draft(mut s, "Keep this draft")
+    let primary = primary_mods(.Windows)
+
+    // Toggle sidebar once; repeat and extra modifiers do nothing.
+    assert s.sidebar_open
+    let toggled = anvil.preferences.handle_key_event(mut s, event_letter('b', primary), .Windows)
+    assert toggled.consumed
+    assert !s.sidebar_open
+    let rep = event_letter('b', primary)
+    rep.repeat = true
+    let repeated = anvil.preferences.handle_key_event(mut s, rep, .Windows)
+    assert repeated.consumed
+    assert repeated.effects.len() == 0u64
+    assert !s.sidebar_open
+    let shifted = event_letter('b', primary)
+    shifted.mods.shift = true
+    let shifted_out = anvil.preferences.handle_key_event(mut s, shifted, .Windows)
+    assert !shifted_out.consumed
+    assert !s.sidebar_open
+    let _ = anvil.preferences.handle_key_event(mut s, event_letter('b', primary), .Windows)
+    assert s.sidebar_open
+
+    // Quick switcher opens once and focuses search; repeat K does not open a second session.
+    let opened = anvil.preferences.handle_key_event(mut s, event_letter('k', primary), .Windows)
+    assert opened.consumed
+    assert s.switcher.open
+    assert s.switcher.session == 1u64
+    assert has_focus_effect(opened.effects, "switcher-search")
+    let repeat_k = anvil.preferences.handle_key_event(mut s, rep, .Windows)
+    assert repeat_k.consumed
+    assert s.switcher.session == 1u64
+    let again = anvil.preferences.handle_key_event(mut s, event_letter('k', primary), .Windows)
+    assert again.consumed
+    assert s.switcher.session == 1u64
+    assert has_focus_effect(again.effects, "switcher-search")
+
+    // New chat dismisses the switcher and starts one local chat while keeping project scope.
+    let new_chat = anvil.preferences.handle_key_event(mut s, event_letter('n', primary), .Windows)
+    assert new_chat.consumed
+    assert !s.switcher.open
+    assert s.selected_thread_id is .None
+    assert s.navigation_seq == 1u64
+    match s.selected_project_id {
+        .Some(id) => assert id == "project-scope"
+        .None => assert false
+    }
+    assert s.live_turns.len() == 2u64
+    assert !s.stopping_selected
+    assert anvil.preferences.current_draft(s) == ""
+    let rep_n = anvil.preferences.handle_key_event(mut s, anvil.preferences.ShortcutEvent {
+        key: anvil.preferences.ShortcutKey.Letter('n')
+        mods: primary
+        repeat: true
+        composing: false
+        text_focus: false
+    }, .Windows)
+    assert rep_n.consumed
+    assert s.navigation_seq == 1u64
+
+    // Plain typed letters are not consumed so the focused field receives them.
+    let typed = anvil.preferences.handle_key_event(mut s, event_letter('n', plain_mods()), .Windows)
+    assert !typed.consumed
+    assert s.navigation_seq == 1u64
+}
+
+test "switcher search arrows enter select stable ID restore focus and isolate drafts" {
+    let s = seeded_state()
+    s.selected_thread_id = .Some("thread-other")
+    anvil.preferences.set_current_draft(mut s, "Keep draft")
+    s.focus.current = .Some("composer")
+    let primary = primary_mods(.Windows)
+    let opened = anvil.preferences.handle_key_event(mut s, event_letter('k', primary), .Windows)
+    assert opened.consumed
+    assert s.switcher.open
+    match s.switcher.selected_thread_id {
+        .Some(id) => assert id == "thread-dup-a"
+        .None => assert false
+    }
+    assert anvil.preferences.current_draft(s) == "Keep draft"
+
+    // Query edit via intent resets selection to first match and never leaks into drafts.
+    let _ = anvil.preferences.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: "switcher-query"
+        value: "BUN RELEASE"
+    }, frame_for(s))
+    assert s.switcher.query == "BUN RELEASE"
+    match anvil.preferences.effective_switcher_selected_id(s) {
+        .Some(id) => assert id == "thread-dup-a"
+        .None => assert false
+    }
+    let ids = anvil.preferences.switcher_result_ids(s)
+    assert ids.len() == 3u64
+    assert ids[0] == "thread-dup-a" && ids[1] == "thread-dup-b" && ids[2] == "thread-similar"
+    assert anvil.preferences.current_draft(s) == "Keep draft"
+    assert s.switcher.query == "BUN RELEASE"
+
+    // Arrows clamp deterministically.
+    let down1 = anvil.preferences.handle_key_event(mut s, event_key(.Down, plain_mods()), .Windows)
+    assert down1.consumed
+    match s.switcher.selected_thread_id { .Some(id) => assert id == "thread-dup-b", .None => assert false }
+    let down2 = anvil.preferences.handle_key_event(mut s, event_key(.Down, plain_mods()), .Windows)
+    assert down2.consumed
+    match s.switcher.selected_thread_id { .Some(id) => assert id == "thread-similar", .None => assert false }
+    let down3 = anvil.preferences.handle_key_event(mut s, event_key(.Down, plain_mods()), .Windows)
+    assert down3.consumed
+    match s.switcher.selected_thread_id { .Some(id) => assert id == "thread-similar", .None => assert false }
+    let up1 = anvil.preferences.handle_key_event(mut s, event_key(.Up, plain_mods()), .Windows)
+    assert up1.consumed
+    match s.switcher.selected_thread_id { .Some(id) => assert id == "thread-dup-b", .None => assert false }
+    let up2 = anvil.preferences.handle_key_event(mut s, event_key(.Up, plain_mods()), .Windows)
+    assert up2.consumed
+    match s.switcher.selected_thread_id { .Some(id) => assert id == "thread-dup-a", .None => assert false }
+    let up3 = anvil.preferences.handle_key_event(mut s, event_key(.Up, plain_mods()), .Windows)
+    assert up3.consumed
+    match s.switcher.selected_thread_id { .Some(id) => assert id == "thread-dup-a", .None => assert false }
+
+    // Enter selects the exact stable ID, closes, restores composer focus and routes SelectThread.
+    let _ = anvil.preferences.handle_key_event(mut s, event_key(.Down, plain_mods()), .Windows)
+    let enter = anvil.preferences.handle_key_event(mut s, event_key(.Enter, plain_mods()), .Windows)
+    assert enter.consumed
+    assert !s.switcher.open
+    assert s.switcher.query == ""
+    assert s.switcher.selected_thread_id is .None
+    assert has_focus_effect(enter.effects.clone(), "composer")
+    assert has_select_route(enter.effects.clone(), "thread-dup-b")
+    match s.selected_thread_id { .Some(id) => assert id == "thread-dup-b", .None => assert false }
+    // New thread scope has no draft leak; the old thread draft stays server/thread scoped.
+    assert anvil.preferences.current_draft(s) == ""
+    assert anvil.preferences.scoped_draft(s, "http://127.0.0.1:3001|thread:thread-other") is .Some("Keep draft")
+
+    // Duplicate Enter after close is a no-op.
+    let extra_enter = anvil.preferences.handle_key_event(mut s, event_key(.Enter, plain_mods()), .Windows)
+    assert !extra_enter.consumed
+    assert s.selected_thread_id is .Some("thread-dup-b")
+}
+
+test "switcher no results and empty list keep switcher open and Escape restores focus" {
+    let s = seeded_state()
+    s.focus.current = .Some("composer")
+    let primary = primary_mods(.Windows)
+    let _ = anvil.preferences.handle_key_event(mut s, event_letter('k', primary), .Windows)
+    let _ = anvil.preferences.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: "switcher-query"
+        value: "zzz-no-match"
+    }, frame_for(s))
+    assert anvil.preferences.switcher_result_ids(s).len() == 0u64
+    assert s.switcher.selected_thread_id is .None
+    let before = s.selected_thread_id.clone()
+    for key in [anvil.preferences.ShortcutKey.Up, anvil.preferences.ShortcutKey.Down, anvil.preferences.ShortcutKey.Enter] {
+        let out = anvil.preferences.handle_key_event(mut s, event_key(key, plain_mods()), .Windows)
+        assert out.consumed
+        assert s.switcher.open
+        assert s.switcher.selected_thread_id is .None
+        assert s.selected_thread_id == before
+        assert out.effects.len() == 0u64
+    }
+    let closed = anvil.preferences.handle_key_event(mut s, event_key(.Escape, plain_mods()), .Windows)
+    assert closed.consumed
+    assert !s.switcher.open
+    assert s.switcher.query == ""
+    assert has_focus_effect(closed.effects, "composer")
+    assert s.selected_thread_id == before
+
+    // Escape on a closed empty switcher is harmless.
+    let harmless = anvil.preferences.handle_key_event(mut s, event_key(.Escape, plain_mods()), .Windows)
+    assert !harmless.consumed
+    assert harmless.effects.len() == 0u64
+
+    let empty = anvil.preferences.initial()
+    empty.focus.current = .Some("composer")
+    let _ = anvil.preferences.handle_key_event(mut empty, event_letter('k', primary), .Windows)
+    assert empty.switcher.open
+    assert empty.switcher.selected_thread_id is .None
+    let empty_select = anvil.preferences.handle_key_event(mut empty, event_key(.Enter, plain_mods()), .Windows)
+    assert empty_select.consumed
+    assert empty.switcher.open
+    assert empty_select.effects.len() == 0u64
+    let empty_esc = anvil.preferences.handle_key_event(mut empty, event_key(.Escape, plain_mods()), .Windows)
+    assert empty_esc.consumed
+    assert !empty.switcher.open
+    assert has_focus_effect(empty_esc.effects, "composer")
+}
+
+test "escape closes topmost overlay first restores focus then stops eligible selected turn once" {
+    let s = seeded_state()
+    s.selected_thread_id = .Some("thread-live")
+    s.live_turns = [
+        anvil.preferences.LiveTurn { thread_id: "thread-live", turn_id: "turn-live-1" }
+        anvil.preferences.LiveTurn { thread_id: "thread-bg", turn_id: "turn-bg-1" }
+    ]
+    s.focus.current = .Some("composer")
+    let _ = anvil.preferences.push_overlay(mut s.focus, "memory-inspector", .Some("memory-inspector-list"))
+    let _ = anvil.preferences.push_overlay(mut s.focus, "model-picker", .Some("model-search"))
+    assert anvil.preferences.FocusState.current(s.focus) is .Some("model-search")
+    let primary = primary_mods(.Windows)
+    let _ = anvil.preferences.handle_key_event(mut s, event_letter('k', primary), .Windows)
+    assert s.switcher.open
+    assert s.focus.has_overlay("model-picker")
+    assert s.focus.has_overlay("memory-inspector")
+    assert anvil.preferences.FocusState.current(s.focus) is .Some("switcher-search")
+
+    // First Escape closes only the switcher and restores model-search.
+    let e1 = anvil.preferences.handle_key_event(mut s, event_key(.Escape, plain_mods()), .Windows)
+    assert e1.consumed
+    assert !s.switcher.open
+    assert s.focus.has_overlay("model-picker")
+    assert s.focus.has_overlay("memory-inspector")
+    assert has_focus_effect(e1.effects, "model-search")
+    assert anvil.preferences.FocusState.current(s.focus) is .Some("model-search")
+    assert !s.stopping_selected
+
+    // Second Escape closes the topbar picker and restores the drawer focus.
+    let e2 = anvil.preferences.handle_key_event(mut s, event_key(.Escape, plain_mods()), .Windows)
+    assert e2.consumed
+    assert !s.focus.has_overlay("model-picker")
+    assert s.focus.has_overlay("memory-inspector")
+    assert has_focus_effect(e2.effects, "memory-inspector-list")
+
+    // Third Escape closes the drawer and restores the captured composer.
+    let e3 = anvil.preferences.handle_key_event(mut s, event_key(.Escape, plain_mods()), .Windows)
+    assert e3.consumed
+    assert !s.focus.has_overlay("memory-inspector")
+    assert has_focus_effect(e3.effects, "composer")
+    assert !s.stopping_selected
+
+    // Fourth Escape requests exactly one targeted stop for the selected turn.
+    let e4 = anvil.preferences.handle_key_event(mut s, event_key(.Escape, plain_mods()), .Windows)
+    assert e4.consumed
+    assert has_stop_route(e4.effects, "turn-live-1")
+    assert s.stopping_selected
+    assert s.selected_thread_id is .Some("thread-live")
+
+    // Repeated Escape never duplicates the stop request.
+    for _ in 0..3u64 {
+        let repeated = anvil.preferences.handle_key_event(mut s, event_key(.Escape, plain_mods()), .Windows)
+        assert repeated.effects.len() == 0u64
+    }
+    let repeat_escape = event_key(.Escape, plain_mods())
+    repeat_escape.repeat = true
+    let repeat_out = anvil.preferences.handle_key_event(mut s, repeat_escape, .Windows)
+    assert repeat_out.consumed
+    assert repeat_out.effects.len() == 0u64
+
+    // Pending turn without a bound ID is never stopped; idle selection is inert.
+    let idle = seeded_state()
+    idle.selected_thread_id = .Some("thread-other")
+    let idle_esc = anvil.preferences.handle_key_event(mut idle, event_key(.Escape, plain_mods()), .Windows)
+    assert !idle_esc.consumed
+    assert idle_esc.effects.len() == 0u64
+    assert !idle.stopping_selected
+}
+
+test "focus restoration falls back to composer when the prior target is unavailable" {
+    let s = anvil.preferences.initial()
+    anvil.preferences.FocusState.note(mut s.focus, "switcher-option-closed")
+    let _ = anvil.preferences.push_overlay(mut s.focus, "settings", .Some("settings-theme-light"))
+    assert anvil.preferences.FocusState.current(s.focus) is .Some("settings-theme-light")
+    let restore = anvil.preferences.pop_top_overlay(mut s.focus)
+    match restore {
+        .Some(r) => {
+            assert r.closed == "settings"
+            assert r.target == "composer"
+        }
+        .None => assert false
+    }
+    assert anvil.preferences.FocusState.current(s.focus) is .Some("composer")
+    assert anvil.preferences.pop_top_overlay(mut s.focus) is .None
+
+    // Closing an arbitrary overlay restores its own prior target.
+    s.focus.current = .Some("theme-toggle")
+    let _ = anvil.preferences.push_overlay(mut s.focus, "settings", .Some("settings-theme-light"))
+    let closed = anvil.preferences.close_overlay(mut s.focus, "settings")
+    match closed {
+        .Some(r) => assert r.target == "theme-toggle"
+        .None => assert false
+    }
+    assert !s.focus.has_overlay("settings")
+}
+
+test "ui key adapter maps platform modifiers into canonical chord form" {
+    let windows = anvil.preferences.shortcut_event_from_ui(
+        ui.KeyIn.Char { ch: 'k' },
+        ui.Mods { cmd: true },
+        .Windows,
+        false,
+        false,
+        true,
+    )
+    assert anvil.preferences.resolve_shortcut(anvil.preferences.default_shortcuts(), windows, .Windows) == .Act { action: .QuickSwitcher }
+    let mac = anvil.preferences.shortcut_event_from_ui(
+        ui.KeyIn.Char { ch: 'k' },
+        ui.Mods { cmd: true },
+        .Mac,
+        false,
+        false,
+        false,
+    )
+    assert anvil.preferences.resolve_shortcut(anvil.preferences.default_shortcuts(), mac, .Mac) == .Act { action: .QuickSwitcher }
+    let extra = anvil.preferences.shortcut_event_from_ui(
+        ui.KeyIn.Char { ch: 'k' },
+        ui.Mods { cmd: true, shift: true },
+        .Mac,
+        false,
+        false,
+        false,
+    )
+    assert anvil.preferences.resolve_shortcut(anvil.preferences.default_shortcuts(), extra, .Mac) == .Ignore
+}

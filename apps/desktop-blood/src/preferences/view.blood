@@ -1,0 +1,631 @@
+namespace anvil.preferences
+
+// Native Blood view for the preferences lane: quick switcher overlay and the
+// appearance/server settings dialog. Pure: reads state and emits Intent.Activate
+// with stable control keys. No file, network or platform calls occur here.
+
+struct ViewStyles {
+    dialog: ui.StyleId
+    card: ui.StyleId
+    heading: ui.StyleId
+    label: ui.StyleId
+    muted: ui.StyleId
+    accent: ui.StyleId
+    warning: ui.StyleId
+    danger: ui.StyleId
+    button: ui.StyleId
+    option: ui.StyleId
+    option_selected: ui.StyleId
+    option_title: ui.StyleId
+    option_title_selected: ui.StyleId
+    disabled_button: ui.StyleId
+    backdrop: ui.StyleId
+}
+
+struct Palette {
+    text: ui.Color
+    muted: ui.Color
+    bg: ui.Color
+    card: ui.Color
+    border: ui.Color
+    subtle: ui.Color
+    brand: ui.Color
+    fill: ui.Color
+    warning: ui.Color
+    danger: ui.Color
+    white: ui.Color
+}
+
+priv fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            text: ui.Color.srgb(237u8, 237u8, 237u8, 1.0)
+            muted: ui.Color.srgb(179u8, 179u8, 179u8, 1.0)
+            bg: ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+            card: ui.Color.srgb(15u8, 15u8, 15u8, 1.0)
+            border: ui.Color.srgb(38u8, 38u8, 38u8, 1.0)
+            subtle: ui.Color.srgb(25u8, 25u8, 25u8, 1.0)
+            brand: ui.Color.srgb(82u8, 161u8, 255u8, 1.0)
+            fill: ui.Color.srgb(44u8, 103u8, 197u8, 1.0)
+            warning: ui.Color.srgb(241u8, 202u8, 128u8, 1.0)
+            danger: ui.Color.srgb(248u8, 113u8, 113u8, 1.0)
+            white: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        }
+    } else {
+        Palette {
+            text: ui.Color.srgb(23u8, 23u8, 23u8, 1.0)
+            muted: ui.Color.srgb(82u8, 82u8, 82u8, 1.0)
+            bg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            card: ui.Color.srgb(250u8, 250u8, 250u8, 1.0)
+            border: ui.Color.srgb(229u8, 229u8, 229u8, 1.0)
+            subtle: ui.Color.srgb(240u8, 240u8, 240u8, 1.0)
+            brand: ui.Color.srgb(36u8, 92u8, 180u8, 1.0)
+            fill: ui.Color.srgb(44u8, 103u8, 197u8, 1.0)
+            warning: ui.Color.srgb(135u8, 96u8, 22u8, 1.0)
+            danger: ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+            white: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+        }
+    }
+}
+
+priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, dark: bool) -> ViewStyles {
+    let p = palette(dark)
+    let dialog = v.style(ui.Style {
+        pad: ui.Insets.all(12.0)
+        bg: .Some(p.bg)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 0.0
+        color: .Some(p.text)
+    })
+    let card = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        bg: .Some(p.card)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 8.0
+        color: .Some(p.text)
+    })
+    let heading = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    })
+    let label = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    })
+    let muted = v.style(ui.Style {
+        color: .Some(p.muted)
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+    let accent = v.style(ui.Style {
+        color: .Some(p.brand)
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+    let warning = v.style(ui.Style {
+        color: .Some(p.warning)
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+    let danger = v.style(ui.Style {
+        color: .Some(p.danger)
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+    })
+    let button = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(p.subtle)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(p.text)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let option = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 5.0)
+        bg: .Some(p.subtle)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(p.text)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let option_selected = v.style(ui.Style {
+        pad: ui.Insets.xy(9.0, 5.0)
+        bg: .Some(p.fill)
+        border: .Some(p.fill)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(p.white)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let option_title = v.style(ui.Style {
+        color: .Some(p.text)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    let option_title_selected = v.style(ui.Style {
+        color: .Some(p.white)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    let disabled_button = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(p.subtle)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(p.muted)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        opacity: 0.45
+    })
+    let backdrop = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.32))
+    })
+    ViewStyles {
+        dialog: dialog
+        card: card
+        heading: heading
+        label: label
+        muted: muted
+        accent: accent
+        warning: warning
+        danger: danger
+        button: button
+        option: option
+        option_selected: option_selected
+        option_title: option_title
+        option_title_selected: option_title_selected
+        disabled_button: disabled_button
+        backdrop: backdrop
+    }
+}
+
+priv fn activate(control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: control.clone()
+        value: value.clone()
+    }
+}
+
+priv fn activate_owned(control: str, move value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: control.clone()
+        value: move value
+    }
+}
+
+priv fn action_button(
+    mut v: ui.View<anvil.contracts.Intent>,
+    key: str,
+    label: str,
+    enabled: bool,
+    styles: ViewStyles,
+    click_label: str,
+    move msg: anvil.contracts.Intent,
+) {
+    if enabled {
+        v.button_styled(key, label, styles.button, move msg)
+    } else {
+        v.button_styled(key, label, styles.disabled_button, activate(CONTROL_NOOP, ""))
+        v.describe(ui.DISABLED, "")
+    }
+    if click_label.len() > 0u64 {
+        v.describe_click_label(click_label)
+    }
+}
+
+priv fn option_button(
+    mut v: ui.View<anvil.contracts.Intent>,
+    key: str,
+    visible: str,
+    click_label: str,
+    selected: bool,
+    styles: ViewStyles,
+    move msg: anvil.contracts.Intent,
+) {
+    if selected {
+        v.button_styled(key, visible, styles.option_selected, move msg)
+    } else {
+        v.button_styled(key, visible, styles.option, move msg)
+    }
+    v.describe_radio(selected)
+    if click_label.len() > 0u64 {
+        v.describe_click_label(click_label)
+    }
+}
+
+priv fn panel_width(available: f32, preferred: f32, minimum: f32) -> f32 {
+    let floor = if available < minimum { available } else { minimum }
+    let gutter_cap = available - 40.0
+    let max_w = if gutter_cap > floor { gutter_cap } else { floor }
+    let chosen = if preferred < max_w { preferred } else { max_w }
+    if chosen < 0.0 { 0.0 } else { chosen }
+}
+
+priv fn server_empty_label() -> str {
+    "Default (${anvil.contracts.default_server_url()})"
+}
+
+priv fn saved_server_label(s: State) -> str {
+    let saved = s.preferences.server_url.clone()
+    match saved {
+        .Some(url) => url.clone()
+        .None => server_empty_label()
+    }
+}
+
+pub fn switch_blocked_text(reason: str) -> str {
+    "Server switching is unavailable: ${reason}"
+}
+
+pub fn preferences_save_error_text(error: str) -> str {
+    "Could not save settings: ${error}. Your active settings remain applied in memory."
+}
+
+priv fn switcher_empty_message(s: State) -> str {
+    let query = s.switcher.query.trim()
+    if s.threads.len() == 0u64 {
+        return "No conversations available yet.".clone()
+    }
+    if query.len() > 0u64 {
+        return "No conversations match \"${query}\".".clone()
+    }
+    "No conversations match.".clone()
+}
+
+priv fn switcher_status_message(s: State, count: u64) -> Option<str> {
+    if count == 0u64 {
+        return .None
+    }
+    let query = s.switcher.query.trim()
+    if query.len() == 0u64 {
+        if count == 1u64 {
+            return .Some("1 conversation available.".clone())
+        }
+        return .Some("${count} conversations available.".clone())
+    }
+    if count == 1u64 {
+        return .Some("1 conversation matches \"${query}\".".clone())
+    }
+    .Some("${count} conversations match \"${query}\".".clone())
+}
+
+// Exported for lead composition: renders only the appearance/server controls so
+// another dialog shell can host them without duplicating the settings-dialog key.
+pub fn view_preferences_controls(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let styles = make_styles(mut v, s.preferences.theme.is_dark())
+    render_preferences_section(mut v, s, styles)
+}
+
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    if !s.settings_open && !s.switcher.open {
+        return
+    }
+    let styles = make_styles(mut v, s.preferences.theme.is_dark())
+    v.stack("preferences-root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: ui.StyleId.none() }) { mut v =>
+        if s.settings_open {
+            render_settings(mut v, s, frame, styles)
+        }
+        if s.switcher.open {
+            render_switcher(mut v, s, frame, styles)
+        }
+    }
+}
+
+priv fn render_settings(mut v: ui.View<anvil.contracts.Intent>, s: State, frame: anvil.contracts.FrameContext, styles: ViewStyles) {
+    let width = panel_width(frame.width, 420.0, 240.0)
+    if width <= 0.0 {
+        return
+    }
+    let dialog_box = ui.Box {
+        w: .Fixed { pt: width }
+        h: .Fill
+        gap: 8.0
+        style: styles.dialog
+    }
+    v.row("settings-layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, justify: .End, align: .Start }) { mut v =>
+        v.col(SETTINGS_DIALOG_KEY, dialog_box) { mut v =>
+            v.describe_dialog()
+            v.describe_pane_title("Settings")
+            if !s.switcher.open {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, activate(CONTROL_KEY_ESCAPE, ""))
+            }
+            v.row("settings-header-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box(SETTINGS_DIALOG_TITLE_KEY, "Settings", .Fill, .Hug, styles.heading)
+                v.describe_heading()
+                action_button(
+                    mut v,
+                    SETTINGS_DIALOG_CLOSE_KEY,
+                    "Close",
+                    true,
+                    styles,
+                    "Close settings and restore focus to the trigger",
+                    activate(CONTROL_CLOSE_SETTINGS, ""),
+                )
+            }
+            v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                v.col("settings-content", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    render_preferences_section(mut v, s, styles)
+                }
+            }
+        }
+    }
+}
+
+priv fn render_preferences_section(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    v.col(SETTINGS_PREFERENCES_SECTION_KEY, ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: styles.card }) { mut v =>
+        v.describe_pane_title("Appearance and server settings")
+        v.text_box(SETTINGS_PREFERENCES_TITLE_KEY, "Appearance and server", .Fill, .Hug, styles.heading)
+        v.describe_heading()
+
+        if s.preferences_load_warning is .Some(warning) {
+            v.text_box(SETTINGS_PREFERENCES_WARNING_KEY, warning.clone(), .Fill, .Hug, styles.warning)
+            v.describe_live_polite()
+        }
+        if s.prefs_store.last_error is .Some(error) {
+            let message = preferences_save_error_text(error.clone())
+            v.col(SETTINGS_PREFERENCES_ERROR_KEY, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.describe_live_polite()
+                v.text_box("settings-preferences-error-text", message, .Fill, .Hug, styles.danger)
+                action_button(
+                    mut v,
+                    SETTINGS_PREFERENCES_RETRY_KEY,
+                    "Retry save",
+                    true,
+                    styles,
+                    "Retry saving the active appearance and server preferences",
+                    activate(CONTROL_PREFERENCES_RETRY, ""),
+                )
+            }
+        }
+
+        v.col("settings-theme-block", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            let theme_label = s.preferences.theme.label()
+            v.text_box(SETTINGS_THEME_CURRENT_KEY, "Theme: ${theme_label}", .Fill, .Hug, styles.label)
+            v.row(SETTINGS_THEME_GROUP_KEY, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                for i in 0..2u64 {
+                    let option_theme: ThemePreference = if i == 0u64 { .Light } else { .Dark }
+                    let selected = s.preferences.theme == option_theme
+                    let name = option_theme.label()
+                    let visible = if selected { "${name} ✓ Selected" } else { name.clone() }
+                    option_button(
+                        mut v,
+                        theme_option_key(option_theme),
+                        visible,
+                        "Theme: ${name}",
+                        selected,
+                        styles,
+                        activate(
+                            if option_theme == .Light { CONTROL_THEME_LIGHT } else { CONTROL_THEME_DARK },
+                            "",
+                        ),
+                    )
+                }
+            }
+        }
+
+        v.col("settings-scale-block", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            let current = s.preferences.text_scale_percent
+            v.text_box(SETTINGS_SCALE_CURRENT_KEY, "Text scale: ${current}%", .Fill, .Hug, styles.label)
+            v.row(SETTINGS_SCALE_GROUP_KEY, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                for i in 0..TEXT_SCALE_PRESETS.len() {
+                    let percent = TEXT_SCALE_PRESETS[i]
+                    let selected = current == percent
+                    let visible = if selected { "${percent}% ✓" } else { "${percent}%" }
+                    option_button(
+                        mut v,
+                        text_scale_option_key(percent),
+                        visible,
+                        "Text scale: ${percent}%",
+                        selected,
+                        styles,
+                        activate(CONTROL_TEXT_SCALE, "${percent}"),
+                    )
+                }
+            }
+        }
+
+        v.row("settings-appearance-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            action_button(
+                mut v,
+                SETTINGS_APPEARANCE_RESET_KEY,
+                "Reset appearance",
+                true,
+                styles,
+                "Restore the default Light theme and 100% text scale and save",
+                activate(CONTROL_APPEARANCE_RESET, ""),
+            )
+        }
+
+        let blocked = server_switch_blocked_reason(s)
+        let blocked_text = match blocked.clone() {
+            .Some(reason) => reason.clone()
+            .None => "".clone()
+        }
+        let switch_desc = if blocked is .Some(_) {
+            blocked_text.clone()
+        } else {
+            "Validate the server URL and switch the active connection".clone()
+        }
+        let reset_desc = if blocked is .Some(_) {
+            blocked_text.clone()
+        } else {
+            "Reset the saved server preference to ${anvil.contracts.default_server_url()} and reconnect".clone()
+        }
+        let saved_label = saved_server_label(s)
+
+        v.col(SETTINGS_SERVER_SECTION_KEY, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.describe_pane_title("Server selection")
+            v.text_box(SETTINGS_SERVER_TITLE_KEY, "Server", .Fill, .Hug, styles.label)
+            v.describe_heading()
+            v.text_box(SETTINGS_SERVER_CURRENT_KEY, "Current server: ${s.active_server}", .Fill, .Hug, styles.muted)
+            v.text_box(SETTINGS_SERVER_SAVED_KEY, "Saved preference: ${saved_label}", .Fill, .Hug, styles.muted)
+            v.field(
+                SETTINGS_SERVER_INPUT_KEY,
+                "Server URL",
+                s.server_url_input,
+                ui.FieldSpec {},
+                |move value| activate_owned(CONTROL_SERVER_INPUT, move value),
+            )
+            v.row("settings-server-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                action_button(
+                    mut v,
+                    SETTINGS_SERVER_SWITCH_KEY,
+                    "Switch server",
+                    blocked is .None,
+                    styles,
+                    switch_desc,
+                    activate(CONTROL_SERVER_SWITCH, ""),
+                )
+                action_button(
+                    mut v,
+                    SETTINGS_SERVER_RESET_KEY,
+                    "Reset server",
+                    blocked is .None,
+                    styles,
+                    reset_desc,
+                    activate(CONTROL_SERVER_RESET, ""),
+                )
+            }
+            if blocked is .Some(reason) {
+                v.text_box(SETTINGS_SERVER_BLOCKED_KEY, switch_blocked_text(reason.clone()), .Fill, .Hug, styles.warning)
+                v.describe_live_polite()
+            }
+            if s.server_switch_error is .Some(error) {
+                v.text_box(SETTINGS_SERVER_ERROR_KEY, error.clone(), .Fill, .Hug, styles.danger)
+                v.describe_live_polite()
+            }
+            v.text_box(SETTINGS_SERVER_PRECEDENCE_KEY, SETTINGS_SERVER_PRECEDENCE_COPY, .Fill, .Hug, styles.muted)
+        }
+    }
+}
+
+priv fn render_switcher(mut v: ui.View<anvil.contracts.Intent>, s: State, frame: anvil.contracts.FrameContext, styles: ViewStyles) {
+    let width = panel_width(frame.width, 520.0, 220.0)
+    if width <= 0.0 {
+        return
+    }
+    let results = switcher_results(s)
+    let selected_id = match effective_switcher_selected_id(s) {
+        .Some(id) => id
+        .None => "".clone()
+    }
+    let status = switcher_status_message(s, results.len())
+
+    v.stack(SWITCHER_BACKDROP_KEY, ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: styles.backdrop }) { mut v =>
+        v.col("switcher-center", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Center }) { mut v =>
+            v.col(SWITCHER_DIALOG_KEY, ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 8.0, style: styles.dialog }) { mut v =>
+                v.describe_dialog()
+                v.describe_pane_title("Quick switcher")
+                v.key(ui.KeyIn.Escape, ui.Mods {}, activate(CONTROL_KEY_ESCAPE, ""))
+                v.row("switcher-header-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box(SWITCHER_TITLE_KEY, "Quick switcher", .Fill, .Hug, styles.heading)
+                    v.describe_heading()
+                    action_button(
+                        mut v,
+                        SWITCHER_CLOSE_KEY,
+                        "Close",
+                        true,
+                        styles,
+                        "Close quick switcher",
+                        activate(CONTROL_SWITCHER_DISMISS, ""),
+                    )
+                }
+                v.text_box(
+                    SWITCHER_SHORTCUTS_KEY,
+                    "Search conversations by title. Shortcut: Ctrl+K (Windows/Linux) or Cmd+K (macOS).",
+                    .Fill,
+                    .Hug,
+                    styles.muted,
+                )
+                v.field(
+                    SWITCHER_SEARCH_KEY,
+                    "Search conversations",
+                    s.switcher.query,
+                    ui.FieldSpec {},
+                    |move value| activate_owned(CONTROL_SWITCHER_QUERY, move value),
+                )
+                v.on_key(ui.KeyIn.Down, ui.Mods {}, activate(CONTROL_SWITCHER_DOWN, ""))
+                v.on_key(ui.KeyIn.Up, ui.Mods {}, activate(CONTROL_SWITCHER_UP, ""))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, activate(CONTROL_SWITCHER_SELECT, ""))
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, activate(CONTROL_SWITCHER_DISMISS, ""))
+                if status is .Some(text) {
+                    v.text_box(SWITCHER_STATUS_KEY, text, .Fill, .Hug, styles.accent)
+                    v.describe_live_polite()
+                }
+                v.scroll("switcher-scroll", ui.Box { w: .Fill, h: .Hug, max_h: 240.0, gap: 4.0 }) { mut v =>
+                    v.col(SWITCHER_LIST_KEY, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.describe_pane_title("Conversation results")
+                        if results.len() == 0u64 {
+                            v.text_box(SWITCHER_EMPTY_KEY, switcher_empty_message(s), .Fill, .Hug, styles.muted)
+                            v.describe_live_polite()
+                        } else {
+                            for i in 0..results.len() {
+                                let t = results[i].clone()
+                                let option_key = switcher_option_key(t.id.clone())
+                                let is_selected = selected_id == t.id
+                                let option_style = if is_selected { styles.option_selected } else { styles.option }
+                                v.col(option_key, ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: option_style }) { mut v =>
+                                    v.on_click(activate(CONTROL_SWITCHER_PICK, t.id.clone()))
+                                    v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                                    let title_style = if is_selected { styles.option_title_selected } else { styles.option_title }
+                                    v.text_box(switcher_option_title_key(t.id.clone()), t.title.clone(), .Fill, .Hug, title_style)
+                                    v.text_box(switcher_option_id_key(t.id.clone()), "ID: ${t.id}", .Fill, .Hug, if is_selected { styles.option_title_selected } else { styles.muted })
+                                    if is_selected {
+                                        v.text_box(switcher_option_selected_key(t.id.clone()), "Selected", .Fill, .Hug, styles.option_title_selected)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                v.text_box(
+                    SWITCHER_HINT_KEY,
+                    "Type to filter by title. Up/Down moves the selection. Enter opens it. Escape closes without selecting.",
+                    .Fill,
+                    .Hug,
+                    styles.muted,
+                )
+            }
+        }
+    }
+}
+
+// Maps lane logical focus target names to the node id paths declared above.
+// Returns None for keys owned by other lanes (composer, theme-toggle, ...),
+// which the lead resolves against its window composition.
+pub fn focus_target_id(target: str) -> Option<ui.Id> {
+    let root = ui.key("preferences-root")
+    let settings_dialog = root.child("settings-layer").child(SETTINGS_DIALOG_KEY)
+    let content = settings_dialog.child("settings-scroll").child("settings-content")
+    let section = content.child(SETTINGS_PREFERENCES_SECTION_KEY)
+    if target == FOCUS_SWITCHER_SEARCH {
+        return .Some(root.child(SWITCHER_BACKDROP_KEY).child("switcher-center").child(SWITCHER_DIALOG_KEY).child(SWITCHER_SEARCH_KEY))
+    }
+    if target == SWITCHER_CLOSE_KEY {
+        return .Some(root.child(SWITCHER_BACKDROP_KEY).child("switcher-center").child(SWITCHER_DIALOG_KEY).child("switcher-header-row").child(SWITCHER_CLOSE_KEY))
+    }
+    if target == SETTINGS_DIALOG_CLOSE_KEY {
+        return .Some(settings_dialog.child("settings-header-row").child(SETTINGS_DIALOG_CLOSE_KEY))
+    }
+    if target == SETTINGS_THEME_LIGHT_KEY || target == SETTINGS_THEME_DARK_KEY {
+        return .Some(section.child("settings-theme-block").child(SETTINGS_THEME_GROUP_KEY).child(target))
+    }
+    if target == text_scale_option_key(80u64) || target == text_scale_option_key(100u64) || target == text_scale_option_key(120u64) {
+        return .Some(section.child("settings-scale-block").child(SETTINGS_SCALE_GROUP_KEY).child(target))
+    }
+    if target == SETTINGS_APPEARANCE_RESET_KEY {
+        return .Some(section.child("settings-appearance-actions").child(SETTINGS_APPEARANCE_RESET_KEY))
+    }
+    if target == SETTINGS_SERVER_INPUT_KEY {
+        return .Some(section.child(SETTINGS_SERVER_SECTION_KEY).child(SETTINGS_SERVER_INPUT_KEY))
+    }
+    if target == SETTINGS_SERVER_SWITCH_KEY || target == SETTINGS_SERVER_RESET_KEY {
+        return .Some(section.child(SETTINGS_SERVER_SECTION_KEY).child("settings-server-actions").child(target))
+    }
+    if target == SETTINGS_PREFERENCES_RETRY_KEY {
+        return .Some(section.child(SETTINGS_PREFERENCES_ERROR_KEY).child(SETTINGS_PREFERENCES_RETRY_KEY))
+    }
+    .None
+}

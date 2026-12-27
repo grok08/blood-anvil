@@ -1,0 +1,653 @@
+namespace anvil.tests.preferences
+
+priv const SERVER_A: str = "http://127.0.0.1:4010"
+priv const SERVER_B: str = "http://127.0.0.1:4020"
+priv const SERVER_ENV: str = "http://127.0.0.1:4030"
+priv const SERVER_CLI: str = "http://127.0.0.1:4040"
+
+priv fn frame(server: str, generation: u64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: server.clone(), generation: generation }
+        now_seconds: 0.0
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+priv fn validation_message(raw: str) -> str {
+    match anvil.preferences.validate_server_origin(raw) {
+        .Ok(_) => ""
+        .Err(e) => e.message
+    }
+}
+
+priv fn health_msg(server: str, generation: u64, version: str) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg {
+        key: anvil.contracts.RequestKey {
+            scope: anvil.contracts.Scope { server: server.clone(), generation: generation }
+            request_id: 1u64
+            operation: "health"
+            entity: "health"
+        }
+        owner: .Preferences
+        reply: .Health(anvil.contracts.Health { ok: true, version: version.clone() })
+    }
+}
+
+priv fn save_ack_msg(server: str, generation: u64, revision: u64, ok: bool) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg {
+        key: anvil.contracts.RequestKey {
+            scope: anvil.contracts.Scope { server: server.clone(), generation: generation }
+            request_id: revision
+            operation: anvil.preferences.PREFERENCES_SAVE_OPERATION
+            entity: "preferences"
+        }
+        owner: .Preferences
+        reply: .Flag(ok)
+    }
+}
+
+priv fn save_failed_msg(server: str, generation: u64, revision: u64, message: str) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg {
+        key: anvil.contracts.RequestKey {
+            scope: anvil.contracts.Scope { server: server.clone(), generation: generation }
+            request_id: revision
+            operation: anvil.preferences.PREFERENCES_SAVE_OPERATION
+            entity: "preferences"
+        }
+        owner: .Preferences
+        reply: .Failed(anvil.contracts.Fault { kind: .Filesystem, message: message.clone() })
+    }
+}
+
+priv fn state_on_a() -> anvil.preferences.State {
+    let prefs = anvil.preferences.Preferences {
+        theme: .Light
+        text_scale_percent: 100u64
+        server_url: .Some(SERVER_A)
+    }
+    let loaded = anvil.preferences.PreferencesLoad { preferences: prefs, warning: .None }
+    let resolved = anvil.preferences.ResolvedServer { origin: SERVER_A, source: .SavedPreference }
+    anvil.preferences.from_load(loaded, resolved, true)
+}
+
+test "preferences helpers round trip and corrupt variants are safe" {
+    let p = anvil.preferences.Preferences {
+        theme: .Dark
+        text_scale_percent: 120u64
+        server_url: .Some(SERVER_A)
+    }
+    let encoded = anvil.preferences.encode_preferences(p.clone())
+    assert encoded.starts_with("ANVIL-PREFERENCES-V1\n")
+    assert encoded.contains("version\t1\n")
+    assert encoded.contains("theme\tdark\n")
+    assert encoded.contains("text_scale\t120\n")
+    assert encoded.contains("server_url\t${SERVER_A}\n")
+    let load = anvil.preferences.decode_preferences(encoded.clone())
+    assert load.preferences == p
+    assert load.warning is .None
+    assert anvil.preferences.Preferences.text_scale(p.clone()) > 1.19
+
+    let with_unknown = "${encoded}future_field\tignored\nfuture_escaped\ta\\tb\n"
+    let unknown_load = anvil.preferences.decode_preferences(with_unknown)
+    assert unknown_load.preferences == p
+    assert unknown_load.warning is .None
+
+    let escaped = anvil.preferences.encode_preferences(anvil.preferences.Preferences {
+        theme: .Light
+        text_scale_percent: 100u64
+        server_url: .Some("http://127.0.0.1:4010\tbad")
+    })
+    assert escaped.contains("server_url\thttp://127.0.0.1:4010\\tbad\n")
+    let escaped_load = anvil.preferences.decode_preferences(escaped)
+    assert escaped_load.preferences.theme == .Light
+    assert escaped_load.preferences.server_url is .None
+    assert escaped_load.warning is .Some("Saved server preference was invalid and was ignored.")
+
+    let corrupt: Vec<str> = [
+        ""
+        "{not json"
+        "OTHER\nversion\t1\ntheme\tdark\n"
+        "ANVIL-PREFERENCES-V1\nmissing-tab\n"
+        "ANVIL-PREFERENCES-V1\nversion\t2\ntheme\tdark\n"
+        "ANVIL-PREFERENCES-V1\nversion\t1\ntheme\tdark\nkey\tbad\\\n"
+        "ANVIL-PREFERENCES-V1\nversion\t1\nversion\t1\n"
+        "ANVIL-PREFERENCES-V1\nversion\tx\ntheme\tdark\n"
+        "\tvalue\n"
+            "ANVIL-PREFERENCES-V1\nversion\t1\ntheme\tdark\textra\n"
+    ]
+    for raw in corrupt {
+        let bad = anvil.preferences.decode_preferences(raw)
+        assert bad.preferences == anvil.preferences.Preferences.defaults()
+        assert bad.warning is .Some(_)
+        if bad.warning is .Some(warning) {
+            assert warning.contains("Saved")
+        }
+    }
+
+    let invalid = "ANVIL-PREFERENCES-V1\nversion\t1\ntheme\tneon\ntext_scale\t999\nserver_url\thttp://user:secret@127.0.0.1:3001\n"
+    let invalid_load = anvil.preferences.decode_preferences(invalid)
+    assert invalid_load.preferences == anvil.preferences.Preferences.defaults()
+    match invalid_load.warning {
+        .Some(warning) => {
+            assert warning.contains("Saved")
+            assert !warning.contains("secret")
+            assert !warning.contains("127.0.0.1")
+        }
+        .None => assert false
+    }
+    assert anvil.preferences.TEXT_SCALE_PRESETS[0] == 80u64
+    assert anvil.preferences.TEXT_SCALE_PRESETS[1] == 100u64
+    assert anvil.preferences.TEXT_SCALE_PRESETS[2] == 120u64
+    assert anvil.preferences.MIN_TEXT_SCALE_PERCENT == 80u64
+    assert anvil.preferences.DEFAULT_TEXT_SCALE_PERCENT == 100u64
+    assert anvil.preferences.MAX_TEXT_SCALE_PERCENT == 120u64
+}
+
+test "server validation accepts loopback origins and rejects unsafe targets safely" {
+    assert anvil.preferences.validate_server_origin("http://127.0.0.1:4010") == .Ok(SERVER_A)
+    assert anvil.preferences.validate_server_origin("  http://127.0.0.1:4010/  ") == .Ok(SERVER_A)
+    assert anvil.preferences.validate_server_origin("http://localhost:4010") == .Ok("http://localhost:4010")
+    assert anvil.preferences.validate_server_origin("http://LOCALHOST:4010") == .Ok("http://localhost:4010")
+    assert anvil.preferences.validate_server_origin("http://[::1]:4010") == .Ok("http://[::1]:4010")
+    assert validation_message("").contains("Enter a server URL")
+    assert validation_message("   ").contains("Enter a server URL")
+    let rejected: Vec<str> = [
+        "https://127.0.0.1:3001"
+        "http://example.test:3001"
+        "http://10.0.0.5:3001"
+        "http://user:secret@127.0.0.1:3001"
+        "http://127.0.0.1:3001/api"
+        "http://127.0.0.1:3001/?token=secret"
+        "http://127.0.0.1:3001/#frag"
+        "ftp://127.0.0.1:3001"
+        "not a url"
+        "http://127.0.0.1"
+        "http://127.0.0.1:"
+        "http://127.0.0.1:0"
+        "http://127.0.0.1:65536"
+        "http://127.0.0.1:abc"
+        "http://[::2]:4010"
+        "http://[::1]"
+    ]
+    for url in rejected {
+        let error = validation_message(url)
+        assert error.contains("Invalid server URL")
+        assert !error.contains("secret")
+        assert !error.contains("example.test")
+        assert !error.contains("10.0.0.5")
+        assert !error.contains("token")
+    }
+    assert validation_message("http://user:secret@127.0.0.1:3001").contains("credentials")
+}
+
+test "startup precedence cli env saved default and CLI overrides preserve saved preference" {
+    let cli = anvil.preferences.resolve_startup_server(.Some(SERVER_CLI), .Some(SERVER_ENV), .Some(SERVER_A))
+    match cli {
+        .Ok(r) => {
+            assert r.origin == SERVER_CLI
+            assert r.source == .Cli
+        }
+        .Err(_) => assert false
+    }
+    match anvil.preferences.resolve_startup_server(.None, .Some(SERVER_ENV), .Some(SERVER_A)) {
+        .Ok(r) => {
+            assert r.origin == SERVER_ENV
+            assert r.source == .Environment
+        }
+        .Err(_) => assert false
+    }
+    match anvil.preferences.resolve_startup_server(.None, .None, .Some(SERVER_A)) {
+        .Ok(r) => {
+            assert r.origin == SERVER_A
+            assert r.source == .SavedPreference
+        }
+        .Err(_) => assert false
+    }
+    match anvil.preferences.resolve_startup_server(.None, .None, .None) {
+        .Ok(r) => {
+            assert r.origin == anvil.contracts.default_server_url()
+            assert r.source == .Default
+        }
+        .Err(_) => assert false
+    }
+    match anvil.preferences.resolve_startup_server(.Some("http://example.test:1"), .None, .None) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("Invalid server URL")
+    }
+    let invalid_saved = anvil.preferences.decode_preferences("ANVIL-PREFERENCES-V1\nversion\t1\ntheme\tdark\ntext_scale\t100\nserver_url\thttp://user:secret@127.0.0.1:3001\n")
+    assert invalid_saved.preferences.server_url is .None
+    assert invalid_saved.warning is .Some(_)
+    match anvil.preferences.resolve_startup_server(.None, .None, invalid_saved.preferences.server_url.clone()) {
+        .Ok(r) => assert r.origin == anvil.contracts.default_server_url()
+        .Err(_) => assert false
+    }
+
+    let args: Vec<str> = ["--scene", "switcher", "--server", SERVER_CLI, "--other"]
+    match anvil.preferences.extract_cli_server(args) {
+        .Ok(.Some(value)) => assert value == SERVER_CLI
+        _ => assert false
+    }
+    let eq_args: Vec<str> = ["--server=${SERVER_A}"]
+    match anvil.preferences.extract_cli_server(eq_args) {
+        .Ok(.Some(value)) => assert value == SERVER_A
+        _ => assert false
+    }
+    let missing: Vec<str> = ["--server"]
+    match anvil.preferences.extract_cli_server(missing) {
+        .Err(e) => assert e.message.contains("Invalid server URL")
+        .Ok(_) => assert false
+    }
+
+    // CLI override applies to the run without overwriting the saved preference on theme save.
+    let saved_prefs = anvil.preferences.Preferences { theme: .Light, text_scale_percent: 100u64, server_url: .Some(SERVER_A) }
+    let loaded = anvil.preferences.PreferencesLoad { preferences: saved_prefs, warning: .None }
+    let resolved = anvil.preferences.ResolvedServer { origin: SERVER_CLI, source: .Cli }
+    let s = anvil.preferences.from_load(loaded, resolved, true)
+    assert s.active_server == SERVER_CLI
+    match s.preferences.server_url {
+        .Some(url) => assert url == SERVER_A
+        .None => assert false
+    }
+    assert s.prefs_store.next_revision == 0u64
+    assert anvil.preferences.set_theme_preference(mut s, .Dark)
+    let pending = match anvil.preferences.take_pending_save(mut s) {
+        .Some(p) => p
+        .None => { assert false; return }
+    }
+    assert pending.preferences.theme == .Dark
+    match pending.preferences.server_url {
+        .Some(url) => assert url == SERVER_A
+        .None => assert false
+    }
+}
+
+test "preferences store coalesces revisions and rejects stale duplicate and out of range acks" {
+    let s = anvil.preferences.initial()
+    assert !anvil.preferences.retry_preferences_save(mut s)
+    assert !anvil.preferences.set_theme_preference(mut s, .Light)
+    anvil.preferences.attach_store(mut s)
+    assert anvil.preferences.set_theme_preference(mut s, .Dark)
+    assert s.prefs_store.latest_revision == 1u64
+    assert s.prefs_store.is_saving()
+    assert anvil.preferences.set_text_scale_percent(mut s, 120u64)
+    assert s.prefs_store.latest_revision == 2u64
+    let pending = match anvil.preferences.take_pending_save(mut s) {
+        .Some(p) => p
+        .None => { assert false; return }
+    }
+    assert pending.revision == 2u64
+    assert pending.preferences.theme == .Dark
+    assert pending.preferences.text_scale_percent == 120u64
+    assert anvil.preferences.take_pending_save(mut s) is .None
+    assert !anvil.preferences.apply_preferences_ack(mut s, anvil.preferences.PreferencesAck { revision: 0u64, result: .Ok(()) })
+    assert !anvil.preferences.apply_preferences_ack(mut s, anvil.preferences.PreferencesAck { revision: 999u64, result: .Ok(()) })
+    assert !anvil.preferences.apply_preferences_ack(mut s, anvil.preferences.PreferencesAck { revision: 1u64, result: .Ok(()) })
+    assert anvil.preferences.apply_preferences_ack(mut s, anvil.preferences.PreferencesAck { revision: 2u64, result: .Ok(()) })
+    assert !s.prefs_store.is_saving()
+    assert !anvil.preferences.apply_preferences_ack(mut s, anvil.preferences.PreferencesAck { revision: 2u64, result: .Ok(()) })
+    // Same desired snapshot is not queued twice.
+    assert !s.prefs_store.queue_save(s.preferences.clone())
+    // Forced reset queues even at the current snapshot.
+    assert s.prefs_store.queue_save_force(s.preferences.clone())
+    assert s.prefs_store.latest_revision == 3u64
+}
+
+test "failed preferences write keeps active settings, reports safe error and retry succeeds" {
+    let s = anvil.preferences.initial()
+    anvil.preferences.attach_store(mut s)
+    assert anvil.preferences.set_theme_preference(mut s, .Dark)
+    assert anvil.preferences.set_text_scale_percent(mut s, 120u64)
+    let _ = anvil.preferences.take_pending_save(mut s)
+    // Ack revision 1 as stale/failed cannot override newer revision 2.
+    assert !anvil.preferences.apply_preferences_ack(mut s, anvil.preferences.PreferencesAck { revision: 1u64, result: .Err("simulated disk failure") })
+    let failed = anvil.preferences.apply_preferences_ack(mut s, anvil.preferences.PreferencesAck { revision: 2u64, result: .Err("simulated disk failure") })
+    assert failed
+    assert s.preferences.theme == .Dark
+    assert s.preferences.text_scale_percent == 120u64
+    match anvil.preferences.preferences_save_error(s) {
+        .Some(message) => assert message == "simulated disk failure"
+        .None => assert false
+    }
+    assert !s.prefs_store.is_saving()
+    assert anvil.preferences.retry_preferences_save(mut s)
+    let pending = match anvil.preferences.take_pending_save(mut s) {
+        .Some(p) => p
+        .None => { assert false; return }
+    }
+    assert pending.revision == 3u64
+    assert pending.preferences.theme == .Dark
+    assert anvil.preferences.apply_preferences_ack(mut s, anvil.preferences.PreferencesAck { revision: pending.revision, result: .Ok(()) })
+    assert anvil.preferences.preferences_save_error(s) is .None
+    assert s.preferences.theme == .Dark
+
+    // BackendMsg delivery maps a filesystem failure and a success acknowledgement.
+    assert anvil.preferences.set_theme_preference(mut s, .Light)
+    let p1 = match anvil.preferences.take_pending_save(mut s) { .Some(p) => p, .None => { assert false; return } }
+    let f = frame(s.active_server.clone(), s.server_generation)
+    let _ = anvil.preferences.receive(mut s, save_failed_msg(s.active_server.clone(), s.server_generation, p1.revision, "disk full"), f.clone())
+    match anvil.preferences.preferences_save_error(s) {
+        .Some(message) => assert message == "disk full"
+        .None => assert false
+    }
+    assert anvil.preferences.retry_preferences_save(mut s)
+    let p2 = match anvil.preferences.take_pending_save(mut s) { .Some(p) => p, .None => { assert false; return } }
+    let _ = anvil.preferences.receive(mut s, save_ack_msg(s.active_server.clone(), s.server_generation, p2.revision, true), f)
+    assert anvil.preferences.preferences_save_error(s) is .None
+    assert !s.prefs_store.is_saving()
+}
+
+test "appearance reset bounds and corrupt warning clearing behave deterministically" {
+    let s = anvil.preferences.initial()
+    assert anvil.preferences.set_text_scale_percent(mut s, 120u64)
+    assert s.preferences.text_scale_percent == 120u64
+    assert anvil.preferences.set_text_scale_percent(mut s, 80u64)
+    assert s.preferences.text_scale_percent == 80u64
+    for rejected in [0u64, 1u64, 79u64, 121u64, 999u64] {
+        assert !anvil.preferences.set_text_scale_percent(mut s, rejected)
+        assert s.preferences.text_scale_percent == 80u64
+    }
+    assert anvil.preferences.Preferences.text_scale(s.preferences.clone()) < 0.81
+
+    let s2 = anvil.preferences.initial()
+    s2.preferences.theme = .Dark
+    s2.preferences.text_scale_percent = 120u64
+    s2.preferences.server_url = .Some(SERVER_B)
+    s2.preferences_load_warning = .Some("Saved theme was invalid; using Light.")
+    anvil.preferences.attach_store(mut s2)
+    assert anvil.preferences.reset_appearance_preferences(mut s2)
+    assert s2.preferences.theme == .Light
+    assert s2.preferences.text_scale_percent == 100u64
+    match s2.preferences.server_url {
+        .Some(url) => assert url == SERVER_B
+        .None => assert false
+    }
+    let pending = match anvil.preferences.take_pending_save(mut s2) { .Some(p) => p, .None => { assert false; return } }
+    assert pending.preferences.theme == .Light
+    assert anvil.preferences.apply_preferences_ack(mut s2, anvil.preferences.PreferencesAck { revision: pending.revision, result: .Ok(()) })
+    assert anvil.preferences.preferences_warning(s2) is .None
+
+    // Reset forces a save even when the baseline is already default (corrupt file rewrite).
+    let s3 = anvil.preferences.initial()
+    s3.preferences_load_warning = .Some("Saved settings were corrupt; defaults are in use.")
+    anvil.preferences.attach_store(mut s3)
+    assert anvil.preferences.reset_appearance_preferences(mut s3)
+    let forced = match anvil.preferences.take_pending_save(mut s3) { .Some(p) => p, .None => { assert false; return } }
+    assert forced.revision == 1u64
+    assert s3.prefs_store.next_revision == 1u64
+}
+
+test "file load save corrupt oversized non utf8 and missing files are safe" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("anvil-prefs-file")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("preferences.v1")?
+        let missing = std.r#test.TempDir.with_prefix("anvil-prefs-missing")?
+        defer std.r#test.TempDir.close_quiet(move missing)
+        let missing_path = missing.join("preferences.v1")?
+        let missing_load = anvil.preferences.load_preferences_file(missing_path)
+        assert missing_load.preferences == anvil.preferences.Preferences.defaults()
+        assert missing_load.warning is .None
+
+        let prefs = anvil.preferences.Preferences {
+            theme: .Dark
+            text_scale_percent: 120u64
+            server_url: .Some(SERVER_A)
+        }
+        match anvil.preferences.save_preferences_file(path, prefs.clone()) {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        let loaded = anvil.preferences.load_preferences_file(path)
+        assert loaded.preferences == prefs
+        assert loaded.warning is .None
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("garbage"))?
+        let corrupt = anvil.preferences.load_preferences_file(path)
+        assert corrupt.preferences == anvil.preferences.Preferences.defaults()
+        assert corrupt.warning is .Some(_)
+
+        let big = "ANVIL-PREFERENCES-V1\n"
+        for _ in 0..66000u64 {
+            big.push("x")
+        }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(big))?
+        let oversized = anvil.preferences.load_preferences_file(path)
+        assert oversized.preferences == anvil.preferences.Preferences.defaults()
+        match oversized.warning {
+            .Some(warning) => assert warning.contains("too large")
+            .None => assert false
+        }
+
+        let bad: [u8; 3] = [0xffu8, 0xfeu8, 0xfdu8]
+        std.sys.Fs.write_atomic(path, bad)?
+        let non_utf8 = anvil.preferences.load_preferences_file(path)
+        assert non_utf8.preferences == anvil.preferences.Preferences.defaults()
+        assert non_utf8.warning is .Some(_)
+
+        // A fresh path with a missing parent directory is created atomically.
+        let nested = td.join("nested/settings/preferences.v1")?
+        match anvil.preferences.save_preferences_file(nested, prefs.clone()) {
+            .Ok(_) => {}
+            .Err(_) => assert false
+        }
+        assert anvil.preferences.load_preferences_file(nested).preferences == prefs
+    }
+}
+
+test "invalid server targets are rejected without mutation or secret echoes" {
+    let s = state_on_a()
+    s.selected_thread_id = .Some("thread-keep")
+    s.selected_snapshot_title = .Some("Keep this snapshot")
+    s.catalog_default_model = .Some("keep-model")
+    s.projects_count = 3u64
+    s.health_version = .Some("cached-a")
+    s.threads = [anvil.preferences.SwitcherThread { id: "thread-keep", title: "Keep" }]
+    let generation = s.server_generation
+    let preferences = s.preferences.clone()
+    let rejected: Vec<str> = [
+        ""
+        "   "
+        "https://127.0.0.1:3001"
+        "http://example.test:3001"
+        "http://10.0.0.5:3001"
+        "http://user:secret@127.0.0.1:3001"
+        "http://127.0.0.1:3001/api"
+        "http://127.0.0.1:3001/?token=secret"
+        "http://127.0.0.1:3001/#frag"
+        "ftp://127.0.0.1:3001"
+        "not a url"
+    ]
+    for url in rejected {
+        assert !anvil.preferences.switch_server(mut s, url)
+        match s.server_switch_error {
+            .Some(error) => {
+                assert error.contains("Invalid server URL") || error.contains("Enter a server URL")
+                assert !error.contains("secret")
+                assert !error.contains("example.test")
+                assert !error.contains("10.0.0.5")
+                assert !error.contains("token")
+            }
+            .None => assert false
+        }
+        assert s.server_generation == generation
+        assert s.active_server == SERVER_A
+        assert s.preferences == preferences
+        assert s.selected_thread_id is .Some("thread-keep")
+        assert s.selected_snapshot_title is .Some("Keep this snapshot")
+        assert s.health_version is .Some("cached-a")
+        assert s.threads.len() == 1u64
+        assert s.prefs_store.next_revision == 0u64
+        assert anvil.preferences.take_server_switch(mut s) is .None
+        assert anvil.preferences.take_pending_save(mut s) is .None
+    }
+}
+
+test "live work blocks server switch and reset through state and update controls" {
+    let flags: Vec<str> = [
+        "pending-turn"
+        "running-turn"
+        "stream"
+        "request"
+        "comparison"
+        "write"
+        "interrupt"
+        "upload"
+    ]
+    for flag in flags {
+        let s = state_on_a()
+        anvil.preferences.set_live_work_flags(mut s, flag)
+        assert anvil.preferences.server_switch_blocked_reason(s) is .Some(_)
+        assert !anvil.preferences.switch_server(mut s, SERVER_B)
+        assert s.server_generation == 1u64
+        assert s.active_server == SERVER_A
+        assert s.prefs_store.next_revision == 0u64
+        assert anvil.preferences.take_server_switch(mut s) is .None
+        assert anvil.preferences.take_pending_save(mut s) is .None
+        assert !anvil.preferences.reset_server_preference(mut s)
+        assert s.active_server == SERVER_A
+        assert s.prefs_store.next_revision == 0u64
+    }
+
+    let s2 = state_on_a()
+    let f = frame(SERVER_A, 1u64)
+    let _ = anvil.preferences.update(mut s2, anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: "live-work"
+        value: "running-turn"
+    }, f.clone())
+    assert anvil.preferences.server_switch_blocked_reason(s2) is .Some(_)
+    let _ = anvil.preferences.update(mut s2, anvil.contracts.Intent.Activate {
+        owner: .Preferences
+        control: "server-switch"
+        value: ""
+    }, f)
+    assert s2.active_server == SERVER_A
+    assert s2.server_generation == 1u64
+    assert s2.server_switch_error is .Some(_)
+    assert s2.prefs_store.next_revision == 0u64
+}
+
+test "valid server switch clears caches rejects stale replies and isolates scoped drafts" {
+    let s = state_on_a()
+    s.selected_thread_id = .Some("shared")
+    s.selected_snapshot_title = .Some("Server A snapshot")
+    s.selected_project_id = .Some("project-a")
+    s.health_version = .Some("cached-a")
+    s.catalog_default_model = .Some("server-a-model")
+    s.projects_count = 2u64
+    s.threads = [anvil.preferences.SwitcherThread { id: "shared", title: "Server A snapshot" }]
+    anvil.preferences.set_current_draft(mut s, "Draft on A")
+    assert anvil.preferences.current_draft(s) == "Draft on A"
+
+    assert anvil.preferences.switch_server(mut s, SERVER_B)
+    assert s.server_generation == 2u64
+    assert s.active_server == SERVER_B
+    assert s.server_url_input == SERVER_B
+    match s.preferences.server_url {
+        .Some(url) => assert url == SERVER_B
+        .None => assert false
+    }
+    assert s.selected_thread_id is .None
+    assert s.selected_snapshot_title is .None
+    assert s.health_version is .None
+    assert s.catalog_default_model is .None
+    assert s.projects_count == 0u64
+    assert s.threads.len() == 0u64
+    assert s.server_switch_error is .None
+    match anvil.preferences.take_server_switch(mut s) {
+        .Some(sw) => {
+            assert sw.previous == SERVER_A
+            assert sw.next == SERVER_B
+            assert sw.generation == 2u64
+        }
+        .None => assert false
+    }
+    let pending = match anvil.preferences.take_pending_save(mut s) {
+        .Some(p) => p
+        .None => { assert false; return }
+    }
+    assert pending.preferences.server_url == .Some(SERVER_B)
+
+    let f = frame(SERVER_B, 2u64)
+    // A delayed reply from the retired server generation is rejected.
+    let _ = anvil.preferences.receive(mut s, health_msg(SERVER_A, 1u64, "stale-a-reply"), f.clone())
+    assert s.health_version is .None
+    let stale_models = anvil.contracts.BackendMsg {
+        key: anvil.contracts.RequestKey {
+            scope: anvil.contracts.Scope { server: SERVER_A, generation: 1u64 }
+            request_id: 2u64
+            operation: "models"
+            entity: "catalog"
+        }
+        owner: .Preferences
+        reply: .Models(anvil.contracts.ModelCatalog { default_model_id: "stale-model", models: [], skills: [], quota: .None })
+    }
+    let _ = anvil.preferences.receive(mut s, stale_models, f.clone())
+    assert s.catalog_default_model is .None
+    let _ = anvil.preferences.receive(mut s, health_msg(SERVER_B, 2u64, "server-b-reply"), f.clone())
+    assert s.health_version is .Some("server-b-reply")
+    let fresh_models = anvil.contracts.BackendMsg {
+        key: anvil.contracts.RequestKey {
+            scope: anvil.contracts.Scope { server: SERVER_B, generation: 2u64 }
+            request_id: 3u64
+            operation: "models"
+            entity: "catalog"
+        }
+        owner: .Preferences
+        reply: .Models(anvil.contracts.ModelCatalog { default_model_id: "auto", models: [], skills: [], quota: .None })
+    }
+    let _ = anvil.preferences.receive(mut s, fresh_models, f)
+    assert s.catalog_default_model is .Some("auto")
+
+    // Server B has its own draft for the same thread ID.
+    assert anvil.preferences.current_draft(s) == ""
+    anvil.preferences.select_thread(mut s, "shared")
+    assert anvil.preferences.current_draft(s) == ""
+    anvil.preferences.set_current_draft(mut s, "Draft on B")
+    // Switching back keeps A's server-scoped draft isolated from B's.
+    assert anvil.preferences.switch_server(mut s, SERVER_A)
+    assert s.server_generation == 3u64
+    assert s.active_server == SERVER_A
+    anvil.preferences.select_thread(mut s, "shared")
+    assert anvil.preferences.current_draft(s) == "Draft on A"
+    assert anvil.preferences.scoped_draft(s, "${SERVER_B}|thread:shared") is .Some("Draft on B")
+    match anvil.preferences.scoped_draft(s, "${SERVER_A}|thread:shared") {
+        .Some(text) => assert text == "Draft on A"
+        .None => assert false
+    }
+    assert anvil.preferences.switch_server(mut s, SERVER_B)
+    anvil.preferences.select_thread(mut s, "shared")
+    assert anvil.preferences.current_draft(s) == "Draft on B"
+}
+
+test "reset server preference restores default persists none and reconnects" {
+    let s = state_on_a()
+    assert anvil.preferences.switch_server(mut s, SERVER_B)
+    let gen_b = s.server_generation
+    let _ = anvil.preferences.take_pending_save(mut s)
+    let _ = anvil.preferences.take_server_switch(mut s)
+    assert anvil.preferences.reset_server_preference(mut s)
+    assert s.server_generation == gen_b + 1u64
+    assert s.active_server == anvil.contracts.default_server_url()
+    assert s.server_url_input == anvil.contracts.default_server_url()
+    assert s.preferences.server_url is .None
+    assert s.server_switch_error is .None
+    match anvil.preferences.take_server_switch(mut s) {
+        .Some(sw) => {
+            assert sw.previous == SERVER_B
+            assert sw.next == anvil.contracts.default_server_url()
+        }
+        .None => assert false
+    }
+    let pending = match anvil.preferences.take_pending_save(mut s) { .Some(p) => p, .None => { assert false; return } }
+    assert pending.preferences.server_url is .None
+
+    // Resetting is blocked during live work and does not mutate state or schedule writes.
+    let s2 = state_on_a()
+    anvil.preferences.set_live_work_flags(mut s2, "running-turn")
+    assert !anvil.preferences.reset_server_preference(mut s2)
+    assert s2.active_server == SERVER_A
+    assert s2.server_generation == 1u64
+    assert s2.prefs_store.next_revision == 0u64
+}

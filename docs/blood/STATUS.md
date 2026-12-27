@@ -67,8 +67,8 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 09.04 | services | review | 40 isolated passes across lane, integrated replay pending |
 | 10.01 | compare | pending | — |
 | 10.02 | compare | pending | — |
-| 10.03 | preferences | pending | — |
-| 10.04 | preferences | pending | — |
+| 10.03 | preferences | review | 26 isolated passes across lane, integrated replay pending |
+| 10.04 | preferences | review | 26 isolated passes across lane, integrated replay pending |
 | 11.01 | quality | review | 19 harness tests across lane, live evidence pending |
 | 11.02 | quality | review | 19 harness tests across lane, live evidence pending |
 | 11.03 | release | pending | — |
@@ -103,7 +103,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 12 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A0663b4b5-1c97-45b6-9a04-78630e2eed41 | files | Repairing | partial | test exit 2 | pending | diagnostics requested |
 | 13 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Af7c78547-32ec-4645-a923-d95a014b07f6 | artifacts | Awaiting build | pending review | pending | pending | results outstanding |
 | 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Under review | source submitted | 40 isolated passes, check passed | pending | integrated replay |
-| 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Awaiting build | pending review | pending | pending | results outstanding |
+| 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Under review | source submitted | 26 isolated passes | pending | host focus and persistence |
 | 16 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A904ea0f4-333e-4cec-8232-1d7385463968 | compare | Awaiting build | source submitted | pending | pending | compiler queue |
 | 17 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2d0c281d-1fc1-48d0-abdc-137770365048 | quality | Under review | harness submitted | 19 isolated passes | pending | live measurements |
 | 18 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A85747a57-6b47-4e1e-a5df-e6a17d8a4e5c | release | Repairing | partial | check exit 1 | pending | diagnostics requested |
@@ -235,3 +235,10 @@ Snapshot d343d4ba940b4fa18fa6d897ea28049a executed all 19 tests successfully.
 Source, tests, fixtures and contract content hashes matched. Standalone check
 queued. Integrated scenes, benchmark measurements, UI Automation, visual
 baselines and screen-reader evidence remain outstanding.
+
+### Preferences source checkpoint
+
+Snapshot 324ccc232a434575a78e66bfa182e658 executed and passed 26 tests.
+Source, tests and contract hashes matched. Standalone check queued. Pending
+integration includes background save acknowledgments, focus routing, settings
+panels, restart verification and live accessibility.

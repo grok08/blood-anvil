@@ -1,0 +1,550 @@
+namespace anvil.preferences
+
+// Central in-window shortcut registry, platform chord semantics, modal focus
+// and quick-switcher state helpers. No system-wide hotkeys are registered.
+
+pub const OVERLAY_SWITCHER: str = "quick-switcher"
+pub const OVERLAY_SETTINGS: str = "settings"
+pub const FOCUS_COMPOSER: str = "composer"
+pub const FOCUS_SWITCHER_SEARCH: str = "switcher-search"
+pub const FOCUS_SETTINGS_FIRST: str = "settings-theme-light"
+
+@derive(Copy, Eq)
+pub enum Platform {
+    Windows
+    Linux
+    Mac
+}
+
+@derive(Copy, Eq)
+pub struct Modifiers {
+    pub cmd: bool = false
+    pub ctrl: bool = false
+    pub logo: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+}
+
+pub fn remote_mods_empty(m: Modifiers) -> bool {
+    !m.cmd && !m.ctrl && !m.logo && !m.alt && !m.shift
+}
+
+@derive(Copy, Eq)
+pub enum ShortcutKey {
+    Letter(u32)
+    Escape
+    Up
+    Down
+    Enter
+    Tab
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum ShortcutAction {
+    NewChat
+    ToggleSidebar
+    QuickSwitcher
+}
+
+@derive(Copy, Eq)
+pub struct ShortcutBinding {
+    pub action: ShortcutAction
+    pub key: ShortcutKey
+}
+
+pub struct ShortcutRegistry {
+    pub bindings: Vec<ShortcutBinding>
+}
+
+@derive(Copy, Eq)
+pub enum ShortcutDecision {
+    Ignore
+    ConsumeNoAction
+    Act { action: ShortcutAction }
+}
+
+@derive(Copy, Eq)
+pub struct ShortcutEvent {
+    pub key: ShortcutKey = ShortcutKey.Other
+    pub mods: Modifiers = Modifiers {}
+    pub repeat: bool = false
+    pub composing: bool = false
+    pub text_focus: bool = false
+}
+
+pub struct KeyOutcome {
+    pub consumed: bool
+    pub decision: ShortcutDecision
+    pub effects: Vec<anvil.contracts.Effect>
+}
+
+pub fn default_shortcuts() -> ShortcutRegistry {
+    ShortcutRegistry {
+        bindings: [
+            ShortcutBinding { action: .NewChat, key: ShortcutKey.Letter('n') }
+            ShortcutBinding { action: .ToggleSidebar, key: ShortcutKey.Letter('b') }
+            ShortcutBinding { action: .QuickSwitcher, key: ShortcutKey.Letter('k') }
+        ]
+    }
+}
+
+priv fn normalize_letter(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+priv fn canonical_key(k: ShortcutKey) -> ShortcutKey {
+    match k {
+        ShortcutKey.Letter(c) => ShortcutKey.Letter(normalize_letter(c))
+        _ => k
+    }
+}
+
+pub fn keys_match(a: ShortcutKey, b: ShortcutKey) -> bool {
+    canonical_key(a) == canonical_key(b)
+}
+
+// Rejects a duplicate accelerator. Returns false without mutating the registry.
+pub fn ShortcutRegistry.register(mut r: ShortcutRegistry, binding: ShortcutBinding) -> bool {
+    let norm = ShortcutBinding { action: binding.action, key: canonical_key(binding.key) }
+    for i in 0..r.bindings.len() {
+        if keys_match(r.bindings[i].key, norm.key) && r.bindings[i].action != norm.action {
+            return false
+        }
+    }
+    for i in 0..r.bindings.len() {
+        if r.bindings[i].action == norm.action {
+            r.bindings[i] = norm
+            return true
+        }
+    }
+    r.bindings.push(norm)
+    true
+}
+
+pub fn validate_shortcuts(r: ShortcutRegistry) -> bool {
+    for i in 0..r.bindings.len() {
+        for j in 0..r.bindings.len() {
+            if i != j && keys_match(r.bindings[i].key, r.bindings[j].key) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Platform chord semantics: exact primary modifier with no extra modifiers.
+// Windows/Linux: canonical cmd+ctrl (bare cmd allowed for scripted events).
+// Mac: canonical cmd+logo (bare cmd allowed). Alt/Shift and other combinations do not match.
+pub fn exact_primary_modifier(mods: Modifiers, platform: Platform) -> bool {
+    if mods.alt || mods.shift {
+        return false
+    }
+    let bare = mods.cmd && !mods.ctrl && !mods.logo
+    match platform {
+        .Mac => bare || (mods.cmd && mods.logo && !mods.ctrl)
+        .Windows | .Linux => bare || (mods.cmd && mods.ctrl && !mods.logo)
+    }
+}
+
+pub fn shortcut_for_event(r: ShortcutRegistry, key: ShortcutKey, mods: Modifiers, platform: Platform) -> Option<ShortcutAction> {
+    if !exact_primary_modifier(mods, platform) {
+        return .None
+    }
+    let wanted = canonical_key(key)
+    for i in 0..r.bindings.len() {
+        if keys_match(r.bindings[i].key, wanted) {
+            return .Some(r.bindings[i].action)
+        }
+    }
+    .None
+}
+
+pub fn resolve_shortcut(r: ShortcutRegistry, ev: ShortcutEvent, platform: Platform) -> ShortcutDecision {
+    if ev.composing {
+        return .Ignore
+    }
+    match shortcut_for_event(r, ev.key, ev.mods, platform) {
+        .Some(action) => {
+            if ev.repeat {
+                .ConsumeNoAction
+            } else {
+                .Act { action: action }
+            }
+        }
+        .None => .Ignore
+    }
+}
+
+// Maps Blood's ui.Mods (Ctrl as cmd on Windows/Linux, Cmd as cmd on macOS) to
+// the dual-modifier canonical model used by both platform mappings.
+pub fn modifiers_from_ui(mods: ui.Mods, platform: Platform) -> Modifiers {
+    match platform {
+        .Mac => Modifiers { cmd: mods.cmd, ctrl: mods.ctrl, logo: mods.cmd, alt: mods.opt, shift: mods.shift }
+        .Windows | .Linux => Modifiers { cmd: mods.cmd, ctrl: mods.cmd, logo: mods.ctrl, alt: mods.opt, shift: mods.shift }
+    }
+}
+
+pub fn shortcut_key_from_ui(key: ui.KeyIn) -> ShortcutKey {
+    match key {
+        ui.KeyIn.Char { ch } => {
+            let l = normalize_letter(ch)
+            if l == 'n' || l == 'b' || l == 'k' {
+                ShortcutKey.Letter(l)
+            } else {
+                ShortcutKey.Other
+            }
+        }
+        ui.KeyIn.Escape => .Escape
+        ui.KeyIn.Up => .Up
+        ui.KeyIn.Down => .Down
+        ui.KeyIn.Enter => .Enter
+        ui.KeyIn.Tab => .Tab
+        _ => .Other
+    }
+}
+
+pub fn shortcut_event_from_ui(
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    platform: Platform,
+    repeat: bool,
+    composing: bool,
+    text_focus: bool,
+) -> ShortcutEvent {
+    ShortcutEvent {
+        key: shortcut_key_from_ui(key)
+        mods: modifiers_from_ui(mods, platform)
+        repeat: repeat
+        composing: composing
+        text_focus: text_focus
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Central modal focus stack
+// ---------------------------------------------------------------------------
+
+pub struct OverlayEntry {
+    pub id: str
+    pub return_focus: Option<str> = .None
+    pub focus_target: Option<str> = .None
+}
+
+pub struct FocusRestore {
+    pub closed: str
+    pub target: str
+}
+
+pub struct FocusState {
+    pub current: Option<str> = .None
+    pub overlays: Vec<OverlayEntry> = []
+}
+
+pub fn FocusState.current(f: FocusState) -> Option<str> {
+    f.current.clone()
+}
+
+pub fn FocusState.note(mut f: FocusState, key: str) {
+    if key.trim().len() == 0u64 {
+        return
+    }
+    f.current = .Some(key.clone())
+}
+
+pub fn FocusState.has_overlay(f: FocusState, id: str) -> bool {
+    for o in f.overlays {
+        if o.id == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn FocusState.top_overlay(f: FocusState) -> Option<str> {
+    let n = f.overlays.len()
+    if n == 0u64 {
+        return .None
+    }
+    .Some(f.overlays[n - 1u64].id.clone())
+}
+
+pub fn focus_target_available(f: FocusState, key: str) -> bool {
+    if key.len() == 0u64 {
+        return false
+    }
+    if key == FOCUS_COMPOSER || key == "theme-toggle" || key == "settings-trigger" ||
+        key == "model-picker-trigger" || key == "memory-mode-trigger" ||
+        key == "memory-inspector-trigger" || key == "mcp-settings-trigger" ||
+        key == "copilot-trigger" || key == "compare-trigger" || key == "new-chat" {
+        return true
+    }
+    if key.starts_with("switcher-") {
+        return f.has_overlay(OVERLAY_SWITCHER)
+    }
+    if key.starts_with("settings-") {
+        return f.has_overlay(OVERLAY_SETTINGS)
+    }
+    if key.starts_with("model-") && key != "model-picker-trigger" {
+        return f.has_overlay("model-picker")
+    }
+    if key.starts_with("memory-mode-") {
+        return f.has_overlay("memory-mode")
+    }
+    if key.starts_with("memory-inspector-") {
+        return f.has_overlay("memory-inspector")
+    }
+    if key.starts_with("mcp-settings-") {
+        return f.has_overlay("mcp-settings")
+    }
+    if key.starts_with("copilot-") {
+        return f.has_overlay("copilot")
+    }
+    if key.starts_with("compare-") {
+        return f.has_overlay("compare")
+    }
+    true
+}
+
+priv fn restore_target(f: FocusState, prior: Option<str>) -> str {
+    if prior is .Some(key) {
+        if focus_target_available(f, key) {
+            return key.clone()
+        }
+    }
+    FOCUS_COMPOSER.clone()
+}
+
+// Opens a modal overlay, capturing the focused key for later restoration.
+// Returns the lane focus target that the caller should focus (if any).
+pub fn push_overlay(mut f: FocusState, id: str, focus_target: Option<str>) -> Option<str> {
+    let target: Option<str> = match focus_target {
+        .Some(t) => Option.Some(t.clone())
+        .None => Option.None
+    }
+    if f.has_overlay(id) {
+        match target {
+            .Some(t) => {
+                f.current = .Some(t.clone())
+                return .Some(t)
+            }
+            .None => return .None
+        }
+    }
+    let prior = f.current.clone()
+    f.overlays.push(OverlayEntry { id: id.clone(), return_focus: prior, focus_target: target.clone() })
+    match target {
+        .Some(t) => {
+            f.current = .Some(t.clone())
+            .Some(t)
+        }
+        .None => .None
+    }
+}
+
+pub fn pop_top_overlay(mut f: FocusState) -> Option<FocusRestore> {
+    let n = f.overlays.len()
+    if n == 0u64 {
+        return .None
+    }
+    let entry = f.overlays[n - 1u64].clone()
+    f.overlays.truncate(n - 1u64)
+    let target = restore_target(f, entry.return_focus.clone())
+    f.current = .Some(target.clone())
+    .Some(FocusRestore { closed: entry.id.clone(), target: target })
+}
+
+pub fn close_overlay(mut f: FocusState, id: str) -> Option<FocusRestore> {
+    let found: Option<u64> = .None
+    for i in 0..f.overlays.len() {
+        if f.overlays[i].id == id && found is .None {
+            found = .Some(i)
+        }
+    }
+    let idx = match found {
+        .Some(i) => i
+        .None => return .None
+    }
+    let entry = f.overlays[idx].clone()
+    let kept: Vec<OverlayEntry> = []
+    for i in 0..f.overlays.len() {
+        if i != idx {
+            kept.push(f.overlays[i].clone())
+        }
+    }
+    f.overlays = kept
+    let target = restore_target(f, entry.return_focus.clone())
+    f.current = .Some(target.clone())
+    .Some(FocusRestore { closed: entry.id.clone(), target: target })
+}
+
+// ---------------------------------------------------------------------------
+// Quick switcher state operations
+// ---------------------------------------------------------------------------
+
+pub fn switcher_results(s: State) -> Vec<SwitcherThread> {
+    let out: Vec<SwitcherThread> = []
+    let needle = std.text.lower(s.switcher.query.trim())
+    for i in 0..s.threads.len() {
+        let t = s.threads[i].clone()
+        let removed = false
+        for rid in s.removed_thread_ids {
+            if rid == t.id {
+                removed = true
+            }
+        }
+        if removed {
+            continue
+        }
+        if needle.len() == 0u64 || std.text.lower(t.title).contains(needle) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn switcher_result_ids(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    let matches = switcher_results(s)
+    for i in 0..matches.len() {
+        out.push(matches[i].id.clone())
+    }
+    out
+}
+
+pub fn effective_switcher_selected_id(s: State) -> Option<str> {
+    let ids = switcher_result_ids(s)
+    if s.switcher.selected_thread_id is .Some(selected) {
+        for id in ids {
+            if id == selected {
+                return .Some(selected.clone())
+            }
+        }
+    }
+    if ids.len() == 0u64 {
+        return .None
+    }
+    .Some(ids[0].clone())
+}
+
+pub fn switcher_query_changed(mut s: State) {
+    if !s.switcher.open {
+        return
+    }
+    let ids = switcher_result_ids(s)
+    s.switcher.selected_thread_id = if ids.len() > 0u64 { .Some(ids[0].clone()) } else { .None }
+}
+
+pub fn switcher_move_selection(mut s: State, delta: i32) -> Option<str> {
+    if !s.switcher.open {
+        return .None
+    }
+    let ids = switcher_result_ids(s)
+    if ids.len() == 0u64 {
+        s.switcher.selected_thread_id = .None
+        return .None
+    }
+    let current: Option<u64> = .None
+    if s.switcher.selected_thread_id is .Some(selected) {
+        for i in 0..ids.len() {
+            if ids[i] == selected {
+                current = .Some(i)
+            }
+        }
+    }
+    let count = ids.len()
+    let next = match current {
+        .Some(index) => {
+            if delta > 0 {
+                let moved = index.to_i64() + delta.to_i64()
+                let last = count.to_i64() - 1i64
+                if moved > last { last.to_u64() } else { moved.to_u64() }
+            } else if delta < 0 {
+                let moved = index.to_i64() + delta.to_i64()
+                if moved < 0i64 { 0u64 } else { moved.to_u64() }
+            } else {
+                index
+            }
+        }
+        .None => {
+            if delta < 0 { count - 1u64 } else { 0u64 }
+        }
+    }
+    let selected = ids[next].clone()
+    s.switcher.selected_thread_id = .Some(selected.clone())
+    .Some(selected)
+}
+
+pub fn dismiss_quick_switcher(mut s: State) -> Vec<anvil.contracts.Effect> {
+    if !s.switcher.open {
+        return []
+    }
+    s.switcher.open = false
+    s.switcher.query = ""
+    s.switcher.selected_thread_id = .None
+    s.switcher.return_focus = .None
+    let restore = close_overlay(mut s.focus, OVERLAY_SWITCHER)
+    match restore {
+        .Some(r) => [anvil.contracts.Effect.Focus(r.target)]
+        .None => [anvil.contracts.Effect.Focus(FOCUS_COMPOSER)]
+    }
+}
+
+pub fn open_quick_switcher(mut s: State) -> Vec<anvil.contracts.Effect> {
+    if s.switcher.open {
+        s.focus.current = .Some(FOCUS_SWITCHER_SEARCH.clone())
+        return [anvil.contracts.Effect.Focus(FOCUS_SWITCHER_SEARCH)]
+    }
+    let prior = s.focus.current.clone()
+    s.switcher.open = true
+    s.switcher.session += 1u64
+    s.switcher.query = ""
+    s.switcher.return_focus = prior
+    let ids = switcher_result_ids(s)
+    s.switcher.selected_thread_id = if ids.len() > 0u64 { .Some(ids[0].clone()) } else { .None }
+    let _ = push_overlay(mut s.focus, OVERLAY_SWITCHER, .Some(FOCUS_SWITCHER_SEARCH.clone()))
+    [anvil.contracts.Effect.Focus(FOCUS_SWITCHER_SEARCH)]
+}
+
+pub fn select_switcher_thread(mut s: State, thread_id: str) -> Vec<anvil.contracts.Effect> {
+    if !s.switcher.open {
+        return []
+    }
+    let exists = false
+    for t in s.threads {
+        if t.id == thread_id {
+            exists = true
+        }
+    }
+    for rid in s.removed_thread_ids {
+        if rid == thread_id {
+            exists = false
+        }
+    }
+    if !exists {
+        return []
+    }
+    s.switcher.open = false
+    s.switcher.query = ""
+    s.switcher.selected_thread_id = .None
+    s.switcher.return_focus = .None
+    s.selected_thread_id = .Some(thread_id.clone())
+    s.selected_snapshot_title = .None
+    s.stopping_selected = false
+    let restore = close_overlay(mut s.focus, OVERLAY_SWITCHER)
+    let target = match restore { .Some(r) => r.target, .None => FOCUS_COMPOSER.clone() }
+    [
+        anvil.contracts.Effect.Route(anvil.contracts.Intent.SelectThread(thread_id.clone())),
+        anvil.contracts.Effect.Focus(target),
+    ]
+}
+
+pub fn switcher_select_current(mut s: State) -> Vec<anvil.contracts.Effect> {
+    if !s.switcher.open {
+        return []
+    }
+    match effective_switcher_selected_id(s) {
+        .Some(selected) => select_switcher_thread(mut s, selected),
+        .None => []
+    }
+}
