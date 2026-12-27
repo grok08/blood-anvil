@@ -1,0 +1,187 @@
+namespace anvil.host
+
+// Font assets: system UI sans (Segoe UI on Windows) plus bundled OpenMono
+// regular/bold/italic. The reference assets are WOFF2; Windows DirectWrite
+// loads SFNT files, so this lane ships OFL-preserving SFNT conversions under
+// fixtures/host/fonts and registers them into ui.FACE_USER slots. Missing or
+// rejected faces fall back to the system monospace slot explicitly.
+
+pub const FONT_FIXTURE_DIR: str = "fixtures/host/fonts"
+pub const FONT_FIXTURE_DIR_FROM_REPO: str = "apps/desktop-blood/fixtures/host/fonts"
+
+pub const OPENMONO_REGULAR_FILE: str = "OpenMono-Regular.ttf"
+pub const OPENMONO_BOLD_FILE: str = "OpenMono-Bold.ttf"
+pub const OPENMONO_ITALIC_FILE: str = "OpenMono-Italic.ttf"
+pub const OPENMONO_LICENSE_FILE: str = "OFL.txt"
+
+pub const FACE_OPENMONO_REGULAR: u8 = ui.FACE_USER + 0u8
+pub const FACE_OPENMONO_BOLD: u8 = ui.FACE_USER + 1u8
+pub const FACE_OPENMONO_ITALIC: u8 = ui.FACE_USER + 2u8
+
+pub const OPENMONO_REGULAR: u64 = 0u64
+pub const OPENMONO_BOLD: u64 = 1u64
+pub const OPENMONO_ITALIC: u64 = 2u64
+
+pub struct OpenMonoFace {
+    pub name: str
+    pub file_name: str
+    pub face: u8
+    pub window_weight: u8
+    pub numeric_weight: u32
+    pub italic: bool
+}
+
+pub fn openmono_face_count() -> u64 { 3u64 }
+
+pub fn openmono_face(ix: u64) -> OpenMonoFace {
+    match ix {
+        0u64 => OpenMonoFace {
+            name: "OpenMono-Regular"
+            file_name: OPENMONO_REGULAR_FILE
+            face: FACE_OPENMONO_REGULAR
+            window_weight: 0u8
+            numeric_weight: 400u32
+            italic: false
+        }
+        1u64 => OpenMonoFace {
+            name: "OpenMono-Bold"
+            file_name: OPENMONO_BOLD_FILE
+            face: FACE_OPENMONO_BOLD
+            window_weight: 3u8
+            numeric_weight: 700u32
+            italic: false
+        }
+        _ => OpenMonoFace {
+            name: "OpenMono-Italic"
+            file_name: OPENMONO_ITALIC_FILE
+            face: FACE_OPENMONO_ITALIC
+            window_weight: 0u8
+            numeric_weight: 400u32
+            italic: true
+        }
+    }
+}
+
+/// Font registration outcome for one window. Any false face falls back to the
+/// system monospace slot and is reported as a fallback in the semantic tree.
+pub struct FontStatus {
+    pub regular: bool = false
+    pub bold: bool = false
+    pub italic: bool = false
+    pub regular_path: str = ""
+    pub bold_path: str = ""
+    pub italic_path: str = ""
+}
+
+pub fn FontStatus.loaded_count(s: FontStatus) -> u64 {
+    let n: u64 = 0u64
+    if s.regular { n += 1u64 }
+    if s.bold { n += 1u64 }
+    if s.italic { n += 1u64 }
+    n
+}
+
+pub fn FontStatus.all_loaded(s: FontStatus) -> bool {
+    s.regular && s.bold && s.italic
+}
+
+pub fn FontStatus.label(s: FontStatus) -> str {
+    if s.all_loaded() { "OpenMono" } else if s.loaded_count() == 0u64 { "Cascadia Mono (fallback)" } else { "OpenMono (partial fallback)" }
+}
+
+/// Monospace face slot for a text kind, falling back to the system mono slot.
+pub fn mono_face(s: FontStatus, kind: u64) -> u8 {
+    match kind {
+        1u64 => if s.bold { FACE_OPENMONO_BOLD } else { ui.FACE_MONO }
+        2u64 => if s.italic { FACE_OPENMONO_ITALIC } else { ui.FACE_MONO }
+        _ => if s.regular { FACE_OPENMONO_REGULAR } else { ui.FACE_MONO }
+    }
+}
+
+pub fn mono_family(s: FontStatus, kind: u64) -> str {
+    let loaded = match kind {
+        1u64 => s.bold
+        2u64 => s.italic
+        _ => s.regular
+    }
+    if loaded { "OpenMono" } else { "Cascadia Mono (fallback)" }
+}
+
+pub fn mono_font(s: FontStatus, size_pt: f32, kind: u64) -> ui.Font {
+    ui.Font.sized(size_pt, mono_face(s, kind))
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+pub fn join_fixture_path(dir: str, name: str) -> str {
+    let out = std.text.with_capacity(dir.len() + name.len() + 1u64)
+    out.push(dir)
+    out.push("/")
+    out.push(name)
+    out
+}
+
+/// First existing font fixture path in cwd order: package root, then repo root.
+pub fn resolve_font_path(file_name: str) -> Option<str> needs { std.sys.Fs } {
+    let direct = join_fixture_path(FONT_FIXTURE_DIR, file_name)
+    if file_exists(direct) { return .Some(direct) }
+    let from_repo = join_fixture_path(FONT_FIXTURE_DIR_FROM_REPO, file_name)
+    if file_exists(from_repo) { return .Some(from_repo) }
+    .None
+}
+
+/// Registers the three bundled OpenMono faces into the live/headless window.
+/// Returns per-face status; individual failures stay false for explicit fallback.
+pub fn register_fonts(mut sh: ui.Window) -> FontStatus needs { ui.WindowHost, std.sys.Fs } {
+    let status = FontStatus {}
+    for ix in 0..openmono_face_count() {
+        let face = openmono_face(ix)
+        let path = resolve_font_path(face.file_name)
+        if path is .Some(p) {
+            if sh.font(face.face, p, face.window_weight) {
+                match ix {
+                    0u64 => {
+                        status.regular = true
+                        status.regular_path = p.clone()
+                    }
+                    1u64 => {
+                        status.bold = true
+                        status.bold_path = p.clone()
+                    }
+                    _ => {
+                        status.italic = true
+                        status.italic_path = p.clone()
+                    }
+                }
+            }
+        }
+    }
+    status
+}
+
+/// Font status without a window: a face is available only if its fixture exists.
+pub fn fixture_font_status() -> FontStatus needs { std.sys.Fs } {
+    let s = FontStatus {}
+    for ix in 0..openmono_face_count() {
+        let face = openmono_face(ix)
+        if resolve_font_path(face.file_name) is .Some(p) {
+            match ix {
+                0u64 => {
+                    s.regular = true
+                    s.regular_path = p.clone()
+                }
+                1u64 => {
+                    s.bold = true
+                    s.bold_path = p.clone()
+                }
+                _ => {
+                    s.italic = true
+                    s.italic_path = p.clone()
+                }
+            }
+        }
+    }
+    s
+}

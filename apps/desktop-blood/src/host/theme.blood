@@ -1,0 +1,147 @@
+namespace anvil.host
+
+// Host lane 00.01-00.04: product identity, window geometry, Anvil palette
+// tokens and typography adapter. One palette map serves both themes.
+
+pub const PRODUCT_NAME: str = "Anvil"
+pub const PRODUCT_TITLE: str = "Anvil"
+pub const WINDOW_WIDTH: f32 = 1024.0
+pub const WINDOW_HEIGHT: f32 = 720.0
+pub const CONTENT_MAX_WIDTH: f32 = 736.0
+pub const MIN_WINDOW_WIDTH: f32 = 640.0
+pub const MIN_WINDOW_HEIGHT: f32 = 480.0
+pub const SCENE_CAPACITY: u64 = 2048u64
+
+pub const SANS_FAMILY_STACK: str = "Segoe UI Variable Text, Segoe UI, Arial, sans-serif"
+pub const MONO_FAMILY_STACK: str = "OpenMono, Cascadia Mono, Consolas, monospace"
+
+pub struct AnvilTokens {
+    pub dark: bool
+    pub background: ui.Color
+    pub foreground: ui.Color
+    pub card: ui.Color
+    pub popover: ui.Color
+    pub sidebar: ui.Color
+    pub secondary: ui.Color
+    pub secondary_foreground: ui.Color
+    pub muted: ui.Color
+    pub muted_foreground: ui.Color
+    pub accent: ui.Color
+    pub surface_sunken: ui.Color
+    pub text_secondary: ui.Color
+    pub border: ui.Color
+    pub input: ui.Color
+    pub ring: ui.Color
+    pub brand: ui.Color
+    pub brand_fill: ui.Color
+    pub brand_fill_hover: ui.Color
+    pub brand_foreground: ui.Color
+    pub warning: ui.Color
+    pub destructive: ui.Color
+    pub destructive_foreground: ui.Color
+    pub emerald: ui.Color
+    pub sky: ui.Color
+    pub violet: ui.Color
+    pub rose: ui.Color
+}
+
+pub fn tokens(dark: bool) -> AnvilTokens {
+    if dark {
+        AnvilTokens {
+            dark: true
+            background: ui.Color.from_rgb(0x000000u32, 1.0)
+            foreground: ui.Color.from_rgb(0xedededu32, 1.0)
+            card: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            popover: ui.Color.from_rgb(0x141414u32, 1.0)
+            sidebar: ui.Color.from_rgb(0x0a0a0au32, 1.0)
+            secondary: ui.Color.from_rgb(0x171717u32, 1.0)
+            secondary_foreground: ui.Color.from_rgb(0xedededu32, 1.0)
+            muted: ui.Color.from_rgb(0x191919u32, 1.0)
+            muted_foreground: ui.Color.from_rgb(0xa1a1a1u32, 1.0)
+            accent: ui.Color.from_rgb(0x202020u32, 1.0)
+            surface_sunken: ui.Color.from_rgb(0x0d0d0du32, 1.0)
+            text_secondary: ui.Color.from_rgb(0xb3b3b3u32, 1.0)
+            border: ui.Color.from_rgb(0x262626u32, 1.0)
+            input: ui.Color.from_rgb(0x333333u32, 1.0)
+            ring: ui.Color.from_rgb(0x3a83f7u32, 1.0)
+            brand: ui.Color.from_rgb(0x52a1ffu32, 1.0)
+            brand_fill: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            brand_fill_hover: ui.Color.from_rgb(0x2456a8u32, 1.0)
+            brand_foreground: ui.Color.from_rgb(0xffffffu32, 1.0)
+            warning: ui.Color.from_rgb(0xf1ca80u32, 1.0)
+            destructive: ui.Color.from_rgb(0xf87171u32, 1.0)
+            destructive_foreground: ui.Color.from_rgb(0x220e0eu32, 1.0)
+            emerald: ui.Color.from_rgb(0x34d399u32, 1.0)
+            sky: ui.Color.from_rgb(0x38bdf8u32, 1.0)
+            violet: ui.Color.from_rgb(0xa78bfau32, 1.0)
+            rose: ui.Color.from_rgb(0xfb7185u32, 1.0)
+        }
+    } else {
+        AnvilTokens {
+            dark: false
+            background: ui.Color.from_rgb(0xffffffu32, 1.0)
+            foreground: ui.Color.from_rgb(0x171717u32, 1.0)
+            card: ui.Color.from_rgb(0xfafafau32, 1.0)
+            popover: ui.Color.from_rgb(0xffffffu32, 1.0)
+            sidebar: ui.Color.from_rgb(0xfafafau32, 1.0)
+            secondary: ui.Color.from_rgb(0xf2f2f2u32, 1.0)
+            secondary_foreground: ui.Color.from_rgb(0x222222u32, 1.0)
+            muted: ui.Color.from_rgb(0xf0f0f0u32, 1.0)
+            muted_foreground: ui.Color.from_rgb(0x666666u32, 1.0)
+            accent: ui.Color.from_rgb(0xeeeeeeu32, 1.0)
+            surface_sunken: ui.Color.from_rgb(0xf2f2f2u32, 1.0)
+            text_secondary: ui.Color.from_rgb(0x525252u32, 1.0)
+            border: ui.Color.from_rgb(0xe5e5e5u32, 1.0)
+            input: ui.Color.from_rgb(0xd4d4d4u32, 1.0)
+            ring: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            brand: ui.Color.from_rgb(0x245cb4u32, 1.0)
+            brand_fill: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            brand_fill_hover: ui.Color.from_rgb(0x2456a8u32, 1.0)
+            brand_foreground: ui.Color.from_rgb(0xffffffu32, 1.0)
+            warning: ui.Color.from_rgb(0x876016u32, 1.0)
+            destructive: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            destructive_foreground: ui.Color.from_rgb(0xffffffu32, 1.0)
+            emerald: ui.Color.from_rgb(0x047857u32, 1.0)
+            sky: ui.Color.from_rgb(0x0369a1u32, 1.0)
+            violet: ui.Color.from_rgb(0x6d28d9u32, 1.0)
+            rose: ui.Color.from_rgb(0xbe123cu32, 1.0)
+        }
+    }
+}
+
+/// Native chrome theme token for `ui.Window.open` and `ui.Window.set_theme`.
+pub fn window_theme(dark: bool) -> ui.tokens.Theme {
+    if dark { .Dark } else { .Light }
+}
+
+/// Compact `ui.Theme` adapter retaining the seven Anvil surfaces for default controls.
+pub fn kit_theme(dark: bool) -> ui.Theme {
+    let t = tokens(dark)
+    ui.Theme {
+        bg: t.background
+        surface: t.card
+        border: t.border
+        text: t.foreground
+        muted: t.text_secondary
+        subtle: t.muted_foreground
+        accent: t.brand_fill
+    }
+}
+
+pub fn theme_name(dark: bool) -> str { if dark { "dark" } else { "light" } }
+
+pub fn theme_label(dark: bool) -> str { if dark { "Theme: Dark" } else { "Theme: Light" } }
+
+pub fn toggle_label(dark: bool) -> str {
+    if dark { "Toggle dark theme (Theme: Dark)" } else { "Toggle dark theme (Theme: Light)" }
+}
+
+pub fn font_body() -> ui.Font { ui.Font.sized(13.0, ui.FACE_REGULAR) }
+
+pub fn font_title() -> ui.Font { ui.Font.sized(28.0, ui.FACE_BOLD) }
+
+pub fn font_heading() -> ui.Font { ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }
+
+pub fn font_small() -> ui.Font { ui.Font.sized(12.0, ui.FACE_MEDIUM) }
+
+pub fn font_caption() -> ui.Font { ui.Font.sized(11.0, ui.FACE_REGULAR) }

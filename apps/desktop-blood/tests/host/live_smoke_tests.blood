@@ -1,0 +1,78 @@
+namespace anvil.host
+
+// Live Windows smoke: opens the real pinned ui host in its offscreen D3D12
+// SurfaceMode.Headless (no visible OS window), registers OpenMono through
+// DirectWrite, steps the full host view with live text measurement and a11y,
+// renders through the real GPU and reads back a PNG. Evidence is written under
+// the ignored target run tree, not committed.
+
+test "host live Windows renderer smoke registers OpenMono, renders and reads back PNG" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let path = "../../target/blood-check/runs/host-tests/rendering-live.png"
+        assert ensure_parent_dir(path)
+        let sh = ui.Window.open(
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
+            PRODUCT_TITLE,
+            .Light,
+            ui.SurfaceMode.Headless { scale: .Scale1x },
+        )
+        assert sh.is_open()
+        let fonts = register_fonts(mut sh)
+        assert fonts.regular
+        assert fonts.bold
+        assert fonts.italic
+        assert fonts.all_loaded()
+        assert fonts.label() == "OpenMono"
+        let state = initial(.Rendering, fonts, WINDOW_WIDTH, WINDOW_HEIGHT)
+        let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+        w.prefer(.Instant)
+        let kind = w.step_host_with(state, mut sh, host_draw)
+        assert !(kind is ui.engine.FrameKind.Idle)
+        let active = w.wants_frame()
+        let _ = ui.Window.present(mut sh, mut w, kind, active)
+        assert w.a11y_count() > 0u64
+        let pixels = sh.pixel_size()
+        assert pixels.w == 1024u32
+        assert pixels.h == 720u32
+        assert sh.screenshot(path)
+        let png = std.sys.Fs.read(path)?
+        assert png.len() > 10000u64
+        assert png[0u64] == 0x89u8 && png[1u64] == 0x50u8 && png[2u64] == 0x4eu8 && png[3u64] == 0x47u8
+        sh.close()
+        assert !sh.is_open()
+    }
+}
+
+test "host live Windows native window opens hidden, renders and closes cleanly" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let sh = ui.Window.open(
+            WINDOW_WIDTH,
+            WINDOW_HEIGHT,
+            PRODUCT_TITLE,
+            .Light,
+            ui.SurfaceMode.Standard {
+                start_hidden: true
+                unified_toolbar: false
+                tabbed: false
+                min_w_pt: MIN_WINDOW_WIDTH
+                min_h_pt: MIN_WINDOW_HEIGHT
+            },
+        )
+        assert sh.is_open()
+        let fonts = register_fonts(mut sh)
+        assert fonts.regular && fonts.bold && fonts.italic
+        let state = initial(.Empty, fonts, WINDOW_WIDTH, WINDOW_HEIGHT)
+        let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+        w.prefer(.Instant)
+        let kind = w.step_host_with(state, mut sh, host_draw)
+        assert !(kind is ui.engine.FrameKind.Idle)
+        let active = w.wants_frame()
+        let _ = ui.Window.present(mut sh, mut w, kind, active)
+        assert w.a11y_count() > 0u64
+        assert sh.set_title("Anvil")
+        sh.close()
+        assert !sh.is_open()
+        w.close()
+    }
+}

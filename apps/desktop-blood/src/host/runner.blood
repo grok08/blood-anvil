@@ -1,0 +1,212 @@
+namespace anvil.host
+
+// Startup, headless detection/rendering/capture and the live Windows event
+// loop. All platform calls stay in this file; view functions remain pure.
+
+pub fn zero_host_event() -> ui.engine.HostEvent {
+    ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+}
+
+fn step_present_outline(
+    mut w: ui.Scene<HostMsg>,
+    state: HostState,
+    mut sh: ui.FakeShell,
+) -> ui.engine.FrameKind {
+    w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+}
+
+fn step_present_host(
+    mut w: ui.Scene<HostMsg>,
+    state: HostState,
+    mut sh: ui.Window,
+) -> ui.engine.FrameKind needs { ui.WindowHost } {
+    let kind = w.step_host_with(state, mut sh, host_draw)
+    if !(kind is ui.engine.FrameKind.Idle) || w.wants_frame() {
+        let active = w.wants_frame()
+        let _ = ui.Window.present(mut sh, mut w, kind, active)
+    }
+    kind
+}
+
+fn settle_outline(
+    mut w: ui.Scene<HostMsg>,
+    state: HostState,
+    mut sh: ui.FakeShell,
+) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let kind = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        i += 1u64
+        if kind is ui.engine.FrameKind.Idle { break }
+    }
+}
+
+fn settle_host(
+    mut w: ui.Scene<HostMsg>,
+    state: HostState,
+    mut sh: ui.Window,
+) needs { ui.WindowHost } {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let kind = step_present_host(mut w, state, mut sh)
+        i += 1u64
+        if kind is ui.engine.FrameKind.Idle { break }
+    }
+}
+
+fn outline_state(opts: CliOptions, fonts: FontStatus) -> HostState {
+    initial(opts.scene, fonts, WINDOW_WIDTH, WINDOW_HEIGHT)
+}
+
+/// Deterministic headless tree/settle run: ui.Scene.open + ui.FakeShell +
+/// ui.OutlineText, no OS window and no GPU requirement.
+fn produce_tree(opts: CliOptions, tree_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let fonts = fixture_font_status()
+    let state = outline_state(opts, fonts)
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+    w.prefer(.Instant)
+    // First frame opens the layout, then Boot schedules the single delayed
+    // frame for the rendering scene (none for shell scenes).
+    let _ = step_present_outline(mut w, state, mut sh)
+    ui.dispatch_with(mut w, mut state, .Boot, host_draw, host_on)
+    settle_outline(mut w, state, mut sh)
+    if opts.at_ms > 0u64 {
+        state.clock_ms = opts.at_ms
+        w.input_with(mut state, ui.Input.Tick { now_ns: opts.at_ms * 1_000_000u64 }, host_draw, host_on)
+        settle_outline(mut w, state, mut sh)
+    }
+    let json = tree_json(state, w, w.a11y_count(), opts.scene, opts.at_ms)
+    if !write_text_file(tree_path, json) {
+        std.sys.Stdio.eprintln("anvil host: failed to write semantic tree: $tree_path")
+        return 4u8
+    }
+    0u8
+}
+
+/// Real D3D12 offscreen render through the pinned ui host, then PNG readback.
+/// A failed renderer/readback returns nonzero rather than writing a fake PNG.
+fn capture_snapshot(opts: CliOptions, snap_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let dark = opts.scene is .ThemeDark
+    let sh = ui.Window.open(
+        WINDOW_WIDTH,
+        WINDOW_HEIGHT,
+        PRODUCT_TITLE,
+        window_theme(dark),
+        ui.SurfaceMode.Headless { scale: .Scale1x },
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("anvil host: renderer unavailable; no snapshot written")
+        return 2u8
+    }
+    defer sh.close()
+    let fonts = register_fonts(mut sh)
+    let state = initial(opts.scene, fonts, WINDOW_WIDTH, WINDOW_HEIGHT)
+    let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+    w.prefer(.Instant)
+    let _ = step_present_host(mut w, state, mut sh)
+    ui.dispatch_with(mut w, mut state, .Boot, host_draw, host_on)
+    settle_host(mut w, state, mut sh)
+    if opts.at_ms > 0u64 {
+        state.clock_ms = opts.at_ms
+        w.input_with(mut state, ui.Input.Tick { now_ns: opts.at_ms * 1_000_000u64 }, host_draw, host_on)
+        settle_host(mut w, state, mut sh)
+    }
+    if !ensure_parent_dir(snap_path) {
+        std.sys.Stdio.eprintln("anvil host: cannot create snapshot directory for $snap_path")
+        return 4u8
+    }
+    if !sh.screenshot(snap_path) {
+        std.sys.Stdio.eprintln("anvil host: PNG readback failed for $snap_path")
+        return 3u8
+    }
+    0u8
+}
+
+fn run_headless(opts: CliOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    if opts.tree is .Some(tree_path) {
+        let code = produce_tree(opts, tree_path)
+        if code != 0u8 { return code }
+    } else if opts.settle {
+        // Settle without writing outputs must still exercise the deterministic scene.
+        let fonts = fixture_font_status()
+        let state = outline_state(opts, fonts)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+        w.prefer(.Instant)
+        let _ = step_present_outline(mut w, state, mut sh)
+        ui.dispatch_with(mut w, mut state, .Boot, host_draw, host_on)
+        settle_outline(mut w, state, mut sh)
+        if opts.at_ms > 0u64 {
+            state.clock_ms = opts.at_ms
+            w.input_with(mut state, ui.Input.Tick { now_ns: opts.at_ms * 1_000_000u64 }, host_draw, host_on)
+            settle_outline(mut w, state, mut sh)
+        }
+    }
+    if opts.snap is .Some(snap_path) {
+        let code = capture_snapshot(opts, snap_path)
+        if code != 0u8 { return code }
+    }
+    0u8
+}
+
+fn run_live(opts: CliOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let dark = opts.scene is .ThemeDark
+    let sh = ui.Window.open(
+        WINDOW_WIDTH,
+        WINDOW_HEIGHT,
+        PRODUCT_TITLE,
+        window_theme(dark),
+        ui.SurfaceMode.Standard {
+            start_hidden: false
+            unified_toolbar: false
+            tabbed: false
+            min_w_pt: MIN_WINDOW_WIDTH
+            min_h_pt: MIN_WINDOW_HEIGHT
+        },
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("anvil host: failed to open native window")
+        return 2u8
+    }
+    let fonts = register_fonts(mut sh)
+    let state = initial(opts.scene, fonts, WINDOW_WIDTH, WINDOW_HEIGHT)
+    let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+    // Prime the first frame before scheduling Boot's one-shot delayed frame.
+    let _ = step_present_host(mut w, state, mut sh)
+    ui.dispatch_with(mut w, mut state, .Boot, host_draw, host_on)
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, zero_host_event())
+    let last_dark = state.dark
+    let running = true
+    while running {
+        if state.dark != last_dark {
+            last_dark = state.dark
+            let _ = sh.set_theme(window_theme(last_dark))
+        }
+        let kind = w.step_host_with(state, mut sh, host_draw)
+        let active = w.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || active {
+            let _ = ui.Window.present(mut sh, mut w, kind, active)
+        }
+        if w.quit { break }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+        let alive = sh.poll_inputs_with(16u64, mut into, mut w, mut state, ui.OutlineText {}, host_draw, host_on)
+        if !alive { break }
+    }
+    sh.close()
+    w.close()
+    0u8
+}
+
+/// Host entry wired by anvil.main.main:
+///   provide { ui.WindowHost, std.sys.Host } { anvil.host.run() }
+/// Returns 0 clean close, 2 window/renderer open failure, 3 PNG readback
+/// failure, 4 file output failure and 64 refused startup flags.
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let args = std.os.args()
+    let opts = parse_cli(args) catch { e => {
+        std.sys.Stdio.eprintln("anvil host: ${cli_error_text(e)}")
+        return 64u8
+    } }
+    if opts.headless() { run_headless(opts) } else { run_live(opts) }
+}

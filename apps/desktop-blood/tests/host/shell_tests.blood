@@ -1,0 +1,158 @@
+namespace anvil.host
+
+fn shell_content_id() -> ui.Id { ui.key("shell").child("content-region") }
+fn shell_action_id() -> ui.Id { shell_content_id().child("shell-controls").child("shell-action") }
+fn shell_toggle_id() -> ui.Id { shell_content_id().child("shell-controls").child("theme-toggle") }
+
+fn shell_state() -> (HostState, ui.Scene<HostMsg>, ui.FakeShell) {
+    let state = initial(.Empty, FontStatus {}, WINDOW_WIDTH, WINDOW_HEIGHT)
+    let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    (state, w, sh)
+}
+
+fn shell_press_key(mut w: ui.Scene<HostMsg>, mut state: HostState, mut sh: ui.FakeShell, key: ui.KeyIn) {
+    w.input_with(mut state, ui.Input.Key { key, mods: ui.Mods {} }, host_draw, host_on)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+}
+
+test "00.02 empty scene renders labeled shell and bounded content region" {
+    let (state, w, sh) = shell_state()
+    let _ = sh
+    assert w.node_count() > 0u64
+    assert w.a11y_count() > 0u64
+    let tree = tree_json(state, w, w.a11y_count(), .Empty, 0u64)
+    assert tree.contains("\"key\": \"shell\"")
+    assert tree.contains("\"role\": \"main\"")
+    assert tree.contains("\"name\": \"Anvil Desktop\"")
+    assert tree.contains("\"key\": \"content-region\"")
+    assert tree.contains("\"role\": \"region\"")
+    assert tree.contains("\"name\": \"Anvil Workspace\"")
+    assert tree.contains("\"key\": \"shell-action\"")
+    assert tree.contains("\"name\": \"Verify focus action\"")
+    assert tree.contains("\"focusable\": true")
+    assert tree.contains("\"scene\": \"empty\"")
+    assert tree.contains("\"theme\": \"light\"")
+
+    let content = w.rect_of(shell_content_id()) ?? ui.Rect.zero()
+    assert content.w > 0.0 && content.w <= CONTENT_MAX_WIDTH
+    assert content.h > 0.0
+    assert content.x >= 0.0 && content.x + content.w <= WINDOW_WIDTH
+    assert content.y >= 0.0 && content.y + content.h <= WINDOW_HEIGHT
+    let shell = w.rect_of(ui.key("shell")) ?? ui.Rect.zero()
+    assert shell.w == WINDOW_WIDTH && shell.h == WINDOW_HEIGHT
+
+    let action = w.rect_of(shell_action_id()) ?? ui.Rect.zero()
+    assert action.w > 0.0 && action.h > 0.0
+    let toggle = w.rect_of(shell_toggle_id()) ?? ui.Rect.zero()
+    assert toggle.w > 0.0 && toggle.h > 0.0
+}
+
+fn deterministic_empty_tree() -> str {
+    let state = initial(.Empty, FontStatus {}, WINDOW_WIDTH, WINDOW_HEIGHT)
+    let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let a = tree_json(state, w, w.a11y_count(), .Empty, 0u64)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let b = tree_json(state, w, w.a11y_count(), .Empty, 0u64)
+    assert a == b
+    a
+}
+
+test "00.02 two runs agree on the semantic tree and idle step is stable" {
+    let first = deterministic_empty_tree()
+    let second = deterministic_empty_tree()
+    assert first == second
+    assert first.contains("\"name\": \"Anvil Desktop\"")
+    assert first.contains("\"name\": \"Anvil Workspace\"")
+    assert first.contains("\"name\": \"Verify focus action\"")
+}
+
+test "00.02 keyboard activation changes state exactly once via Enter" {
+    let (state, w, sh) = shell_state()
+    assert state.activations == 0u64
+    shell_press_key(mut w, mut state, mut sh, .Tab)
+    assert w.focused() == shell_action_id()
+    assert w.focus_visible()
+    shell_press_key(mut w, mut state, mut sh, .Enter)
+    assert state.activations == 1u64
+    assert activation_status(state).contains("activations: 1")
+    let tree = tree_json(state, w, w.a11y_count(), .Empty, 0u64)
+    assert tree.contains("Shell ready (activations: 1, theme: light)")
+    // A second Enter is a distinct activation and increments again.
+    shell_press_key(mut w, mut state, mut sh, .Enter)
+    assert state.activations == 2u64
+    let action_speak = w.a11y.speak(shell_action_id())
+    assert action_speak.contains("Verify focus action")
+    assert action_speak.contains("button")
+    assert action_speak.contains("Activated (2)")
+}
+
+test "00.02 keyboard activation changes state exactly once via Space" {
+    let (state, w, sh) = shell_state()
+    shell_press_key(mut w, mut state, mut sh, .Tab)
+    assert w.focused() == shell_action_id()
+    shell_press_key(mut w, mut state, mut sh, .Space)
+    assert state.activations == 1u64
+    assert activation_status(state).contains("activations: 1")
+}
+
+test "00.02 pointer click activates the accessible control and misses outside" {
+    let (state, w, sh) = shell_state()
+    // Outside the card: no activation.
+    w.input_with(mut state, ui.Input.Down { x: 2.0, y: 2.0 }, host_draw, host_on)
+    w.input_with(mut state, ui.Input.Up { x: 2.0, y: 2.0 }, host_draw, host_on)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert state.activations == 0u64
+    // Center of shell-action: exactly one activation.
+    let r = w.rect_of(shell_action_id()) ?? ui.Rect.zero()
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    w.input_with(mut state, ui.Input.Move { x: cx, y: cy }, host_draw, host_on)
+    w.input_with(mut state, ui.Input.Down { x: cx, y: cy }, host_draw, host_on)
+    w.input_with(mut state, ui.Input.Up { x: cx, y: cy }, host_draw, host_on)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert state.activations == 1u64
+}
+
+test "00.02 theme toggle is reversible by keyboard and updates semantic state" {
+    let (state, w, sh) = shell_state()
+    shell_press_key(mut w, mut state, mut sh, .Tab)
+    assert w.focused() == shell_action_id()
+    shell_press_key(mut w, mut state, mut sh, .Tab)
+    assert w.focused() == shell_toggle_id()
+    assert w.focus_visible()
+    assert !state.dark
+    let before = w.a11y.speak(shell_toggle_id())
+    assert before.contains("Toggle dark theme (Theme: Light)")
+    assert before.contains("switch")
+    assert !before.contains("checked")
+    shell_press_key(mut w, mut state, mut sh, .Enter)
+    assert state.dark
+    let dark_speak = w.a11y.speak(shell_toggle_id())
+    assert dark_speak.contains("Toggle dark theme (Theme: Dark)")
+    assert dark_speak.contains("checked")
+    let dark_tree = tree_json(state, w, w.a11y_count(), .Empty, 0u64)
+    assert dark_tree.contains("\"theme\": \"dark\"")
+    assert dark_tree.contains("Theme: Dark")
+    assert dark_tree.contains("\"checked\": true")
+    shell_press_key(mut w, mut state, mut sh, .Space)
+    assert !state.dark
+    let light_speak = w.a11y.speak(shell_toggle_id())
+    assert light_speak.contains("Toggle dark theme (Theme: Light)")
+    assert !light_speak.contains("checked")
+    let light_tree = tree_json(state, w, w.a11y_count(), .Empty, 0u64)
+    assert light_tree.contains("\"theme\": \"light\"")
+    assert light_tree.contains("\"checked\": false")
+}
+
+test "00.02 close message quits the deterministic scene cleanly" {
+    let (state, w, sh) = shell_state()
+    ui.dispatch_with(mut w, mut state, .Quit, host_draw, host_on)
+    assert w.quit
+    let _ = sh
+}

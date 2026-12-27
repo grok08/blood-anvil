@@ -1,0 +1,370 @@
+namespace anvil.host
+
+// Deterministic rendering-probe fixtures and parsing. The sample answer and
+// chart specification mirror the read-only reference fixtures under
+// apps/desktop/tests/fixtures/rendering/. Math and Mermaid are deliberately
+// rendered as readable source fallback; no typesetter or diagram rasterizer is
+// claimed by this host lane.
+
+pub const RENDERING_ANSWER_MD: str = r#"# Rendering Feasibility Answer
+
+Validated inline citation [1](anvil-cite:1) and external reference [Anvil Docs](https://anvil.example.com/docs) appear in the same paragraph.
+
+First inline equation check: $E = mc^2$.
+
+Second inline equation check: $\sum_{i=1}^{n} x_i$.
+
+$$
+\int_0^1 x^2 \, dx = \frac{1}{3}
+$$
+
+```math
+f(x) = \sum_{k=0}^{n} \binom{n}{k} x^k
+```
+
+| Layer | Role | Status |
+| --- | --- | --- |
+| Rune | Native GPU UI | Probing |
+| Anvil Client | HTTP and SSE | Isolated |
+| OpenMono | Code faces | Verified |
+
+```rust
+pub fn stream_delta(seq: u64, text: &str) -> bool {
+    seq > 0 && !text.is_empty()
+}
+```
+
+```typescript
+export interface TurnSummary {
+  readonly id: string;
+  readonly tokenCount: number;
+}
+```
+
+```mermaid
+flowchart LR
+  Desktop[Anvil Desktop] --> Client[anvil-client]
+  Client --> Server[Anvil Server]
+```
+"#
+
+pub const RENDERING_CHART_SPEC: str = r#"# Deterministic sample chart fixture aligned with packages/protocol/src/artifacts.ts
+bar_title=Provider latency (ms)
+bar=Anvil Local|42.0
+bar=OpenAI|185.0
+bar=Anthropic|210.0
+
+line_title=Streaming throughput (tok/s)
+line_series=Tokens
+line_target=Target
+line_point=T1|18.0|30.0
+line_point=T2|34.0|32.0
+line_point=T3|29.0|35.0
+line_point=T4|46.0|38.0
+line_point=T5|52.0|42.0
+"#
+
+pub struct LinkItem {
+    pub label: str
+    pub target: str
+}
+
+pub struct BarDatum {
+    pub label: str
+    pub value: f32
+}
+
+pub struct LinePoint {
+    pub label: str
+    pub value: f32
+    pub target: f32
+}
+
+pub struct ChartSpec {
+    pub bar_title: str = ""
+    pub bars: Vec<BarDatum> = []
+    pub line_title: str = ""
+    pub line_series: str = ""
+    pub line_target: str = ""
+    pub points: Vec<LinePoint> = []
+}
+
+pub enum ProbeBlock {
+    Heading(str)
+    Paragraph(str)
+    Table { header: Vec<str>, rows: Vec<Vec<str>> }
+    Code { lang: str, lines: Vec<str> }
+    MathDisplay(str)
+    MathFenced(str)
+}
+
+pub struct ProbeDocument {
+    pub blocks: Vec<ProbeBlock> = []
+    pub links: Vec<LinkItem> = []
+}
+
+pub fn ProbeDocument.empty() -> ProbeDocument { ProbeDocument {} }
+
+pub fn ChartSpec.empty() -> ChartSpec { ChartSpec {} }
+
+pub fn find_from_or_len(text: str, needle: str, from: u64) -> u64 {
+    std.text.find_from(text, needle, from) catch { NotFound { .. } => text.len() }
+}
+
+/// Replaces `[label](target)` inline Markdown links with their visible label
+/// and records the typed target in `links` in document order.
+pub fn strip_inline_links(text: str, mut links: Vec<LinkItem>) -> str {
+    let out = std.text.with_capacity(text.len())
+    let i: u64 = 0u64
+    while i < text.len() {
+        let open = find_from_or_len(text, "[", i)
+        if open >= text.len() {
+            out.push(text[i..])
+            break
+        }
+        out.push(text[i..open])
+        let mid = find_from_or_len(text, "](", open + 1u64)
+        let close = if mid >= text.len() { text.len() } else { find_from_or_len(text, ")", mid + 2u64) }
+        if mid >= text.len() || close >= text.len() {
+            out.push("[")
+            i = open + 1u64
+            continue
+        }
+        let label = text[open + 1u64..mid].trim()
+        let target = text[mid + 2u64..close].trim()
+        links.push(LinkItem { label: label.clone(), target: target.clone() })
+        out.push(label)
+        i = close + 1u64
+    }
+    out
+}
+
+pub fn split_cells(line: str) -> Vec<str> {
+    let s = line.trim()
+    let start: u64 = if s.starts_with("|") { 1u64 } else { 0u64 }
+    let end: u64 = if s.ends_with("|") && s.len() > start { s.len() - 1u64 } else { s.len() }
+    let cells = Vec.new<str>()
+    if end <= start { return cells }
+    let body = s[start..end].clone()
+    for part in body.split("|") {
+        cells.push(part.trim().clone())
+    }
+    cells
+}
+
+pub fn is_separator_row(cells: Vec<str>) -> bool {
+    if cells.len() == 0u64 { return false }
+    for c in cells {
+        let t = c.trim()
+        if t.is_empty() { return false }
+        let rest = t.replace("-", "").replace(":", "").trim()
+        if !rest.is_empty() { return false }
+    }
+    true
+}
+
+pub fn flush_probe_paragraph(text: str, mut doc: ProbeDocument) {
+    if text.trim().is_empty() { return }
+    let plain = strip_inline_links(text.trim(), mut doc.links)
+    doc.blocks.push(ProbeBlock.Paragraph(plain))
+}
+
+pub fn flush_probe_table(mut lines: Vec<str>, mut doc: ProbeDocument) {
+    if lines.len() == 0u64 { return }
+    let header = split_cells(lines[0u64])
+    let rows = Vec.new<Vec<str>>()
+    for i in 1u64..lines.len() {
+        let cells = split_cells(lines[i])
+        if !is_separator_row(cells) {
+            rows.push(cells)
+        }
+    }
+    doc.blocks.push(ProbeBlock.Table { header, rows })
+    lines.clear()
+}
+
+fn join_lines(lines: Vec<str>) -> str {
+    std.text.join(lines, "\n")
+}
+
+pub fn parse_probe_markdown(md: str) -> ProbeDocument {
+    let doc = ProbeDocument {}
+    let para = ""
+    let table_lines = Vec.new<str>()
+    let in_fence = false
+    let fence_lang = ""
+    let fence_lines = Vec.new<str>()
+    let in_math = false
+    let math_lines = Vec.new<str>()
+    for raw in md.lines() {
+        let line = raw.trim_end()
+        if in_fence {
+            if line.trim() == "```" {
+                let body = join_lines(fence_lines.clone())
+                if fence_lang == "math" {
+                    doc.blocks.push(ProbeBlock.MathFenced(body))
+                } else {
+                    doc.blocks.push(ProbeBlock.Code { lang: fence_lang.clone(), lines: fence_lines.clone() })
+                }
+                fence_lines.clear()
+                fence_lang = ""
+                in_fence = false
+            } else {
+                fence_lines.push(line.clone())
+            }
+            continue
+        }
+        if in_math {
+            if line.trim() == r"$$" {
+                doc.blocks.push(ProbeBlock.MathDisplay(join_lines(math_lines.clone())))
+                math_lines.clear()
+                in_math = false
+            } else {
+                math_lines.push(line.clone())
+            }
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            flush_probe_paragraph(para.clone(), mut doc)
+            para = ""
+            flush_probe_table(mut table_lines, mut doc)
+            fence_lang = trimmed[3u64..].trim().clone()
+            fence_lines.clear()
+            in_fence = true
+        } else if trimmed == r"$$" {
+            flush_probe_paragraph(para.clone(), mut doc)
+            para = ""
+            flush_probe_table(mut table_lines, mut doc)
+            math_lines.clear()
+            in_math = true
+        } else if trimmed.starts_with("|") {
+            flush_probe_paragraph(para.clone(), mut doc)
+            para = ""
+            table_lines.push(trimmed.clone())
+        } else if trimmed.starts_with("# ") {
+            flush_probe_paragraph(para.clone(), mut doc)
+            para = ""
+            flush_probe_table(mut table_lines, mut doc)
+            doc.blocks.push(ProbeBlock.Heading(trimmed[2u64..].trim().clone()))
+        } else if trimmed.is_empty() {
+            flush_probe_paragraph(para.clone(), mut doc)
+            para = ""
+            flush_probe_table(mut table_lines, mut doc)
+        } else {
+            flush_probe_table(mut table_lines, mut doc)
+            if !para.is_empty() { para.push(" ") }
+            para.push(trimmed)
+        }
+    }
+    if in_fence {
+        let body = join_lines(fence_lines.clone())
+        if fence_lang == "math" {
+            doc.blocks.push(ProbeBlock.MathFenced(body))
+        } else {
+            doc.blocks.push(ProbeBlock.Code { lang: fence_lang.clone(), lines: fence_lines.clone() })
+        }
+    }
+    if in_math { doc.blocks.push(ProbeBlock.MathDisplay(join_lines(math_lines.clone()))) }
+    flush_probe_paragraph(para.clone(), mut doc)
+    flush_probe_table(mut table_lines, mut doc)
+    doc
+}
+
+pub fn prefix_value(line: str, prefix: str) -> Option<str> {
+    let raw = std.text.strip_prefix(line, prefix) catch { NotFound { .. } => return .None }
+    .Some(raw.trim().clone())
+}
+
+pub fn parse_float_or_zero(raw: str) -> f32 {
+    let parsed = std.num.parse_f64(raw.trim()) catch {
+        std.Malformed { .. } => 0.0
+    }
+    parsed.to_f32()
+}
+
+pub fn parse_chart_spec(text: str) -> ChartSpec {
+    let spec = ChartSpec {}
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("bar_title=") {
+            let v = prefix_value(line, "bar_title=") ?? ""
+            spec.bar_title = v
+        } else if line.starts_with("bar=") {
+            let v = prefix_value(line, "bar=") ?? ""
+            let parts = v.split("|")
+            if parts.len() >= 2u64 {
+                spec.bars.push(BarDatum { label: parts[0u64].trim().clone(), value: parse_float_or_zero(parts[1u64]) })
+            }
+        } else if line.starts_with("line_title=") {
+            spec.line_title = prefix_value(line, "line_title=") ?? ""
+        } else if line.starts_with("line_series=") {
+            spec.line_series = prefix_value(line, "line_series=") ?? ""
+        } else if line.starts_with("line_target=") {
+            spec.line_target = prefix_value(line, "line_target=") ?? ""
+        } else if line.starts_with("line_point=") {
+            let v = prefix_value(line, "line_point=") ?? ""
+            let parts = v.split("|")
+            if parts.len() >= 3u64 {
+                spec.points.push(LinePoint {
+                    label: parts[0u64].trim().clone()
+                    value: parse_float_or_zero(parts[1u64])
+                    target: parse_float_or_zero(parts[2u64])
+                })
+            }
+        }
+    }
+    spec
+}
+
+pub fn sample_probe_document() -> ProbeDocument {
+    parse_probe_markdown(RENDERING_ANSWER_MD)
+}
+
+pub fn sample_chart_spec() -> ChartSpec {
+    parse_chart_spec(RENDERING_CHART_SPEC)
+}
+
+pub fn chart_max_value(spec: ChartSpec) -> f32 {
+    let max: f32 = 0.0
+    for b in spec.bars { if b.value > max { max = b.value } }
+    for p in spec.points {
+        if p.value > max { max = p.value }
+        if p.target > max { max = p.target }
+    }
+    if max > 0.0 { max } else { 1.0 }
+}
+
+pub fn bar_max_value(spec: ChartSpec) -> f32 {
+    let max: f32 = 0.0
+    for b in spec.bars { if b.value > max { max = b.value } }
+    if max > 0.0 { max } else { 1.0 }
+}
+
+pub fn line_max_value(spec: ChartSpec) -> f32 {
+    let max: f32 = 0.0
+    for p in spec.points {
+        if p.value > max { max = p.value }
+        if p.target > max { max = p.target }
+    }
+    if max > 0.0 { max } else { 1.0 }
+}
+
+pub fn format_number(value: f32) -> str {
+    let rounded = std.f32.round(value)
+    if std.f32.abs(value - rounded) < 0.05 {
+        let out = ""
+        out.push_i64(rounded.to_i64())
+        out
+    } else {
+        let scaled = std.f32.round(value * 10.0).to_i64()
+        let out = ""
+        out.push_i64(scaled / 10i64)
+        out.push(".")
+        let frac_raw = scaled % 10i64
+        let frac: i64 = if frac_raw < 0i64 { -frac_raw } else { frac_raw }
+        out.push_i64(frac)
+        out
+    }
+}

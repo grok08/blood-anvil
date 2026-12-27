@@ -1,0 +1,136 @@
+namespace anvil.host
+
+fn cli_unknown_flag(args: Vec<str>) -> str {
+    let got = ""
+    let _parsed: CliOptions = parse_cli(args) catch {
+        CliError.UnknownFlag { flag } => {
+            got = flag.clone()
+            CliOptions {}
+        }
+        _ => CliOptions {}
+    }
+    got
+}
+
+fn cli_unexpected_arg(args: Vec<str>) -> str {
+    let got = ""
+    let _parsed: CliOptions = parse_cli(args) catch {
+        CliError.UnexpectedArg { token } => {
+            got = token.clone()
+            CliOptions {}
+        }
+        _ => CliOptions {}
+    }
+    got
+}
+
+fn cli_missing_value(args: Vec<str>) -> str {
+    let got = ""
+    let _parsed: CliOptions = parse_cli(args) catch {
+        CliError.MissingValue { flag } => {
+            got = flag.clone()
+            CliOptions {}
+        }
+        _ => CliOptions {}
+    }
+    got
+}
+
+fn cli_unknown_scene(args: Vec<str>) -> str {
+    let got = ""
+    let _parsed: CliOptions = parse_cli(args) catch {
+        CliError.UnknownScene { value } => {
+            got = value.clone()
+            CliOptions {}
+        }
+        _ => CliOptions {}
+    }
+    got
+}
+
+fn cli_invalid_at(args: Vec<str>) -> str {
+    let got = ""
+    let _parsed: CliOptions = parse_cli(args) catch {
+        CliError.InvalidAt { value } => {
+            got = value.clone()
+            CliOptions {}
+        }
+        _ => CliOptions {}
+    }
+    got
+}
+
+fn cli_at_needs_headless(args: Vec<str>) -> bool {
+    let hit = false
+    let _parsed: CliOptions = parse_cli(args) catch {
+        CliError.AtNeedsHeadless => {
+            hit = true
+            CliOptions {}
+        }
+        _ => CliOptions {}
+    }
+    hit
+}
+
+test "host CLI parses all supported deterministic flags and defaults" {
+    let no_args: Vec<str> = []
+    let empty = parse_cli(no_args)?
+    assert empty.scene is .Empty && !empty.scene_given
+    assert empty.snap is .None && empty.tree is .None
+    assert !empty.settle && empty.at_ms == 0u64 && !empty.at_given
+    assert !empty.headless()
+
+    let live = parse_cli(["--scene", "rendering"])?
+    assert live.scene is .Rendering && live.scene_given
+    assert !live.headless()
+
+    let all = parse_cli(["--scene", "theme-dark", "--snap", "out/dark.png", "--tree", "out/dark.json", "--settle", "--at", "250"])?
+    assert all.scene is .ThemeDark && all.scene_given
+    assert all.snap is .Some("out/dark.png")
+    assert all.tree is .Some("out/dark.json")
+    assert all.settle && all.at_given && all.at_ms == 250u64
+    assert all.headless()
+
+    let settle_only = parse_cli(["--settle"])?
+    assert settle_only.scene is .Empty && settle_only.settle && settle_only.headless()
+
+    let tree_only = parse_cli(["--scene", "empty", "--tree", "tree.json"])?
+    assert tree_only.headless() && tree_only.tree is .Some("tree.json")
+    let snap_only = parse_cli(["--scene", "rendering", "--snap", "render.png"])?
+    assert snap_only.headless() && snap_only.snap is .Some("render.png")
+    let at_zero = parse_cli(["--settle", "--at", "0"])?
+    assert at_zero.at_given && at_zero.at_ms == 0u64
+}
+
+test "host CLI refuses unknown, malformed and incomplete startup flags" {
+    assert cli_unknown_flag(["--bogus"]) == "--bogus"
+    assert cli_unexpected_arg(["file.txt"]) == "file.txt"
+    assert cli_missing_value(["--scene"]) == "--scene"
+    assert cli_missing_value(["--scene", "empty", "--snap"]) == "--snap"
+    assert cli_missing_value(["--tree"]) == "--tree"
+    assert cli_missing_value(["--snap", ""]) == "--snap"
+    assert cli_missing_value(["--settle", "--at"]) == "--at"
+    assert cli_unknown_scene(["--scene", "offline"]) == "offline"
+    assert cli_invalid_at(["--settle", "--at", "soon"]) == "soon"
+    assert cli_invalid_at(["--settle", "--at", "-5"]) == "-5"
+    assert cli_at_needs_headless(["--scene", "rendering", "--at", "250"])
+    assert !cli_at_needs_headless(["--settle", "--at", "250"])
+    // Error texts are actionable and name the refused flag/scene/value.
+    assert cli_error_text(.UnknownFlag { flag: "--bogus" }).contains("--bogus")
+    assert cli_error_text(.UnknownScene { value: "offline" }).contains("offline")
+    assert cli_error_text(.InvalidAt { value: "soon" }).contains("soon")
+    assert cli_error_text(.MissingValue { flag: "--snap" }).contains("--snap")
+    assert cli_error_text(.AtNeedsHeadless).contains("--at")
+    assert cli_error_text(.UnexpectedArg { token: "x" }).contains("x")
+}
+
+test "host scene names round-trip through the CLI" {
+    for name in ["empty", "theme-dark", "rendering"] {
+        let kind = parse_scene_name(name)?
+        assert scene_name(kind) == name
+    }
+    let opts = parse_cli(["--scene", "theme-dark", "--tree", "t.json"])?
+    assert opts.scene is .ThemeDark
+    let opts2 = parse_cli(["--scene", "empty", "--snap", "s.png", "--at", "250"])?
+    assert opts2.scene is .Empty && opts2.at_ms == 250u64
+}

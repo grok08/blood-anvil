@@ -1,0 +1,113 @@
+namespace anvil.host
+
+@derive(Eq, Show, Copy)
+pub enum SceneKind {
+    Empty
+    ThemeDark
+    Rendering
+}
+
+pub enum HostMsg {
+    ActivateShell
+    ToggleTheme
+    Link { target: str }
+    EditDraft { value: str }
+    Boot
+    DelayedReady
+    Quit
+}
+
+pub struct HostState {
+    pub scene: SceneKind = .Empty
+    pub dark: bool = false
+    pub activations: u64 = 0u64
+    pub clicked_link: str = ""
+    pub draft: str = ""
+    pub booted: bool = false
+    pub delayed_ready: bool = false
+    pub fonts: FontStatus = FontStatus {}
+    pub doc: ProbeDocument = ProbeDocument {}
+    pub charts: ChartSpec = ChartSpec {}
+    pub viewport_width: f32 = WINDOW_WIDTH
+    pub viewport_height: f32 = WINDOW_HEIGHT
+    pub clock_ms: u64 = 0u64
+}
+
+pub fn initial(scene_kind: SceneKind, fonts: FontStatus, width: f32, height: f32) -> HostState {
+    let dark = scene_kind is .ThemeDark
+    let state = HostState {
+        scene: scene_kind
+        dark
+        fonts: fonts.clone()
+        viewport_width: width
+        viewport_height: height
+    }
+    if scene_kind is .Rendering {
+        state.doc = sample_probe_document()
+        state.charts = sample_chart_spec()
+    }
+    state
+}
+
+pub fn HostState.default() -> HostState {
+    initial(.Empty, FontStatus {}, WINDOW_WIDTH, WINDOW_HEIGHT)
+}
+
+pub fn activation_status(s: HostState) -> str {
+    let out = std.text.with_capacity(64u64)
+    out.push("Shell ready (activations: ")
+    out.push_u64(s.activations)
+    out.push(", theme: ")
+    out.push(theme_name(s.dark))
+    out.push(")")
+    out
+}
+
+pub fn clicked_link_status(s: HostState) -> str {
+    if s.clicked_link.is_empty() { return "Last link: none" }
+    let out = std.text.with_capacity(s.clicked_link.len() + 12u64)
+    out.push("Last link: ")
+    out.push(s.clicked_link)
+    out
+}
+
+pub fn draft_char_count(s: HostState) -> u64 {
+    std.text.char_count(s.draft)
+}
+
+pub fn draft_status(s: HostState) -> str {
+    let out = std.text.with_capacity(32u64)
+    out.push("Draft chars: ")
+    out.push_u64(draft_char_count(s))
+    out
+}
+
+pub fn delayed_status(s: HostState) -> str {
+    if s.delayed_ready { "Delayed frame: ready at 250 ms" } else { "Delayed frame: pending" }
+}
+
+pub fn math_parity_label() -> str { "Math parity: source fallback (no native typesetter)" }
+
+pub fn mermaid_parity_label() -> str { "Mermaid parity: source fallback (no native diagram renderer)" }
+
+/// Deterministic host update. Rendering schedules exactly one one-shot delayed
+/// frame (250 ms) on Boot and never arms a periodic idle timer.
+pub fn host_on(mut s: HostState, move msg: HostMsg, move cmds: ui.Cmds<HostMsg>) -> ui.Cmds<HostMsg> {
+    match move msg {
+        .ActivateShell => s.activations += 1u64
+        .ToggleTheme => s.dark = !s.dark
+        .Link { target } => s.clicked_link = move target
+        .EditDraft { value } => s.draft = move value
+        .Boot => {
+            if !s.booted {
+                s.booted = true
+                if s.scene is .Rendering {
+                    cmds.after(std.time.millis(250i64), .DelayedReady)
+                }
+            }
+        }
+        .DelayedReady => s.delayed_ready = true
+        .Quit => cmds.quit()
+    }
+    cmds
+}

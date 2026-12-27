@@ -1,0 +1,405 @@
+namespace anvil.host
+
+// Host views for the deterministic shell (`empty`, `theme-dark`) and the
+// rendering feasibility probe (`rendering`). All views are pure functions of
+// HostState with no network, disk or clock side effects; the one delayed frame
+// is scheduled by host_on on Boot.
+
+pub fn indexed_key(base: str, ix: u64) -> str {
+    if ix == 0u64 { return base.clone() }
+    let out = std.text.with_capacity(base.len() + 8u64)
+    out.push(base)
+    out.push("-")
+    out.push_u64(ix)
+    out
+}
+
+pub fn cell_key(ci: u64) -> str {
+    match ci {
+        0u64 => "c0"
+        1u64 => "c1"
+        2u64 => "c2"
+        _ => {
+            let out = "c"
+            out.push_u64(ci)
+            out
+        }
+    }
+}
+
+pub fn link_key(ix: u64, target: str) -> str {
+    if target == "anvil-cite:1" { "link-cite" }
+    else if target.starts_with("https://") { "link-external" }
+    else { indexed_key("link", ix) }
+}
+
+pub fn code_card_key(lang: str, ix: u64) -> str {
+    if lang == "rust" { "probe-code-rust-card" }
+    else if lang == "typescript" { "probe-code-typescript-card" }
+    else if lang == "mermaid" { "probe-mermaid-card" }
+    else { indexed_key("probe-code-card", ix) }
+}
+
+pub fn code_text_key(lang: str, ix: u64) -> str {
+    if lang == "rust" { "probe-code-rust" }
+    else if lang == "typescript" { "probe-code-typescript" }
+    else if lang == "mermaid" { "probe-mermaid-source" }
+    else { indexed_key("probe-code-text", ix) }
+}
+
+pub fn paint_line_chart(
+    mut c: ui.canvas.Ctx,
+    points: Vec<LinePoint>,
+    max_value: f32,
+    series_color: ui.Color,
+    target_color: ui.Color,
+    axis_color: ui.Color,
+    width: f32,
+    height: f32,
+) {
+    let left: f32 = 24.0
+    let right: f32 = width - 24.0
+    let top: f32 = 16.0
+    let bottom: f32 = height - 20.0
+    let axis = ui.canvas.StrokeStyle { width: 1.0, ink: axis_color }
+    ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(left, bottom), ui.canvas.Pt.new(right, bottom), axis)
+    let n = points.len()
+    if n == 0u64 { return }
+    let span = right - left
+    let max_val: f32 = if max_value > 0.0 { max_value } else { 1.0 }
+    let series_style = ui.canvas.StrokeStyle { width: 2.0, ink: series_color, caps: ui.CAP_ROUND }
+    let target_style = ui.canvas.StrokeStyle { width: 2.0, ink: target_color, caps: ui.CAP_ROUND }
+    let prev_series = ui.canvas.Pt.new(left, bottom)
+    let prev_target = ui.canvas.Pt.new(left, bottom)
+    for i in 0..n {
+        let p = points[i].clone()
+        let x: f32 = if n > 1u64 { left + span * i.to_f32() / (n - 1u64).to_f32() } else { left }
+        let sy: f32 = bottom - ui.clamp01(p.value / max_val) * (bottom - top)
+        let ty: f32 = bottom - ui.clamp01(p.target / max_val) * (bottom - top)
+        let sp = ui.canvas.Pt.new(x, sy)
+        let tp = ui.canvas.Pt.new(x, ty)
+        if i > 0u64 {
+            ui.canvas.Ctx.line(mut c, prev_series, sp, series_style)
+            ui.canvas.Ctx.line(mut c, prev_target, tp, target_style)
+        }
+        prev_series = sp
+        prev_target = tp
+    }
+}
+
+fn draw_shell_scene(s: HostState, mut v: ui.View<HostMsg>) {
+    let t = tokens(s.dark)
+    let shell_style = v.style(ui.Style { bg: .Some(t.background), pad: ui.Insets.all(24.0) })
+    let card_style = v.style(ui.Style {
+        bg: .Some(t.card)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 12.0
+        pad: ui.Insets.all(24.0)
+    })
+    let title_style = v.style(ui.Style { font: font_title(), color: .Some(t.foreground) })
+    let body_style = v.style(ui.Style { font: font_body(), color: .Some(t.foreground) })
+    let muted_style = v.style(ui.Style { font: font_body(), color: .Some(t.text_secondary) })
+    let small_style = v.style(ui.Style { font: font_small(), color: .Some(t.brand) })
+    let caption_style = v.style(ui.Style { font: font_caption(), color: .Some(t.muted_foreground) })
+    let action_style = v.style(ui.Style {
+        bg: .Some(t.brand_fill)
+        hover_bg: .Some(t.brand_fill_hover)
+        pressed_bg: .Some(t.brand_fill_hover)
+        color: .Some(t.brand_foreground)
+        radius: 8.0
+        pad: ui.Insets.xy(16.0, 10.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let toggle_style = v.style(ui.Style {
+        bg: .Some(t.secondary)
+        hover_bg: .Some(t.muted)
+        pressed_bg: .Some(t.muted)
+        border_w: 1.0
+        border: .Some(t.input)
+        color: .Some(t.secondary_foreground)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 8.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let code_card_style = v.style(ui.Style {
+        bg: .Some(t.surface_sunken)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let code_label_style = v.style(ui.Style { font: font_small(), color: .Some(t.brand) })
+    let code_regular_style = v.style(ui.Style { font: mono_font(s.fonts, 13.0, 0u64), color: .Some(t.foreground) })
+    let code_bold_style = v.style(ui.Style { font: mono_font(s.fonts, 13.0, 1u64), color: .Some(t.foreground) })
+    let code_italic_style = v.style(ui.Style { font: mono_font(s.fonts, 13.0, 2u64), color: .Some(t.muted_foreground) })
+    let action_value = if s.activations == 0u64 {
+        "Activate control".clone()
+    } else {
+        let out = "Activated ("
+        out.push_u64(s.activations)
+        out.push(")")
+        out
+    }
+    v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0, align: .Center, justify: .Center, style: shell_style }, |mut v| {
+        v.col("content-region", ui.Box { w: .Fill, max_w: CONTENT_MAX_WIDTH, h: .Hug, gap: 16.0, style: card_style }, |mut v| {
+            v.text("shell-title", "Anvil Desktop", title_style)
+            v.describe_heading()
+            v.text("shell-status", activation_status(s), muted_style)
+            v.row("shell-controls", ui.Box { gap: 12.0, align: .Center }, |mut v| {
+                v.button_styled("shell-action", "Verify focus action", action_style, HostMsg.ActivateShell)
+                v.describe(0u8, action_value)
+                v.button_styled("theme-toggle", toggle_label(s.dark), toggle_style, HostMsg.ToggleTheme)
+                v.describe_switch(s.dark)
+            })
+            v.text("non-ascii-sample", "Unicode coverage: café – naïve – 日本語 – Ελληνικά – 😀", body_style)
+            v.col("code-sample-card", ui.Box { w: .Fill, gap: 8.0, style: code_card_style }, |mut v| {
+                v.text("code-sample-label", "Code sample – OpenMono", code_label_style)
+                v.text("code-sample-regular", "fn theme_token(dark: bool) -> &'static str { \"#000000\" }", code_regular_style)
+                v.text("code-sample-bold", "// Bold: OpenMono 700 - 0123456789 != === ->", code_bold_style)
+                v.text("code-sample-italic", "/* Italic: café – ∑x. x + 1 */", code_italic_style)
+            })
+            v.text("font-license", "OpenMono 1.001 (SIL OFL 1.1) – System sans + glyph fallback", caption_style)
+        })
+    })
+}
+
+fn draw_rendering_scene(s: HostState, mut v: ui.View<HostMsg>) {
+    let t = tokens(s.dark)
+    let shell_style = v.style(ui.Style { bg: .Some(t.background) })
+    let header_band_style = v.style(ui.Style { bg: .Some(t.sidebar), pad: ui.Insets { left: 24.0, top: 16.0, right: 24.0, bottom: 12.0 } })
+    let divider_style = v.style(ui.Style { bg: .Some(t.border) })
+    let scroll_style = v.style(ui.Style { pad: ui.Insets.all(24.0) })
+    let card_style = v.style(ui.Style {
+        bg: .Some(t.card)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 12.0
+        pad: ui.Insets.all(16.0)
+    })
+    let charts_card_style = v.style(ui.Style {
+        bg: .Some(t.surface_sunken)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.all(16.0)
+    })
+    let title_style = v.style(ui.Style { font: font_title(), color: .Some(t.foreground) })
+    let heading_style = v.style(ui.Style { font: font_heading(), color: .Some(t.foreground) })
+    let body_style = v.style(ui.Style { font: font_body(), color: .Some(t.foreground) })
+    let muted_style = v.style(ui.Style { font: font_body(), color: .Some(t.text_secondary) })
+    let small_style = v.style(ui.Style { font: font_small(), color: .Some(t.brand) })
+    let caption_style = v.style(ui.Style { font: font_caption(), color: .Some(t.muted_foreground) })
+    let mono_status_style = v.style(ui.Style { font: mono_font(s.fonts, 12.0, 0u64), color: .Some(t.brand) })
+    let mono_body_style = v.style(ui.Style { font: mono_font(s.fonts, 12.0, 0u64), color: .Some(t.foreground) })
+    let mono_muted_style = v.style(ui.Style { font: mono_font(s.fonts, 12.0, 0u64), color: .Some(t.muted_foreground) })
+    let code_card_style = v.style(ui.Style {
+        bg: .Some(t.surface_sunken)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.all(12.0)
+    })
+    let table_header_style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_BOLD), color: .Some(t.foreground) })
+    let toggle_style = v.style(ui.Style {
+        bg: .Some(t.secondary)
+        hover_bg: .Some(t.muted)
+        pressed_bg: .Some(t.muted)
+        border_w: 1.0
+        border: .Some(t.input)
+        color: .Some(t.secondary_foreground)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 6.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let link_style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(t.muted)
+        pressed_bg: .Some(t.accent)
+        color: .Some(t.brand)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    let track_style = v.style(ui.Style { bg: .Some(t.muted), radius: 4.0 })
+    let bar_fill_style = v.style(ui.Style { bg: .Some(t.brand_fill), radius: 4.0 })
+    let field_style = v.style(ui.Style {
+        bg: .Some(t.background)
+        border_w: 1.0
+        border: .Some(t.input)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        font: font_body()
+        color: .Some(t.foreground)
+    })
+
+    let answer_heading = "Rendering Feasibility Answer"
+    for block in s.doc.blocks.clone() {
+        if block is ProbeBlock.Heading(text) { answer_heading = text.clone(); break }
+    }
+
+    v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: shell_style }, |mut v| {
+        v.col("probe-header-band", ui.Box { w: .Fill, gap: 8.0, align: .Center, style: header_band_style }, |mut v| {
+            v.row("probe-header", ui.Box { w: .Fill, max_w: CONTENT_MAX_WIDTH, gap: 12.0, align: .Center }, |mut v| {
+                v.col("probe-header-text", ui.Box { w: .Fill, gap: 4.0 }, |mut v| {
+                    v.text("probe-title", "Anvil Rendering Probe", title_style)
+                    v.describe_heading()
+                    v.text("probe-clicked-link", clicked_link_status(s), mono_status_style)
+                    v.text("probe-draft-status", draft_status(s), mono_muted_style)
+                    v.text("probe-delayed-status", delayed_status(s), mono_muted_style)
+                })
+                v.button_styled("theme-toggle", toggle_label(s.dark), toggle_style, HostMsg.ToggleTheme)
+                v.describe_switch(s.dark)
+            })
+            v.col("probe-divider", ui.Box { w: .Fill, max_w: CONTENT_MAX_WIDTH, h: .Fixed { pt: 1.0 }, style: divider_style }, |mut _v| {})
+        })
+        v.scroll("probe-scroll", ui.Box { w: .Fill, h: .Fill, min_h: 0.0, gap: 0.0, align: .Center, style: scroll_style }, |mut v| {
+            v.col("probe-content", ui.Box { w: .Fill, max_w: CONTENT_MAX_WIDTH, h: .Hug, gap: 16.0 }, |mut v| {
+                v.col("probe-answer-card", ui.Box { w: .Fill, gap: 10.0, style: card_style }, |mut v| {
+                    v.text("probe-answer-heading", answer_heading, heading_style)
+                    v.describe_heading()
+                    v.row("probe-links", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+                        let li: u64 = 0u64
+                        for link in s.doc.links.clone() {
+                            let key = link_key(li, link.target)
+                            v.button_styled(key, link.label, link_style, HostMsg.Link { target: link.target.clone() })
+                            v.describe(0u8, link.target)
+                            li += 1u64
+                        }
+                    })
+                    let block_ix: u64 = 0u64
+                    for block in s.doc.blocks.clone() {
+                        match block {
+                            .Heading(text) => {
+                                if text != answer_heading {
+                                    v.text("probe-block-heading", text, heading_style)
+                                }
+                            }
+                            .Paragraph(text) => {
+                                let pkey = if block_ix == 0u64 { "probe-paragraph".clone() } else { indexed_key("probe-paragraph", block_ix) }
+                                v.text(pkey, text, body_style)
+                            }
+                            .Table { header, rows } => {
+                                v.col("probe-table", ui.Box { w: .Fill, gap: 4.0 }, |mut v| {
+                                    v.row_ix(0u64, ui.Box { gap: 8.0, w: .Fill }, |mut v| {
+                                        for ci in 0..header.len() {
+                                            let w: f32 = if ci == 0u64 { 200.0 } else if ci == 1u64 { 240.0 } else { 160.0 }
+                                            v.text_box(cell_key(ci), header[ci], ui.Sizing.Fixed { pt: w }, ui.Sizing.Hug, table_header_style)
+                                        }
+                                    })
+                                    for ri in 0..rows.len() {
+                                        let row = rows[ri].clone()
+                                        v.row_ix(ri + 1u64, ui.Box { gap: 8.0, w: .Fill }, |mut v| {
+                                            for ci in 0..row.len() {
+                                                let w: f32 = if ci == 0u64 { 200.0 } else if ci == 1u64 { 240.0 } else { 160.0 }
+                                                v.text_box(cell_key(ci), row[ci], ui.Sizing.Fixed { pt: w }, ui.Sizing.Hug, body_style)
+                                            }
+                                        })
+                                    }
+                                })
+                            }
+                            .Code { lang, lines } => {
+                                if lang == "mermaid" {
+                                    v.col("probe-mermaid-card", ui.Box { w: .Fill, gap: 6.0, style: code_card_style }, |mut v| {
+                                        v.text("probe-mermaid-label", "Mermaid source (fallback: no native diagram renderer)", small_style)
+                                        v.text(code_text_key(lang, block_ix), std.text.join(lines, "\n"), mono_body_style)
+                                    })
+                                } else if lang == "math" {
+                                    v.col("probe-math-fenced-card", ui.Box { w: .Fill, gap: 6.0, style: code_card_style }, |mut v| {
+                                        v.text("probe-math-fenced-label", "Fenced equation (TeX source fallback)", small_style)
+                                        v.text("probe-math-fenced", std.text.join(lines, "\n"), mono_body_style)
+                                    })
+                                } else {
+                                    let card_key = code_card_key(lang, block_ix)
+                                    let label_text = if lang == "rust" { "Rust code" } else if lang == "typescript" { "TypeScript code" } else { lang.clone() }
+                                    v.col(card_key, ui.Box { w: .Fill, gap: 6.0, style: code_card_style }, |mut v| {
+                                        v.text(indexed_key("probe-code-label", block_ix), label_text, small_style)
+                                        v.text(code_text_key(lang, block_ix), std.text.join(lines, "\n"), mono_body_style)
+                                    })
+                                }
+                            }
+                            .MathDisplay(tex) => {
+                                v.col("probe-math-display-card", ui.Box { w: .Fill, gap: 6.0, style: code_card_style }, |mut v| {
+                                    v.text("probe-math-display-label", "Display equation (TeX source fallback)", small_style)
+                                    v.text("probe-math-display", tex, mono_muted_style)
+                                })
+                            }
+                            .MathFenced(tex) => {
+                                v.col("probe-math-fenced-card", ui.Box { w: .Fill, gap: 6.0, style: code_card_style }, |mut v| {
+                                    v.text("probe-math-fenced-label", "Fenced equation (TeX source fallback)", small_style)
+                                    v.text("probe-math-fenced", tex, mono_muted_style)
+                                })
+                            }
+                        }
+                        block_ix += 1u64
+                    }
+                    v.text("probe-math-parity", math_parity_label(), caption_style)
+                    v.text("probe-mermaid-parity", mermaid_parity_label(), caption_style)
+                })
+
+                v.col("probe-charts-card", ui.Box { w: .Fill, gap: 10.0, style: charts_card_style }, |mut v| {
+                    v.text("probe-charts-heading", "Sample charts", heading_style)
+                    v.describe_heading()
+                    v.text("probe-bar-title", s.charts.bar_title, body_style)
+                    let bar_max = bar_max_value(s.charts)
+                    v.col("probe-bar-chart", ui.Box { w: .Fill, gap: 6.0 }, |mut v| {
+                        for i in 0..s.charts.bars.len() {
+                            let bar = s.charts.bars[i].clone()
+                            let ratio = ui.clamp01(bar.value / bar_max)
+                            let bar_w: f32 = 4.0 + ratio * 216.0
+                            v.row_ix(i, ui.Box { gap: 8.0, align: .Center, w: .Fill }, |mut v| {
+                                v.text_box("label", bar.label, ui.Sizing.Fixed { pt: 120.0 }, ui.Sizing.Hug, body_style)
+                                v.stack("track", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fixed { pt: 14.0 }, style: track_style }, |mut v| {
+                                    v.rect("bar-fill", ui.Box { w: .Fixed { pt: bar_w }, h: .Fixed { pt: 14.0 }, style: bar_fill_style })
+                                })
+                                v.text("value", format_number(bar.value), body_style)
+                            })
+                        }
+                    })
+                    v.text("probe-line-title", s.charts.line_title, body_style)
+                    v.row("probe-line-legend", ui.Box { gap: 12.0, align: .Center }, |mut v| {
+                        v.text("probe-line-series", s.charts.line_series, small_style)
+                        v.text("probe-line-target", s.charts.line_target, small_style)
+                    })
+                    let points = s.charts.points.clone()
+                    let line_max = line_max_value(s.charts)
+                    let series_color = t.brand
+                    let target_color = t.emerald
+                    let axis_color = t.border
+                    v.canvas("probe-line-chart", ui.Size { w: 420.0, h: 140.0 }, |mut c, _| {
+                        paint_line_chart(mut c, points, line_max, series_color, target_color, axis_color, 420.0, 140.0)
+                    })
+                    v.col("probe-line-points", ui.Box { w: .Fill, gap: 4.0 }, |mut v| {
+                        for i in 0..s.charts.points.len() {
+                            let p = s.charts.points[i].clone()
+                            let values = std.text.with_capacity(96u64)
+                            values.push(s.charts.line_series)
+                            values.push(" ")
+                            values.push(format_number(p.value))
+                            values.push("  ")
+                            values.push(s.charts.line_target)
+                            values.push(" ")
+                            values.push(format_number(p.target))
+                            v.row_ix(i, ui.Box { gap: 12.0, align: .Center }, |mut v| {
+                                v.text_box("point-label", p.label, ui.Sizing.Fixed { pt: 36.0 }, ui.Sizing.Hug, mono_body_style)
+                                v.text("point-values", values, mono_muted_style)
+                            })
+                        }
+                    })
+                })
+
+                v.col("composer-region", ui.Box { w: .Fill, gap: 8.0, style: card_style }, |mut v| {
+                    v.text("composer-label", "Composer", small_style)
+                    v.field("composer", "Message composer", s.draft, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 36.0 }, style: field_style }, |move value| HostMsg.EditDraft { value: move value })
+                })
+            })
+        })
+    })
+}
+
+pub fn host_draw(s: HostState, mut v: ui.View<HostMsg>) {
+    match s.scene {
+        .Rendering => draw_rendering_scene(s, mut v)
+        _ => draw_shell_scene(s, mut v)
+    }
+}

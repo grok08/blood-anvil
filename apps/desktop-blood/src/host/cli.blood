@@ -1,0 +1,101 @@
+namespace anvil.host
+
+// Host CLI contract (API revision 1):
+//   --scene <empty|theme-dark|rendering>
+//   --snap <path> --tree <path>
+//   --settle --at <ms>
+// Unknown, malformed or incomplete flags are refused before opening a window.
+
+pub enum CliError {
+    UnknownFlag { flag: str }
+    UnexpectedArg { token: str }
+    MissingValue { flag: str }
+    UnknownScene { value: str }
+    InvalidAt { value: str }
+    AtNeedsHeadless
+}
+
+pub struct CliOptions {
+    pub scene: SceneKind = .Empty
+    pub scene_given: bool = false
+    pub snap: Option<str> = .None
+    pub tree: Option<str> = .None
+    pub settle: bool = false
+    pub at_ms: u64 = 0u64
+    pub at_given: bool = false
+}
+
+pub fn CliOptions.headless(o: CliOptions) -> bool {
+    o.settle || o.snap is .Some(_) || o.tree is .Some(_)
+}
+
+pub fn parse_scene_name(value: str) -> SceneKind fails { CliError } {
+    if value == "empty" { .Empty }
+    else if value == "theme-dark" { .ThemeDark }
+    else if value == "rendering" { .Rendering }
+    else { fail CliError.UnknownScene { value: value.clone() } }
+}
+
+pub fn scene_name(kind: SceneKind) -> str {
+    match kind {
+        .Empty => "empty"
+        .ThemeDark => "theme-dark"
+        .Rendering => "rendering"
+    }
+}
+
+pub fn cli_error_text(e: CliError) -> str {
+    match e {
+        .UnknownFlag { flag } => "unknown startup flag: $flag",
+        .UnexpectedArg { token } => "unexpected startup argument: $token",
+        .MissingValue { flag } => "missing value for $flag",
+        .UnknownScene { value } => "unknown scene: $value (expected empty, theme-dark or rendering)",
+        .InvalidAt { value } => "invalid --at milliseconds: $value",
+        .AtNeedsHeadless => "--at requires --settle, --snap or --tree",
+    }
+}
+
+pub fn parse_cli(args: Vec<str>) -> CliOptions fails { CliError } {
+    let opts = CliOptions {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--scene" {
+            if i + 1u64 >= args.len() { fail CliError.MissingValue { flag: "--scene" } }
+            opts.scene = parse_scene_name(args[i + 1u64])?
+            opts.scene_given = true
+            i += 2u64
+        } else if arg == "--snap" {
+            if i + 1u64 >= args.len() { fail CliError.MissingValue { flag: "--snap" } }
+            let value = args[i + 1u64]
+            if value.is_empty() { fail CliError.MissingValue { flag: "--snap" } }
+            opts.snap = .Some(value.clone())
+            i += 2u64
+        } else if arg == "--tree" {
+            if i + 1u64 >= args.len() { fail CliError.MissingValue { flag: "--tree" } }
+            let value = args[i + 1u64]
+            if value.is_empty() { fail CliError.MissingValue { flag: "--tree" } }
+            opts.tree = .Some(value.clone())
+            i += 2u64
+        } else if arg == "--settle" {
+            opts.settle = true
+            i += 1u64
+        } else if arg == "--at" {
+            if i + 1u64 >= args.len() { fail CliError.MissingValue { flag: "--at" } }
+            let raw = args[i + 1u64]
+            let parsed = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } => fail CliError.InvalidAt { value: raw.clone() }
+                std.Overflow { .. } => fail CliError.InvalidAt { value: raw.clone() }
+            }
+            opts.at_ms = parsed
+            opts.at_given = true
+            i += 2u64
+        } else if arg.starts_with("-") {
+            fail CliError.UnknownFlag { flag: arg.clone() }
+        } else {
+            fail CliError.UnexpectedArg { token: arg.clone() }
+        }
+    }
+    if opts.at_given && !opts.headless() { fail CliError.AtNeedsHeadless }
+    opts
+}

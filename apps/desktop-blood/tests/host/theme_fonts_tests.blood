@@ -1,0 +1,210 @@
+namespace anvil.host
+
+fn sfnt_signature(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 4u64 { return false }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    let b2 = bytes[2u64]
+    let b3 = bytes[3u64]
+    (b0 == 0x00u8 && b1 == 0x01u8 && b2 == 0x00u8 && b3 == 0x00u8)
+        || (b0 == 0x4fu8 && b1 == 0x54u8 && b2 == 0x54u8 && b3 == 0x4fu8)
+        || (b0 == 0x74u8 && b1 == 0x72u8 && b2 == 0x75u8 && b3 == 0x65u8)
+}
+
+test "00.03 bundled OpenMono faces are real SFNT fixtures with OFL license" {
+    provide { std.sys.Host } {
+        for ix in 0..openmono_face_count() {
+            let face = openmono_face(ix)
+            let path = join_fixture_path(FONT_FIXTURE_DIR, face.file_name)
+            let bytes = std.sys.Fs.read(path)?
+            assert bytes.len() > 1024u64
+            assert sfnt_signature(bytes)
+        }
+        let license = std.sys.Fs.read_text("fixtures/host/fonts/OFL.txt")?
+        assert license.contains("SIL OPEN FONT LICENSE Version 1.1")
+        assert license.contains("Anomaly")
+        assert license.contains("Open Font License")
+        assert std.sys.Fs.exists("fixtures/host/fonts/README.md")?
+    }
+}
+
+test "00.03 face descriptors cover regular, bold and italic at distinct user slots" {
+    assert openmono_face_count() == 3u64
+    let regular = openmono_face(OPENMONO_REGULAR)
+    let bold = openmono_face(OPENMONO_BOLD)
+    let italic = openmono_face(OPENMONO_ITALIC)
+    assert regular.name == "OpenMono-Regular"
+    assert bold.name == "OpenMono-Bold"
+    assert italic.name == "OpenMono-Italic"
+    assert regular.face == FACE_OPENMONO_REGULAR
+    assert bold.face == FACE_OPENMONO_BOLD
+    assert italic.face == FACE_OPENMONO_ITALIC
+    assert regular.face != bold.face && bold.face != italic.face && regular.face != italic.face
+    assert regular.face >= ui.FACE_USER && italic.face >= ui.FACE_USER
+    assert regular.numeric_weight == 400u32 && bold.numeric_weight == 700u32 && italic.numeric_weight == 400u32
+    assert !regular.italic && !bold.italic && italic.italic
+    assert regular.file_name == "OpenMono-Regular.ttf"
+    assert bold.file_name == "OpenMono-Bold.ttf"
+    assert italic.file_name == "OpenMono-Italic.ttf"
+}
+
+test "00.03 single palette map has exact light and dark tokens with distinct foreground and background" {
+    let light = tokens(false)
+    let dark = tokens(true)
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+    let black = ui.Color.from_rgb(0x000000u32, 1.0)
+    let light_fg = ui.Color.from_rgb(0x171717u32, 1.0)
+    let dark_fg = ui.Color.from_rgb(0xedededu32, 1.0)
+    assert !light.dark && dark.dark
+    assert light.background == white && light.foreground == light_fg
+    assert dark.background == black && dark.foreground == dark_fg
+    assert light.background != light.foreground
+    assert dark.background != dark.foreground
+    assert light.card == ui.Color.from_rgb(0xfafafau32, 1.0)
+    assert light.sidebar == ui.Color.from_rgb(0xfafafau32, 1.0)
+    assert light.muted == ui.Color.from_rgb(0xf0f0f0u32, 1.0)
+    assert light.border == ui.Color.from_rgb(0xe5e5e5u32, 1.0)
+    assert light.text_secondary == ui.Color.from_rgb(0x525252u32, 1.0)
+    assert light.brand == ui.Color.from_rgb(0x245cb4u32, 1.0)
+    assert light.brand_fill == ui.Color.from_rgb(0x2c67c5u32, 1.0)
+    assert light.warning == ui.Color.from_rgb(0x876016u32, 1.0)
+    assert light.destructive == ui.Color.from_rgb(0xb91c1cu32, 1.0)
+    assert dark.card == ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+    assert dark.sidebar == ui.Color.from_rgb(0x0a0a0au32, 1.0)
+    assert dark.muted == ui.Color.from_rgb(0x191919u32, 1.0)
+    assert dark.border == ui.Color.from_rgb(0x262626u32, 1.0)
+    assert dark.text_secondary == ui.Color.from_rgb(0xb3b3b3u32, 1.0)
+    assert dark.brand == ui.Color.from_rgb(0x52a1ffu32, 1.0)
+    assert dark.brand_fill == ui.Color.from_rgb(0x2c67c5u32, 1.0)
+    assert dark.warning == ui.Color.from_rgb(0xf1ca80u32, 1.0)
+    assert dark.destructive == ui.Color.from_rgb(0xf87171u32, 1.0)
+    assert light.background != dark.background
+    assert light.foreground != dark.foreground
+    assert light.card != dark.card
+    assert light.border != dark.border
+    assert theme_name(false) == "light" && theme_name(true) == "dark"
+    assert theme_label(false) == "Theme: Light" && theme_label(true) == "Theme: Dark"
+    assert window_theme(false) is ui.tokens.Theme.Light
+    assert window_theme(true) is ui.tokens.Theme.Dark
+    let k = kit_theme(true)
+    assert k.bg == dark.background && k.text == dark.foreground && k.accent == dark.brand_fill
+}
+
+test "00.03 missing faces fall back explicitly to system mono and remain usable" {
+    let none = FontStatus {}
+    assert !none.all_loaded() && none.loaded_count() == 0u64
+    assert none.label() == "Cascadia Mono (fallback)"
+    assert mono_face(none, OPENMONO_REGULAR) == ui.FACE_MONO
+    assert mono_face(none, OPENMONO_BOLD) == ui.FACE_MONO
+    assert mono_face(none, OPENMONO_ITALIC) == ui.FACE_MONO
+    assert mono_family(none, OPENMONO_REGULAR) == "Cascadia Mono (fallback)"
+    let partial = FontStatus { regular: true, bold: false, italic: true }
+    assert partial.loaded_count() == 2u64
+    assert !partial.all_loaded()
+    assert partial.label() == "OpenMono (partial fallback)"
+    assert mono_face(partial, OPENMONO_REGULAR) == FACE_OPENMONO_REGULAR
+    assert mono_face(partial, OPENMONO_BOLD) == ui.FACE_MONO
+    assert mono_face(partial, OPENMONO_ITALIC) == FACE_OPENMONO_ITALIC
+    assert mono_family(partial, OPENMONO_BOLD) == "Cascadia Mono (fallback)"
+    let full = FontStatus { regular: true, bold: true, italic: true }
+    assert full.all_loaded() && full.label() == "OpenMono"
+    assert mono_face(full, OPENMONO_BOLD) == FACE_OPENMONO_BOLD
+
+    // Draw with no registered faces: fallback styles still lay out with positive bounds.
+    let state = initial(.Empty, none, WINDOW_WIDTH, WINDOW_HEIGHT)
+    let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    let regular_id = ui.key("shell").child("content-region").child("code-sample-card").child("code-sample-regular")
+    let bold_id = ui.key("shell").child("content-region").child("code-sample-card").child("code-sample-bold")
+    let italic_id = ui.key("shell").child("content-region").child("code-sample-card").child("code-sample-italic")
+    for id in [regular_id, bold_id, italic_id] {
+        let r = w.rect_of(id) ?? ui.Rect.zero()
+        assert r.w > 0.0 && r.h > 0.0
+    }
+}
+
+test "00.03 code, non-ASCII and focus work at two display scales" {
+    let full = FontStatus { regular: true, bold: true, italic: true }
+    for scale in [1.0f32, 2.0f32] {
+        let state = initial(.Empty, full, WINDOW_WIDTH, WINDOW_HEIGHT)
+        let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+        w.prefer(.Instant)
+        w.set_pixel_scale(scale)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        let card_id = ui.key("shell").child("content-region").child("code-sample-card")
+        let card = w.rect_of(card_id) ?? ui.Rect.zero()
+        assert card.w > 0.0 && card.w <= CONTENT_MAX_WIDTH && card.h > 0.0
+        let reg = w.rect_of(card_id.child("code-sample-regular")) ?? ui.Rect.zero()
+        let bold = w.rect_of(card_id.child("code-sample-bold")) ?? ui.Rect.zero()
+        let italic = w.rect_of(card_id.child("code-sample-italic")) ?? ui.Rect.zero()
+        assert reg.w > 0.0 && reg.h > 0.0
+        assert bold.w > 0.0 && bold.h > 0.0
+        assert italic.w > 0.0 && italic.h > 0.0
+        let non_ascii_id = ui.key("shell").child("content-region").child("non-ascii-sample")
+        let tree = tree_json(state, w, w.a11y_count(), .Empty, 0u64)
+        assert tree.contains("café")
+        assert tree.contains("日本語")
+        assert w.a11y.speak(non_ascii_id).contains("text")
+        let non_ascii = w.rect_of(non_ascii_id) ?? ui.Rect.zero()
+        assert non_ascii.w > 0.0 && non_ascii.h > 0.0
+
+        // First Tab focuses shell-action; second Tab focuses theme-toggle visibly.
+        w.input_with(mut state, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods {} }, host_draw, host_on)
+        let action_id = ui.key("shell").child("content-region").child("shell-controls").child("shell-action")
+        assert w.focused() == action_id
+        w.input_with(mut state, ui.Input.Key { key: ui.KeyIn.Tab, mods: ui.Mods {} }, host_draw, host_on)
+        let toggle_id = ui.key("shell").child("content-region").child("shell-controls").child("theme-toggle")
+        assert w.focused() == toggle_id
+        assert w.focus_visible()
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+
+        // Enter toggles dark; Space restores light.
+        assert !state.dark
+        w.input_with(mut state, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }, host_draw, host_on)
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        assert state.dark
+        let switch_sem = w.a11y.node(toggle_id) ?? ui.engine.Sem {
+            id: ui.Id.none(), parent: ui.Id.none(), role: .Switch, label_at: 0u32, label_len: 0u32, label: 0u64,
+            value_at: 0u32, value_len: 0u32, value: 0u64, flags: 0u8, pos_in_set: 0u64, set_size: 0u64, bounds: ui.Rect.zero()
+        }
+        assert (switch_sem.flags & ui.CHECKED) != 0u8
+        assert w.a11y.speak(toggle_id).contains("Theme: Dark")
+        w.input_with(mut state, ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} }, host_draw, host_on)
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        assert !state.dark
+        assert w.a11y.speak(toggle_id).contains("Theme: Light")
+    }
+}
+
+fn open_theme_dark() -> (HostState, ui.Scene<HostMsg>) {
+    let full = FontStatus { regular: true, bold: true, italic: true }
+    let state = initial(.ThemeDark, full, WINDOW_WIDTH, WINDOW_HEIGHT)
+    let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    (state, w)
+}
+
+test "00.03 theme-dark scene is deterministic with checked switch and code sample landmarks" {
+    let (s1, w1) = open_theme_dark()
+    let (s2, w2) = open_theme_dark()
+    assert s1.dark
+    let t1 = tree_json(s1, w1, w1.a11y_count(), .ThemeDark, 0u64)
+    let t2 = tree_json(s2, w2, w2.a11y_count(), .ThemeDark, 0u64)
+    assert t1 == t2
+    assert t1.contains("\"scene\": \"theme-dark\"")
+    assert t1.contains("\"theme\": \"dark\"")
+    assert t1.contains("Theme: Dark")
+    assert t1.contains("Toggle dark theme (Theme: Dark)")
+    assert t1.contains("Code sample")
+    assert t1.contains("\"key\": \"theme-toggle\"")
+    assert t1.contains("\"checked\": true")
+    let toggle_id = ui.key("shell").child("content-region").child("shell-controls").child("theme-toggle")
+    assert w1.a11y.speak(toggle_id).contains("checked")
+    let label_id = ui.key("shell").child("content-region").child("code-sample-card").child("code-sample-label")
+    assert w1.a11y.speak(label_id).contains("Code sample")
+}

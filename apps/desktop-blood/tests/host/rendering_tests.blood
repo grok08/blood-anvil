@@ -1,0 +1,333 @@
+namespace anvil.host
+
+fn rendering_answer_id() -> ui.Id {
+    ui.key("shell").child("probe-scroll").child("probe-content").child("probe-answer-card")
+}
+
+fn rendering_link_id(name: str) -> ui.Id {
+    rendering_answer_id().child("probe-links").child(name)
+}
+
+fn rendering_composer_id() -> ui.Id {
+    ui.key("shell").child("probe-scroll").child("probe-content").child("composer-region").child("composer")
+}
+
+fn rendering_toggle_id() -> ui.Id {
+    ui.key("shell").child("probe-header-band").child("probe-header").child("theme-toggle")
+}
+
+fn rendering_open() -> (HostState, ui.Scene<HostMsg>, ui.FakeShell) {
+    let state = initial(.Rendering, FontStatus {}, WINDOW_WIDTH, WINDOW_HEIGHT)
+    let w = ui.Scene.open<HostMsg>(SCENE_CAPACITY, WINDOW_WIDTH, WINDOW_HEIGHT)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    (state, w, sh)
+}
+
+fn rendering_input(
+    mut w: ui.Scene<HostMsg>,
+    mut state: HostState,
+    mut sh: ui.FakeShell,
+    ev: ui.Input,
+) {
+    w.input_with(mut state, ev, host_draw, host_on)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+}
+
+fn rendering_click(
+    mut w: ui.Scene<HostMsg>,
+    mut state: HostState,
+    mut sh: ui.FakeShell,
+    x: f32,
+    y: f32,
+) {
+    rendering_input(mut w, mut state, mut sh, ui.Input.Move { x, y })
+    rendering_input(mut w, mut state, mut sh, ui.Input.Down { x, y })
+    rendering_input(mut w, mut state, mut sh, ui.Input.Up { x, y })
+}
+
+fn rendering_inside(inner: ui.Rect, outer: ui.Rect) -> bool {
+    inner.x >= outer.x && inner.y >= outer.y
+        && inner.x + inner.w <= outer.x + outer.w
+        && inner.y + inner.h <= outer.y + outer.h
+}
+
+test "00.04 sample answer fixture parses into native blocks and both link forms" {
+    provide { std.sys.Host } {
+        let reference = std.sys.Fs.read_text("fixtures/host/rendering/answer.md")?
+        assert reference.replace("\r\n", "\n").trim() == RENDERING_ANSWER_MD.trim()
+        let doc = parse_probe_markdown(reference)
+        let headings: u64 = 0u64
+        let paragraphs: u64 = 0u64
+        let tables: u64 = 0u64
+        let codes: u64 = 0u64
+        let displays: u64 = 0u64
+        let fenced_math: u64 = 0u64
+        let saw_rust = false
+        let saw_typescript = false
+        let saw_mermaid = false
+        let table_rows: u64 = 0u64
+        let table_header: u64 = 0u64
+        let display_tex = ""
+        let fenced_tex = ""
+        let first_para = ""
+        let inline_math_para = ""
+        for block in doc.blocks.clone() {
+            match block {
+                .Heading(text) => {
+                    headings += 1u64
+                    assert text == "Rendering Feasibility Answer"
+                }
+                .Paragraph(text) => {
+                    if paragraphs == 0u64 { first_para = text.clone() }
+                    if text.contains("$$E = mc^2$$") { inline_math_para = text.clone() }
+                    paragraphs += 1u64
+                }
+                .Table { header, rows } => {
+                    tables += 1u64
+                    table_header = header.len()
+                    table_rows = rows.len()
+                }
+                .Code { lang, lines } => {
+                    codes += 1u64
+                    if lang == "rust" {
+                        saw_rust = true
+                        assert std.text.join(lines, "\n").contains("stream_delta")
+                    } else if lang == "typescript" {
+                        saw_typescript = true
+                        assert std.text.join(lines, "\n").contains("TurnSummary")
+                    } else if lang == "mermaid" {
+                        saw_mermaid = true
+                        assert std.text.join(lines, "\n").contains("flowchart LR")
+                    } else {
+                        assert false
+                    }
+                }
+                .MathDisplay(tex) => {
+                    displays += 1u64
+                    display_tex = tex.clone()
+                }
+                .MathFenced(tex) => {
+                    fenced_math += 1u64
+                    fenced_tex = tex.clone()
+                }
+            }
+        }
+        assert headings == 1u64
+        assert paragraphs == 3u64
+        assert tables == 1u64 && table_header == 3u64 && table_rows == 3u64
+        assert codes == 3u64 && saw_rust && saw_typescript && saw_mermaid
+        assert displays == 1u64 && display_tex.contains("\\int_0^1 x^2")
+        assert fenced_math == 1u64 && fenced_tex.contains("\\binom{n}{k}")
+        assert first_para == "Validated inline citation 1 and external reference Anvil Docs appear in the same paragraph."
+        assert inline_math_para == "First inline equation check: $$E = mc^2$$."
+        assert doc.blocks.len() == 10u64
+        assert doc.links.len() == 2u64
+        assert doc.links[0u64].label == "1"
+        assert doc.links[0u64].target == "anvil-cite:1"
+        assert doc.links[1u64].label == "Anvil Docs"
+        assert doc.links[1u64].target == "https://anvil.example.com/docs"
+
+        let embedded = sample_probe_document()
+        assert embedded.blocks.len() == doc.blocks.len()
+        assert embedded.links.len() == doc.links.len()
+    }
+}
+
+test "00.04 sample chart spec parses bar and line charts from the fixture" {
+    provide { std.sys.Host } {
+        let reference = std.sys.Fs.read_text("fixtures/host/rendering/charts.spec")?
+        assert reference.replace("\r\n", "\n").trim() == RENDERING_CHART_SPEC.trim()
+        let spec = parse_chart_spec(reference)
+        assert spec.bar_title == "Provider latency (ms)"
+        assert spec.bars.len() == 3u64
+        assert spec.bars[0u64].label == "Anvil Local" && spec.bars[0u64].value == 42.0
+        assert spec.bars[1u64].label == "OpenAI" && spec.bars[1u64].value == 185.0
+        assert spec.bars[2u64].label == "Anthropic" && spec.bars[2u64].value == 210.0
+        assert spec.line_title == "Streaming throughput (tok/s)"
+        assert spec.line_series == "Tokens"
+        assert spec.line_target == "Target"
+        assert spec.points.len() == 5u64
+        assert spec.points[0u64].label == "T1" && spec.points[0u64].value == 18.0 && spec.points[0u64].target == 30.0
+        assert spec.points[4u64].label == "T5" && spec.points[4u64].value == 52.0 && spec.points[4u64].target == 42.0
+        assert format_number(42.0) == "42"
+        assert format_number(18.5) == "18.5"
+        let embedded = sample_chart_spec()
+        assert embedded.bars.len() == 3u64 && embedded.points.len() == 5u64
+    }
+}
+
+test "00.04 rendering scene renders answer table code mermaid equations links charts and composer" {
+    let (state, w, sh) = rendering_open()
+    let _ = sh
+    let tree = tree_json(state, w, w.a11y_count(), .Rendering, 0u64)
+    assert tree.contains("Rendering Feasibility Answer")
+    assert tree.contains("Validated inline citation 1 and external reference Anvil Docs appear in the same paragraph.")
+    assert tree.contains("First inline equation check: $$E = mc^2$$.")
+    assert tree.contains("int_0^1 x^2")
+    assert tree.contains("binom{n}{k}")
+    assert tree.contains("Rune") && tree.contains("Native GPU UI") && tree.contains("Probing")
+    assert tree.contains("Anvil Client") && tree.contains("HTTP and SSE") && tree.contains("Isolated")
+    assert tree.contains("OpenMono") && tree.contains("Code faces") && tree.contains("Verified")
+    assert tree.contains("Rust code") && tree.contains("stream_delta")
+    assert tree.contains("TypeScript code") && tree.contains("TurnSummary")
+    assert tree.contains("Mermaid source (fallback: no native diagram renderer)")
+    assert tree.contains("flowchart LR")
+    assert tree.contains("Display equation (TeX source fallback)")
+    assert tree.contains("Fenced equation (TeX source fallback)")
+    assert tree.contains("Math parity: source fallback (no native typesetter)")
+    assert tree.contains("Mermaid parity: source fallback (no native diagram renderer)")
+    assert tree.contains("\"parity\": {\"math\": \"source-fallback\", \"mermaid\": \"source-fallback\"}")
+    assert tree.contains("Provider latency (ms)")
+    assert tree.contains("Streaming throughput (tok/s)")
+    assert tree.contains("Anvil Local") && tree.contains("OpenAI") && tree.contains("Anthropic")
+    assert tree.contains("Tokens") && tree.contains("Target")
+    for point in ["T1", "T2", "T3", "T4", "T5"] { assert tree.contains(point) }
+    assert tree.contains("Message composer")
+    assert tree.contains("\"key\": \"composer\"")
+    assert tree.contains("\"key\": \"link-cite\"")
+    assert tree.contains("\"key\": \"link-external\"")
+    assert tree.contains("\"key\": \"theme-toggle\"")
+    assert !tree.contains("\"role\": \"img\"")
+
+    let scroll_id = ui.key("shell").child("probe-scroll")
+    let scroll = w.rect_of(scroll_id) ?? ui.Rect.zero()
+    assert scroll.w > 0.0 && scroll.w <= WINDOW_WIDTH
+    assert scroll.h > 0.0 && scroll.h <= WINDOW_HEIGHT
+    let content_id = scroll_id.child("probe-content")
+    let content = w.rect_of(content_id) ?? ui.Rect.zero()
+    assert content.w > 0.0 && content.w <= CONTENT_MAX_WIDTH
+    let answer = w.rect_of(rendering_answer_id()) ?? ui.Rect.zero()
+    assert answer.w > 0.0 && answer.h > 0.0
+}
+
+test "00.04 both link forms click and activate to their expected destinations" {
+    let (state, w, sh) = rendering_open()
+    let tree = tree_json(state, w, w.a11y_count(), .Rendering, 0u64)
+    assert tree.contains("Last link: none")
+    let cite_id = rendering_link_id("link-cite")
+    let ext_id = rendering_link_id("link-external")
+    let cite = w.rect_of(cite_id) ?? ui.Rect.zero()
+    assert cite.w > 0.0 && cite.h > 0.0
+    rendering_click(mut w, mut state, mut sh, cite.x + cite.w * 0.5, cite.y + cite.h * 0.5)
+    assert state.clicked_link == "anvil-cite:1"
+    let cite_tree = tree_json(state, w, w.a11y_count(), .Rendering, 0u64)
+    assert cite_tree.contains("Last link: anvil-cite:1")
+    assert w.a11y.speak(cite_id).contains("anvil-cite:1")
+
+    let ext = w.rect_of(ext_id) ?? ui.Rect.zero()
+    assert ext.w > 0.0 && ext.h > 0.0
+    rendering_click(mut w, mut state, mut sh, ext.x + ext.w * 0.5, ext.y + ext.h * 0.5)
+    assert state.clicked_link == "https://anvil.example.com/docs"
+    let ext_tree = tree_json(state, w, w.a11y_count(), .Rendering, 0u64)
+    assert ext_tree.contains("Last link: https://anvil.example.com/docs")
+    assert w.a11y.speak(ext_id).contains("button")
+
+    // Direct semantic activation follows the same route and keeps the target.
+    rendering_input(mut w, mut state, mut sh, ui.Input.Activate { id: cite_id })
+    assert state.clicked_link == "anvil-cite:1"
+    assert w.a11y.speak(rendering_toggle_id()).contains("switch")
+}
+
+test "00.04 composer accepts and retains text across rebuild and theme toggle" {
+    let (state, w, sh) = rendering_open()
+    let composer_id = rendering_composer_id()
+    // The composer sits below the fold inside probe-scroll; scroll it fully into
+    // view with real wheel input before focusing it, like the reference probe test.
+    let scroll_id = ui.key("shell").child("probe-scroll")
+    let scroll = w.rect_of(scroll_id) ?? ui.Rect.zero()
+    let wheel_x = scroll.x + scroll.w * 0.5
+    let wheel_y = scroll.y + scroll.h * 0.5
+    let in_view = false
+    for _ in 0..40u64 {
+        rendering_input(mut w, mut state, mut sh, ui.Input.Wheel { x: wheel_x, y: wheel_y, dy: 200.0 })
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+        let sc = w.rect_of(scroll_id) ?? ui.Rect.zero()
+        let cr = w.rect_of(composer_id) ?? ui.Rect.zero()
+        if rendering_inside(cr, sc) {
+            in_view = true
+            break
+        }
+    }
+    assert in_view
+    rendering_input(mut w, mut state, mut sh, ui.Input.Focus { id: composer_id })
+    assert w.focused() == composer_id
+    let typed = "Verify composer draft"
+    for i in 0..typed.len() {
+        let b = typed.byte(i)
+        if b == 32u8 {
+            rendering_input(mut w, mut state, mut sh, ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} })
+        } else {
+            rendering_input(mut w, mut state, mut sh, ui.Input.Key { key: ui.KeyIn.Char { ch: b.to_u32() }, mods: ui.Mods {} })
+        }
+    }
+    assert state.draft == "Verify composer draft"
+    let tree = tree_json(state, w, w.a11y_count(), .Rendering, 0u64)
+    assert tree.contains("Draft chars: 21")
+    assert tree.contains("Verify composer draft")
+    let speak = w.a11y.speak(composer_id)
+    assert speak.contains("Message composer")
+    assert speak.contains("text field")
+    assert speak.contains("Verify composer draft")
+
+    let toggle = w.rect_of(rendering_toggle_id()) ?? ui.Rect.zero()
+    assert toggle.w > 0.0 && toggle.h > 0.0
+    rendering_click(mut w, mut state, mut sh, toggle.x + toggle.w * 0.5, toggle.y + toggle.h * 0.5)
+    assert state.dark
+    assert state.draft == "Verify composer draft"
+    let dark_tree = tree_json(state, w, w.a11y_count(), .Rendering, 0u64)
+    assert dark_tree.contains("Draft chars: 21")
+    assert dark_tree.contains("Verify composer draft")
+    assert dark_tree.contains("Theme: Dark")
+    assert dark_tree.contains("\"theme\": \"dark\"")
+    assert w.a11y.speak(composer_id).contains("Verify composer draft")
+
+    // Toggle back and confirm the draft survives another full rebuild.
+    let toggle2 = w.rect_of(rendering_toggle_id()) ?? ui.Rect.zero()
+    rendering_click(mut w, mut state, mut sh, toggle2.x + toggle2.w * 0.5, toggle2.y + toggle2.h * 0.5)
+    assert !state.dark
+    assert state.draft == "Verify composer draft"
+}
+
+test "00.04 first and delayed frames keep explicit math and mermaid fallback parity" {
+    let (state, w, sh) = rendering_open()
+    assert !state.booted && !state.delayed_ready
+    let first = tree_json(state, w, w.a11y_count(), .Rendering, 0u64)
+    assert first.contains("Delayed frame: pending")
+    assert first.contains("\"delayed_ready\": false")
+    assert first.contains("\"parity\": {\"math\": \"source-fallback\", \"mermaid\": \"source-fallback\"}")
+    assert first.contains("E = mc^2")
+    assert first.contains("int_0^1 x^2")
+    assert !first.contains("\"role\": \"img\"")
+
+    ui.dispatch_with(mut w, mut state, .Boot, host_draw, host_on)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, host_draw)
+    assert state.booted && !state.delayed_ready
+
+    // 249 ms: the one-shot delayed frame is not due yet.
+    rendering_input(mut w, mut state, mut sh, ui.Input.Tick { now_ns: 249_000_000u64 })
+    assert !state.delayed_ready
+    let before = tree_json(state, w, w.a11y_count(), .Rendering, 249u64)
+    assert before.contains("Delayed frame: pending")
+    assert before.contains("\"clock_ms\": 249")
+
+    // 250 ms: delayed frame arrives; equations stay readable fallback at both times.
+    rendering_input(mut w, mut state, mut sh, ui.Input.Tick { now_ns: 250_000_000u64 })
+    assert state.delayed_ready
+    let after = tree_json(state, w, w.a11y_count(), .Rendering, 250u64)
+    assert after.contains("Delayed frame: ready at 250 ms")
+    assert after.contains("\"delayed_ready\": true")
+    assert after.contains("\"clock_ms\": 250")
+    assert after.contains("\"parity\": {\"math\": \"source-fallback\", \"mermaid\": \"source-fallback\"}")
+    assert after.contains("Math parity: source fallback (no native typesetter)")
+    assert after.contains("Mermaid parity: source fallback (no native diagram renderer)")
+    assert after.contains("E = mc^2")
+    assert after.contains("int_0^1 x^2")
+    assert !after.contains("\"role\": \"img\"")
+
+    // No periodic idle timer remains after the one-shot frame fires.
+    assert w.next_deadline_ns() is .None
+    assert !w.wants_frame()
+    let _ = sh
+}

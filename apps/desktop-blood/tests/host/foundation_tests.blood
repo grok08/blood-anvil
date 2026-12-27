@@ -1,0 +1,56 @@
+namespace anvil.host
+
+fn find_from_option(text: str, needle: str, from: u64) -> Option<u64> {
+    let found = std.text.find_from(text, needle, from) catch { NotFound { .. } => return .None }
+    .Some(found)
+}
+
+fn count_occurrences(text: str, needle: str) -> u64 {
+    let n: u64 = 0u64
+    let at: u64 = 0u64
+    while at < text.len() {
+        if find_from_option(text, needle, at) is .Some(found) {
+            n += 1u64
+            at = found + needle.len()
+        } else {
+            break
+        }
+    }
+    n
+}
+
+test "00.01 package is the isolated Blood Anvil package with pinned lock" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        let lock = std.sys.Fs.read_text("package.lock")?
+        assert manifest.contains("name: \"anvil-blood\"")
+        assert manifest.contains("entry: \"anvil.main.main\"")
+        assert manifest.contains("Dep { name: \"ui\", source: .Blood, allow_ffi: true, allow_callbacks: [\"blood_ui_live_relayout_cb\"] }")
+        assert manifest.contains("Dep { name: \"md\", source: .Blood }")
+        assert manifest.contains("Dep { name: \"mermaid\", source: .Blood }")
+        assert manifest.contains("allow_ffi: true")
+        assert lock.contains("commit: \"427981f4d5a53da52eaa1f70b75170bd23c2de46\"")
+        assert lock.contains("ref: \"refs/tags/v0.0.25\"")
+        assert lock.contains("name: \"ui\"")
+        assert lock.contains("name: \"md\"")
+        assert lock.contains("name: \"mermaid\"")
+        assert count_occurrences(lock, "LockedDep {") == 15u64
+        assert !std.sys.Fs.exists("Cargo.toml")?
+        assert !std.sys.Fs.exists("Cargo.lock")?
+        assert !std.sys.Fs.exists("rust-toolchain.toml")?
+    }
+}
+
+test "00.01 host identity and window constants are stable" {
+    assert PRODUCT_NAME == "Anvil"
+    assert PRODUCT_TITLE == "Anvil"
+    assert WINDOW_WIDTH == 1024.0
+    assert WINDOW_HEIGHT == 720.0
+    assert CONTENT_MAX_WIDTH == 736.0
+    assert MIN_WINDOW_WIDTH == 640.0
+    assert MIN_WINDOW_HEIGHT == 480.0
+    assert SCENE_CAPACITY >= 1024u64
+    assert scene_name(.Empty) == "empty"
+    assert scene_name(.ThemeDark) == "theme-dark"
+    assert scene_name(.Rendering) == "rendering"
+}

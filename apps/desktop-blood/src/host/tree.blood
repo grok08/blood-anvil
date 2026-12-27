@@ -1,0 +1,409 @@
+namespace anvil.host
+
+// Deterministic semantic tree serialization built from the committed ui
+// accessibility tree. Labels/values come from ui.engine.Access.pack_full;
+// bounds are accumulated to window coordinates; known host keys are attached
+// and shell/region landmark names add the 00.02 labeled shell contract.
+
+pub struct KeyPair { pub bits: u64, pub key: str }
+
+pub fn role_name(raw: u8) -> str {
+    match raw {
+        0u8 => "group"
+        1u8 => "grid"
+        2u8 => "scroll area"
+        3u8 => "list"
+        4u8 => "list item"
+        5u8 => "heading"
+        6u8 => "text"
+        7u8 => "button"
+        8u8 => "text field"
+        9u8 => "switch"
+        10u8 => "dialog"
+        11u8 => "embed"
+        12u8 => "radio button"
+        _ => "image"
+    }
+}
+
+pub fn role_focusable(raw: u8) -> bool {
+    raw == 4u8 || raw == 7u8 || raw == 8u8 || raw == 9u8 || raw == 11u8 || raw == 12u8
+}
+
+pub fn role_override(key: str, actual: str) -> str {
+    if key == "shell" { "main" }
+    else if key == "content-region" { "region" }
+    else if key == "code-sample-card" { "region" }
+    else if key == "probe-answer-card" { "region" }
+    else if key == "probe-charts-card" { "region" }
+    else if key == "composer-region" { "region" }
+    else if key == "probe-header-band" { "region" }
+    else { actual.clone() }
+}
+
+pub fn label_override(key: str) -> Option<str> {
+    if key == "shell" { .Some("Anvil Desktop") }
+    else if key == "content-region" { .Some("Anvil Workspace") }
+    else if key == "code-sample-card" { .Some("Code sample") }
+    else if key == "probe-answer-card" { .Some("Sample answer") }
+    else if key == "probe-charts-card" { .Some("Sample charts") }
+    else if key == "composer-region" { .Some("Composer") }
+    else if key == "probe-header-band" { .Some("Rendering Probe Header") }
+    else if key == "probe-table" { .Some("Answer table") }
+    else { Option<str>.None }
+}
+
+pub fn add_key(mut pairs: Vec<KeyPair>, id: ui.Id, key: str) {
+    pairs.push(KeyPair { bits: id.bits, key: key.clone() })
+}
+
+pub fn key_for_bits(pairs: Vec<KeyPair>, bits: u64) -> str {
+    for p in pairs { if p.bits == bits { return p.key.clone() } }
+    ""
+}
+
+pub fn tree_keys(s: HostState) -> Vec<KeyPair> {
+    let pairs = Vec.new<KeyPair>()
+    let shell = ui.key("shell")
+    if s.scene is .Rendering {
+        add_key(mut pairs, shell, "shell")
+        let band = shell.child("probe-header-band")
+        add_key(mut pairs, band, "probe-header-band")
+        let header = band.child("probe-header")
+        add_key(mut pairs, header, "probe-header")
+        let header_text = header.child("probe-header-text")
+        add_key(mut pairs, header_text, "probe-header-text")
+        add_key(mut pairs, header_text.child("probe-title"), "probe-title")
+        add_key(mut pairs, header_text.child("probe-clicked-link"), "probe-clicked-link")
+        add_key(mut pairs, header_text.child("probe-draft-status"), "probe-draft-status")
+        add_key(mut pairs, header_text.child("probe-delayed-status"), "probe-delayed-status")
+        add_key(mut pairs, header.child("theme-toggle"), "theme-toggle")
+        add_key(mut pairs, band.child("probe-divider"), "probe-divider")
+        let scroll = shell.child("probe-scroll")
+        add_key(mut pairs, scroll, "probe-scroll")
+        let content = scroll.child("probe-content")
+        add_key(mut pairs, content, "probe-content")
+        let answer = content.child("probe-answer-card")
+        add_key(mut pairs, answer, "probe-answer-card")
+        add_key(mut pairs, answer.child("probe-answer-heading"), "probe-answer-heading")
+        add_key(mut pairs, answer.child("probe-math-parity"), "probe-math-parity")
+        add_key(mut pairs, answer.child("probe-mermaid-parity"), "probe-mermaid-parity")
+        let links = answer.child("probe-links")
+        add_key(mut pairs, links, "probe-links")
+        let li: u64 = 0u64
+        for link in s.doc.links.clone() {
+            let lk = link_key(li, link.target)
+            add_key(mut pairs, links.child(lk), lk)
+            li += 1u64
+        }
+        let block_ix: u64 = 0u64
+        for block in s.doc.blocks.clone() {
+            match block {
+                .Paragraph(_) => {
+                    let pkey = if block_ix == 0u64 { "probe-paragraph".clone() } else { indexed_key("probe-paragraph", block_ix) }
+                    add_key(mut pairs, answer.child(pkey), pkey)
+                }
+                .Table { header: table_header, rows } => {
+                    let table = answer.child("probe-table")
+                    add_key(mut pairs, table, "probe-table")
+                    let row_count = rows.len() + 1u64
+                    for ri in 0..row_count {
+                        let rid = table.index(ri)
+                        let row_key = indexed_key("probe-table-row", ri)
+                        add_key(mut pairs, rid, row_key)
+                        let cells = if ri == 0u64 { table_header.len() } else { rows[ri - 1u64].len() }
+                        for ci in 0..cells {
+                            let ck = cell_key(ci)
+                            let full = std.text.with_capacity(32u64)
+                            full.push("probe-table-r")
+                            full.push_u64(ri)
+                            full.push("-")
+                            full.push(ck)
+                            add_key(mut pairs, rid.child(ck), full)
+                        }
+                    }
+                }
+                .Code { lang, lines: _ } => {
+                    if lang == "mermaid" {
+                        let card = answer.child("probe-mermaid-card")
+                        add_key(mut pairs, card, "probe-mermaid-card")
+                        add_key(mut pairs, card.child("probe-mermaid-label"), "probe-mermaid-label")
+                        add_key(mut pairs, card.child("probe-mermaid-source"), "probe-mermaid-source")
+                    } else if lang == "math" {
+                        let card = answer.child("probe-math-fenced-card")
+                        add_key(mut pairs, card, "probe-math-fenced-card")
+                        add_key(mut pairs, card.child("probe-math-fenced-label"), "probe-math-fenced-label")
+                        add_key(mut pairs, card.child("probe-math-fenced"), "probe-math-fenced")
+                    } else {
+                        let card_key = code_card_key(lang, block_ix)
+                        let card = answer.child(card_key)
+                        add_key(mut pairs, card, card_key)
+                        add_key(mut pairs, card.child(indexed_key("probe-code-label", block_ix)), indexed_key("probe-code-label", block_ix))
+                        add_key(mut pairs, card.child(code_text_key(lang, block_ix)), code_text_key(lang, block_ix))
+                    }
+                }
+                .MathDisplay(_) => {
+                    let card = answer.child("probe-math-display-card")
+                    add_key(mut pairs, card, "probe-math-display-card")
+                    add_key(mut pairs, card.child("probe-math-display-label"), "probe-math-display-label")
+                    add_key(mut pairs, card.child("probe-math-display"), "probe-math-display")
+                }
+                .MathFenced(_) => {
+                    let card = answer.child("probe-math-fenced-card")
+                    add_key(mut pairs, card, "probe-math-fenced-card")
+                    add_key(mut pairs, card.child("probe-math-fenced-label"), "probe-math-fenced-label")
+                    add_key(mut pairs, card.child("probe-math-fenced"), "probe-math-fenced")
+                }
+                .Heading(text) => {
+                    if text != "Rendering Feasibility Answer" {
+                        add_key(mut pairs, answer.child("probe-block-heading"), "probe-block-heading")
+                    }
+                }
+            }
+            block_ix += 1u64
+        }
+        let charts = content.child("probe-charts-card")
+        add_key(mut pairs, charts, "probe-charts-card")
+        add_key(mut pairs, charts.child("probe-charts-heading"), "probe-charts-heading")
+        add_key(mut pairs, charts.child("probe-bar-title"), "probe-bar-title")
+        let bar_chart = charts.child("probe-bar-chart")
+        add_key(mut pairs, bar_chart, "probe-bar-chart")
+        for i in 0..s.charts.bars.len() {
+            let rid = bar_chart.index(i)
+            add_key(mut pairs, rid, indexed_key("probe-bar-row", i))
+            add_key(mut pairs, rid.child("label"), indexed_key("probe-bar-label", i))
+            add_key(mut pairs, rid.child("value"), indexed_key("probe-bar-value", i))
+            add_key(mut pairs, rid.child("track"), indexed_key("probe-bar-track", i))
+            add_key(mut pairs, rid.child("track").child("bar-fill"), indexed_key("probe-bar-fill", i))
+        }
+        add_key(mut pairs, charts.child("probe-line-title"), "probe-line-title")
+        let legend = charts.child("probe-line-legend")
+        add_key(mut pairs, legend, "probe-line-legend")
+        add_key(mut pairs, legend.child("probe-line-series"), "probe-line-series")
+        add_key(mut pairs, legend.child("probe-line-target"), "probe-line-target")
+        add_key(mut pairs, charts.child("probe-line-chart"), "probe-line-chart")
+        let points = charts.child("probe-line-points")
+        add_key(mut pairs, points, "probe-line-points")
+        for i in 0..s.charts.points.len() {
+            let rid = points.index(i)
+            add_key(mut pairs, rid, indexed_key("probe-line-point", i))
+            add_key(mut pairs, rid.child("point-label"), indexed_key("probe-line-point-label", i))
+            add_key(mut pairs, rid.child("point-values"), indexed_key("probe-line-point-values", i))
+        }
+        let composer = content.child("composer-region")
+        add_key(mut pairs, composer, "composer-region")
+        add_key(mut pairs, composer.child("composer-label"), "composer-label")
+        add_key(mut pairs, composer.child("composer"), "composer")
+    } else {
+        add_key(mut pairs, shell, "shell")
+        let content = shell.child("content-region")
+        add_key(mut pairs, content, "content-region")
+        add_key(mut pairs, content.child("shell-title"), "shell-title")
+        add_key(mut pairs, content.child("shell-status"), "shell-status")
+        let controls = content.child("shell-controls")
+        add_key(mut pairs, controls, "shell-controls")
+        add_key(mut pairs, controls.child("shell-action"), "shell-action")
+        add_key(mut pairs, controls.child("theme-toggle"), "theme-toggle")
+        add_key(mut pairs, content.child("non-ascii-sample"), "non-ascii-sample")
+        let code = content.child("code-sample-card")
+        add_key(mut pairs, code, "code-sample-card")
+        add_key(mut pairs, code.child("code-sample-label"), "code-sample-label")
+        add_key(mut pairs, code.child("code-sample-regular"), "code-sample-regular")
+        add_key(mut pairs, code.child("code-sample-bold"), "code-sample-bold")
+        add_key(mut pairs, code.child("code-sample-italic"), "code-sample-italic")
+        add_key(mut pairs, content.child("font-license"), "font-license")
+    }
+    pairs
+}
+
+fn find_node(nodes: Vec<ui.engine.A11yNode>, id: u64) -> Option<ui.engine.A11yNode> {
+    for n in nodes {
+        if n.id == id { return .Some(n) }
+    }
+    Option<ui.engine.A11yNode>.None
+}
+
+fn absolute_bounds(nodes: Vec<ui.engine.A11yNode>, n: ui.engine.A11yNode) -> [f32; 4] {
+    let x = n.x
+    let y = n.y
+    let parent = n.parent
+    let depth: u64 = 0u64
+    while parent != 0u64 && depth < 64u64 {
+        if find_node(nodes, parent) is .Some(p) {
+            x += p.x
+            y += p.y
+            if p.parent == 0u64 { break }
+            parent = p.parent
+        } else {
+            break
+        }
+        depth += 1u64
+    }
+    [x, y, n.w, n.h]
+}
+
+pub fn decode_sem_text(bytes: Vec<u8>, at: u32, len: u32) -> str {
+    let from = at.to_u64()
+    let n = len.to_u64()
+    if n == 0u64 || from + n > bytes.len() { return "" }
+    std.text.from_utf8_lossy(bytes[from..from + n])
+}
+
+pub fn json_push_string(mut out: str, text: str) {
+    out.push("\"")
+    for c in text.chars() {
+        let code: u32 = c
+        if code == 34u32 { out.push("\\\"") }
+        else if code == 92u32 { out.push("\\\\") }
+        else if code == 10u32 { out.push("\\n") }
+        else if code == 13u32 { out.push("\\r") }
+        else if code == 9u32 { out.push("\\t") }
+        else if code < 32u32 {
+            out.push("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_char(std.text.Char(hex.byte((code >> 4u32).to_u64()).to_u32()))
+            out.push_char(std.text.Char(hex.byte((code & 15u32).to_u64()).to_u32()))
+        } else {
+            out.push_char(std.text.Char(code))
+        }
+    }
+    out.push("\"")
+}
+
+pub fn json_bool(value: bool) -> str { if value { "true" } else { "false" } }
+
+pub fn push_json_number(mut out: str, value: f32) {
+    let scaled = std.f32.round(value * 100.0).to_i64()
+    let v: i64 = if scaled < 0i64 { -scaled } else { scaled }
+    if scaled < 0i64 { out.push("-") }
+    out.push_i64(v / 100i64)
+    let frac = v % 100i64
+    if frac == 0i64 {
+        out.push(".0")
+    } else if frac % 10i64 == 0i64 {
+        out.push(".")
+        out.push_i64(frac / 10i64)
+    } else {
+        out.push(".")
+        if frac < 10i64 { out.push("0") }
+        out.push_i64(frac)
+    }
+}
+
+pub fn tree_json(
+    s: HostState,
+    w: ui.Scene<HostMsg>,
+    a11y_count: u64,
+    scene: SceneKind,
+    clock_ms: u64,
+) -> str {
+    let nodes = Vec.with_capacity<ui.engine.A11yNode>(a11y_count)
+    let removed = Vec.with_capacity<u64>(16u64)
+    let bytes = Vec.with_capacity<u8>(a11y_count * 16u64)
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let pairs = tree_keys(s)
+    let focused = w.focused()
+    let out = std.text.with_capacity(4096u64 + nodes.len() * 160u64)
+    out.push("{\n")
+    out.push("  \"schema\": 1,\n")
+    out.push("  \"title\": ")
+    json_push_string(mut out, PRODUCT_TITLE)
+    out.push(",\n  \"scene\": ")
+    json_push_string(mut out, scene_name(scene))
+    out.push(",\n  \"theme\": ")
+    json_push_string(mut out, theme_name(s.dark))
+    out.push(",\n  \"viewport\": [")
+    push_json_number(mut out, s.viewport_width)
+    out.push(", ")
+    push_json_number(mut out, s.viewport_height)
+    out.push("],\n  \"clock_ms\": $clock_ms,\n")
+    out.push("  \"fonts\": {\"sans\": ")
+    json_push_string(mut out, SANS_FAMILY_STACK)
+    out.push(", \"mono\": ")
+    json_push_string(mut out, MONO_FAMILY_STACK)
+    out.push(", \"openmono\": ")
+    json_push_string(mut out, FontStatus.label(s.fonts))
+    out.push(", \"regular\": ")
+    out.push(json_bool(s.fonts.regular))
+    out.push(", \"bold\": ")
+    out.push(json_bool(s.fonts.bold))
+    out.push(", \"italic\": ")
+    out.push(json_bool(s.fonts.italic))
+    out.push("},\n")
+    if scene is .Rendering {
+        out.push("  \"parity\": {\"math\": \"source-fallback\", \"mermaid\": \"source-fallback\"},\n")
+        out.push("  \"delayed_ready\": ")
+        out.push(json_bool(s.delayed_ready))
+        out.push(",\n")
+    }
+    out.push("  \"a11y_count\": $a11y_count,\n")
+    out.push("  \"focus_visible\": ")
+    out.push(json_bool(w.focus_visible()))
+    out.push(",\n  \"focused\": ")
+    json_push_string(mut out, key_for_bits(pairs, focused.bits))
+    out.push(",\n  \"nodes\": [\n")
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let key = key_for_bits(pairs, n.id)
+        let actual_role = role_name(n.role)
+        let role = role_override(key, actual_role)
+        let actual_name = decode_sem_text(bytes, n.label_at, n.label_len)
+        let name = match label_override(key) {
+            .Some(v) => v
+            .None => actual_name
+        }
+        let value = decode_sem_text(bytes, n.value_at, n.value_len)
+        let bounds = absolute_bounds(nodes, n)
+        out.push("    {\"key\": ")
+        json_push_string(mut out, key)
+        out.push(", \"role\": ")
+        json_push_string(mut out, role)
+        out.push(", \"a11y_role\": ")
+        json_push_string(mut out, actual_role)
+        out.push(", \"name\": ")
+        json_push_string(mut out, name)
+        out.push(", \"value\": ")
+        json_push_string(mut out, value)
+        out.push(", \"bounds\": [")
+        push_json_number(mut out, bounds[0u64])
+        out.push(", ")
+        push_json_number(mut out, bounds[1u64])
+        out.push(", ")
+        push_json_number(mut out, bounds[2u64])
+        out.push(", ")
+        push_json_number(mut out, bounds[3u64])
+        out.push("], \"focusable\": ")
+        out.push(json_bool(role_focusable(n.role)))
+        out.push(", \"focused\": ")
+        out.push(json_bool(n.id == focused.bits))
+        out.push(", \"checked\": ")
+        out.push(json_bool((n.flags & ui.CHECKED) != 0u8))
+        if key == "code-sample-regular" || key == "code-sample-bold" || key == "code-sample-italic" {
+            let kind: u64 = if key == "code-sample-bold" { 1u64 } else if key == "code-sample-italic" { 2u64 } else { 0u64 }
+            let face = openmono_face(kind)
+            out.push(", \"font\": {\"family\": ")
+            json_push_string(mut out, mono_family(s.fonts, kind))
+            out.push(", \"weight\": ${face.numeric_weight}, \"italic\": ")
+            out.push(json_bool(face.italic))
+            out.push(", \"size_pt\": 13.0}")
+        }
+        out.push("}")
+        if i + 1u64 < nodes.len() { out.push(",") }
+        out.push("\n")
+    }
+    out.push("  ]\n}\n")
+    out
+}
+
+pub fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { NotFound { .. } => return true }
+    if parent.is_empty() || parent == "." || parent == "/" { return true }
+    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+pub fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if !ensure_parent_dir(path) { return false }
+    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => return false }
+    true
+}
