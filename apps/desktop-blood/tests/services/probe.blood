@@ -1,0 +1,11 @@
+namespace anvil.tests.services
+
+test "services lane initial state is closed and idle" {
+    let s = anvil.services.initial()
+    assert !s.mcp_open
+    assert !s.copilot_open
+    assert !s.quota_open
+    assert s.mcp_phase == .Idle
+    assert s.copilot_auth_phase == .Idle
+    assert s.quota_phase == .Idle
+}

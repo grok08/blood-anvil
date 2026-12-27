@@ -61,10 +61,10 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 08.03 | artifacts | pending | — |
 | 08.04 | artifacts | pending | — |
 | 08.05 | artifacts | pending | — |
-| 09.01 | services | pending | — |
-| 09.02 | services | pending | — |
-| 09.03 | services | pending | — |
-| 09.04 | services | pending | — |
+| 09.01 | services | review | 40 isolated passes across lane, integrated replay pending |
+| 09.02 | services | review | 40 isolated passes across lane, integrated replay pending |
+| 09.03 | services | review | 40 isolated passes across lane, integrated replay pending |
+| 09.04 | services | review | 40 isolated passes across lane, integrated replay pending |
 | 10.01 | compare | pending | — |
 | 10.02 | compare | pending | — |
 | 10.03 | preferences | pending | — |
@@ -102,7 +102,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 11 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A091d9364-6f53-456a-868a-629bf0d9b0b5 | memory | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 12 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A0663b4b5-1c97-45b6-9a04-78630e2eed41 | files | Repairing | partial | test exit 2 | pending | diagnostics requested |
 | 13 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Af7c78547-32ec-4645-a923-d95a014b07f6 | artifacts | Awaiting build | pending review | pending | pending | results outstanding |
-| 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Repairing | source submitted | exit 2, retry queued | pending | verify test discovery |
+| 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Under review | source submitted | 40 isolated passes | pending | check and integrated replay |
 | 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Awaiting build | pending review | pending | pending | results outstanding |
 | 16 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A904ea0f4-333e-4cec-8232-1d7385463968 | compare | Awaiting build | source submitted | pending | pending | compiler queue |
 | 17 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2d0c281d-1fc1-48d0-abdc-137770365048 | quality | Repairing | submitted | exit 1 | pending | diagnostics sent |
@@ -203,3 +203,9 @@ Lead replayed bun apps/desktop-blood/tests/schema/validate-fixtures.ts and
 validated 72 fixtures against 16 event tags, 22 requests and 19 envelopes.
 Integration remains pending. History reported 45 refusals. Quality had 10
 passes, 1 failure and 8 refusals. Both owners received diagnostics.
+
+### Services source checkpoint
+
+The services suite in 0ff493206e5d40a0b97d3935da401a6d executed and passed
+40 tests with zero skips or refusals. Source, tests and contract hashes matched.
+Synthetic auth only. Standalone check and integrated verification pending.

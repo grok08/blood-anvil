@@ -1,0 +1,449 @@
+namespace anvil.services
+
+// 09.04 Provider usage and reset times. Quota is requested only when the usage
+// dialog opens or the user refreshes it; there is no background timer.
+
+pub fn clamped_quota_percent(percent: f64) -> f64 {
+    if !std.f64.is_finite(percent) {
+        return 0.0
+    }
+    if percent < 0.0 {
+        return 0.0
+    }
+    if percent > 100.0 {
+        return 100.0
+    }
+    percent
+}
+
+pub fn percent_display(percent: f64) -> u64 {
+    (clamped_quota_percent(percent) + 0.5).to_u64()
+}
+
+pub fn quota_limit_label(percent: f64) -> Option<str> {
+    let rounded = percent_display(percent)
+    if rounded >= 100u64 {
+        return .Some("Limit reached")
+    }
+    if rounded >= 85u64 {
+        return .Some("Near limit")
+    }
+    .None
+}
+
+priv fn pad_two(value: u64) -> str {
+    let out: str = ""
+    if value < 10u64 { out.push("0") }
+    out.push_u64(value)
+    out
+}
+
+priv fn pad_four(value: u64) -> str {
+    let out: str = ""
+    if value < 10u64 {
+        out.push("000")
+    } else if value < 100u64 {
+        out.push("00")
+    } else if value < 1000u64 {
+        out.push("0")
+    }
+    out.push_u64(value)
+    out
+}
+
+priv fn parse_digit(value: str, at: u64) -> Option<u64> {
+    if at >= value.len() {
+        return .None
+    }
+    let b = value.byte(at)
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u64())
+    }
+    .None
+}
+
+priv fn parse_two(value: str, at: u64) -> Option<u64> {
+    if at + 1u64 >= value.len() {
+        return .None
+    }
+    let high = match parse_digit(value, at) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let low = match parse_digit(value, at + 1u64) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some(high * 10u64 + low)
+}
+
+priv fn parse_four(value: str, at: u64) -> Option<u64> {
+    let high = match parse_two(value, at) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let low = match parse_two(value, at + 2u64) {
+        .Some(v) => v
+        .None => return .None
+    }
+    .Some(high * 100u64 + low)
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        2u64 => {
+            let by_four = year % 4u64 == 0u64
+            let by_hundred = year % 100u64 == 0u64
+            let by_four_hundred = year % 400u64 == 0u64
+            if (by_four && !by_hundred) || by_four_hundred { 29u64 } else { 28u64 }
+        }
+        _ => 0u64
+    }
+}
+
+priv fn valid_fraction_tail(value: str, from: u64, to: u64) -> bool {
+    if from >= to {
+        return true
+    }
+    if value.byte(from) != '.' {
+        return false
+    }
+    if to - from < 2u64 {
+        return false
+    }
+    let i = from + 1u64
+    while i < to {
+        let b = value.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn format_reset_time(raw: str) -> str {
+    let value = raw.trim()
+    if value.len() < 20u64 {
+        return RESET_TIME_UNAVAILABLE
+    }
+    for i in 0..value.len() {
+        if value.byte(i) > 127u8 {
+            return RESET_TIME_UNAVAILABLE
+        }
+    }
+    if value.byte(4) != '-' || value.byte(7) != '-' {
+        return RESET_TIME_UNAVAILABLE
+    }
+    let time_sep = value.byte(10)
+    if time_sep != 'T' && time_sep != 't' {
+        return RESET_TIME_UNAVAILABLE
+    }
+    let year = match parse_four(value, 0u64) {
+        .Some(v) => v
+        .None => return RESET_TIME_UNAVAILABLE
+    }
+    if year < 1u64 {
+        return RESET_TIME_UNAVAILABLE
+    }
+    let month = match parse_two(value, 5u64) {
+        .Some(v) => v
+        .None => return RESET_TIME_UNAVAILABLE
+    }
+    if month < 1u64 || month > 12u64 {
+        return RESET_TIME_UNAVAILABLE
+    }
+    let day = match parse_two(value, 8u64) {
+        .Some(v) => v
+        .None => return RESET_TIME_UNAVAILABLE
+    }
+    if day < 1u64 || day > days_in_month(year, month) {
+        return RESET_TIME_UNAVAILABLE
+    }
+    let hour = match parse_two(value, 11u64) {
+        .Some(v) => v
+        .None => return RESET_TIME_UNAVAILABLE
+    }
+    if hour > 23u64 {
+        return RESET_TIME_UNAVAILABLE
+    }
+    let minute = match parse_two(value, 14u64) {
+        .Some(v) => v
+        .None => return RESET_TIME_UNAVAILABLE
+    }
+    if minute > 59u64 {
+        return RESET_TIME_UNAVAILABLE
+    }
+    let second = match parse_two(value, 17u64) {
+        .Some(v) => v
+        .None => return RESET_TIME_UNAVAILABLE
+    }
+    if second > 60u64 {
+        return RESET_TIME_UNAVAILABLE
+    }
+    let last = value.byte(value.len() - 1u64)
+    let zone: str = ""
+    if last == 'Z' || last == 'z' {
+        if !valid_fraction_tail(value, 19u64, value.len() - 1u64) {
+            return RESET_TIME_UNAVAILABLE
+        }
+        zone = "UTC"
+    } else {
+        if value.len() < 25u64 {
+            return RESET_TIME_UNAVAILABLE
+        }
+        let offset_start = value.len() - 6u64
+        let sign = value.byte(offset_start)
+        if (sign != '+' && sign != '-') || value.byte(offset_start + 3u64) != ':' {
+            return RESET_TIME_UNAVAILABLE
+        }
+        if !valid_fraction_tail(value, 19u64, offset_start) {
+            return RESET_TIME_UNAVAILABLE
+        }
+        let offset_hour = match parse_two(value, offset_start + 1u64) {
+            .Some(v) => v
+            .None => return RESET_TIME_UNAVAILABLE
+        }
+        if offset_hour > 23u64 {
+            return RESET_TIME_UNAVAILABLE
+        }
+        let offset_minute = match parse_two(value, offset_start + 4u64) {
+            .Some(v) => v
+            .None => return RESET_TIME_UNAVAILABLE
+        }
+        if offset_minute > 59u64 {
+            return RESET_TIME_UNAVAILABLE
+        }
+        let sign_text = if sign == '+' { "+" } else { "-" }
+        zone = "UTC${sign_text}${pad_two(offset_hour)}:${pad_two(offset_minute)}"
+    }
+    "Resets ${pad_four(year)}-${pad_two(month)}-${pad_two(day)} ${pad_two(hour)}:${pad_two(minute)} ${zone}"
+}
+
+pub fn quota_meter_key(id: str) -> str {
+    "settings-usage-meter-${id}"
+}
+
+pub fn quota_meter_percent_key(id: str) -> str {
+    "${quota_meter_key(id)}-percent"
+}
+
+pub fn quota_meter_status_key(id: str) -> str {
+    "${quota_meter_key(id)}-status"
+}
+
+pub fn quota_meter_limit_key(id: str) -> str {
+    "${quota_meter_key(id)}-limit"
+}
+
+pub fn quota_meter_bar_key(id: str) -> str {
+    "${quota_meter_key(id)}-bar"
+}
+
+pub fn quota_meter_fill_key(id: str) -> str {
+    "${quota_meter_key(id)}-fill"
+}
+
+pub fn quota_meter_reset_key(id: str) -> str {
+    "${quota_meter_key(id)}-reset"
+}
+
+pub fn quota_meter_percent_text(meter: anvil.contracts.ProviderUsageMeter) -> str {
+    "${percent_display(meter.percent)}% used"
+}
+
+pub fn quota_meter_is_rate_limited(meter: anvil.contracts.ProviderUsageMeter) -> bool {
+    meter.status == .RateLimited
+}
+
+pub fn quota_meter_status_text(meter: anvil.contracts.ProviderUsageMeter) -> str {
+    if quota_meter_is_rate_limited(meter) {
+        return "Rate limited"
+    }
+    "Within allowance"
+}
+
+pub fn quota_meter_accessible_label(label: str, meter: anvil.contracts.ProviderUsageMeter) -> str {
+    let rounded = percent_display(meter.percent)
+    let limit = quota_limit_label(meter.percent)
+    let status_line: str = match limit {
+        .Some(limit_text) => "${quota_meter_status_text(meter)}; ${limit_text}"
+        .None => quota_meter_status_text(meter)
+    }
+    let reset_text = format_reset_time(meter.resets_at)
+    "${label} usage meter: ${rounded}% used. Status: ${status_line}. ${reset_text}."
+}
+
+pub fn quota_meter_fill_width(percent: f64) -> f32 {
+    let clamped = clamped_quota_percent(percent)
+    (clamped / 100.0 * 220.0).to_f32()
+}
+
+pub fn quota_display_provider(provider: str) -> str {
+    let trimmed = provider.trim()
+    if trimmed == "opencode-go" {
+        return "OpenCode Go"
+    }
+    if trimmed == "github-copilot" {
+        return "GitHub Copilot"
+    }
+    if trimmed.len() == 0u64 {
+        return "Provider"
+    }
+    trimmed.clone()
+}
+
+pub fn quota_status_text(s: State) -> str {
+    let has_quota = s.quota.is_some()
+    match s.quota_phase {
+        .Loading => if has_quota { "Refreshing provider usage…" } else { "Loading provider usage…" }
+        .Ready => if has_quota { "Usage refreshed." } else { "Provider usage is unavailable." }
+        .Failed => if has_quota { "Refresh failed; showing last confirmed usage." } else { "Usage unavailable." }
+        .Idle => if has_quota { "Usage refreshed." } else { "Provider usage has not been loaded yet." }
+    }
+}
+
+pub fn quota_unavailable_copy(s: State) -> str {
+    match s.quota_phase {
+        .Failed => "The last provider usage request failed and no confirmed usage is available. No usage meters are shown."
+        .Ready => "The server did not report provider usage for this catalog. No usage meters are shown."
+        .Loading | .Idle => "Provider usage has not been loaded. Select Refresh usage to request it."
+    }
+}
+
+pub fn quota_request_in_flight(s: State) -> bool {
+    if !s.quota_open {
+        return false
+    }
+    match s.quota_pending {
+        .Some(p) => p.generation == s.quota_request_generation
+        .None => false
+    }
+}
+
+pub fn note_provider_change(mut s: State) -> bool {
+    if !s.quota_open || s.quota_stale {
+        return false
+    }
+    s.quota_stale = true
+    true
+}
+
+pub fn dispatch_quota_request(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.quota_open {
+        return effects
+    }
+    if s.quota_pending is .Some(old) {
+        effects.push(cancel_effect(old.key.clone()))
+    }
+    s.quota_request_generation = s.quota_request_generation + 1u64
+    let generation = s.quota_request_generation
+    s.quota_phase = .Loading
+    s.quota_error = ""
+    let key = make_key(mut s, frame, MODELS_OPERATION, MODELS_QUOTA_ENTITY)
+    s.quota_pending = .Some(QuotaPending {
+        request_id: key.request_id
+        generation: generation
+        key: key.clone()
+    })
+    effects.push(dispatch_command(key, anvil.contracts.Operation.Models))
+    effects
+}
+
+pub fn refresh_quota(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if !s.quota_open || quota_request_in_flight(s) {
+        return []
+    }
+    dispatch_quota_request(mut s, frame)
+}
+
+pub fn dismiss_quota_internal(mut s: State) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.quota_open {
+        return effects
+    }
+    s.quota_open = false
+    s.quota_request_generation = s.quota_request_generation + 1u64
+    if s.quota_pending is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    s.quota_pending = .None
+    s.quota = .None
+    s.quota_phase = .Idle
+    s.quota_error = ""
+    s.quota_stale = false
+    effects
+}
+
+pub fn open_quota_dialog(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if s.mcp_open {
+        let closed = dismiss_mcp_internal(mut s)
+        for e in move closed { effects.push(e) }
+    }
+    if s.copilot_open {
+        let closed = dismiss_copilot_internal(mut s)
+        for e in move closed { effects.push(e) }
+    }
+    let was_open = s.quota_open
+    if !was_open {
+        if s.quota_pending is .Some(old) {
+            effects.push(cancel_effect(old.key.clone()))
+        }
+        s.quota_pending = .None
+        s.quota = .None
+        s.quota_phase = .Idle
+        s.quota_error = ""
+        s.quota_stale = false
+    }
+    s.quota_open = true
+    if !was_open {
+        let loaded = dispatch_quota_request(mut s, frame)
+        for e in move loaded { effects.push(e) }
+    }
+    effects
+}
+
+pub fn close_quota_dialog(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let _ = frame
+    let was_open = s.quota_open
+    let effects = dismiss_quota_internal(mut s)
+    if was_open {
+        effects.push(focus_effect(SETTINGS_TRIGGER_KEY))
+    }
+    effects
+}
+
+pub fn handle_quota_reply(
+    mut s: State,
+    pending: QuotaPending,
+    reply: anvil.contracts.Reply,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    let _ = frame
+    if !s.quota_open || pending.generation != s.quota_request_generation {
+        return []
+    }
+    match reply {
+        .Models(catalog) => {
+            s.quota = catalog.quota.clone()
+            s.quota_phase = .Ready
+            s.quota_error = ""
+            s.quota_stale = false
+            []
+        }
+        .Failed(fault) => {
+            s.quota_phase = .Failed
+            s.quota_error = fault.message.clone()
+            []
+        }
+        _ => {
+            s.quota_phase = .Failed
+            s.quota_error = "unexpected server response."
+            []
+        }
+    }
+}

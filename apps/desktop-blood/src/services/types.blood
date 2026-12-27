@@ -1,0 +1,221 @@
+namespace anvil.services
+
+// Lane-owned state and stable control/key vocabulary for MCP status, MCP trust
+// settings, GitHub Copilot device-flow auth, and provider usage quota.
+// All network/file work stays outside this module: updates return typed
+// anvil.contracts.Effect values that the lead dispatches.
+
+pub const MCP_DIALOG_KEY: str = "mcp-settings-dialog"
+pub const MCP_DIALOG_TITLE_KEY: str = "mcp-settings-title"
+pub const MCP_DIALOG_SUMMARY_KEY: str = "mcp-settings-summary"
+pub const MCP_DIALOG_RELOAD_KEY: str = "mcp-settings-reload"
+pub const MCP_DIALOG_CLOSE_KEY: str = "mcp-settings-close"
+pub const MCP_DIALOG_LOADING_KEY: str = "mcp-settings-loading"
+pub const MCP_DIALOG_ERROR_KEY: str = "mcp-settings-error"
+pub const MCP_DIALOG_EMPTY_KEY: str = "mcp-settings-empty"
+pub const MCP_DIALOG_LIST_KEY: str = "mcp-settings-list"
+pub const MCP_DIALOG_HELP_KEY: str = "mcp-settings-help"
+pub const MCP_DIALOG_TRUST_COPY_KEY: str = "mcp-settings-trust-copy"
+pub const MCP_TRIGGER_KEY: str = "mcp-settings-trigger"
+
+pub const COPILOT_DIALOG_KEY: str = "copilot-dialog"
+pub const COPILOT_DIALOG_TITLE_KEY: str = "copilot-title"
+pub const COPILOT_DIALOG_STATE_KEY: str = "copilot-connection-state"
+pub const COPILOT_DIALOG_ACCOUNT_KEY: str = "copilot-account"
+pub const COPILOT_DIALOG_COPY_KEY: str = "copilot-connection-copy"
+pub const COPILOT_DIALOG_CLOSE_KEY: str = "copilot-close"
+pub const COPILOT_DIALOG_LOADING_KEY: str = "copilot-loading"
+pub const COPILOT_DIALOG_ERROR_KEY: str = "copilot-error"
+pub const COPILOT_DIALOG_PROVIDER_ERROR_KEY: str = "copilot-provider-error"
+pub const COPILOT_DIALOG_RETRY_KEY: str = "copilot-retry-auth"
+pub const COPILOT_DIALOG_DISCONNECT_KEY: str = "copilot-disconnect"
+pub const COPILOT_DIALOG_START_KEY: str = "copilot-start"
+pub const COPILOT_DIALOG_FLOW_KEY: str = "copilot-flow"
+pub const COPILOT_DIALOG_FLOW_INSTRUCTIONS_KEY: str = "copilot-flow-instructions"
+pub const COPILOT_DIALOG_USER_CODE_KEY: str = "copilot-user-code"
+pub const COPILOT_DIALOG_VERIFICATION_URI_KEY: str = "copilot-verification-uri"
+pub const COPILOT_DIALOG_OPEN_GITHUB_KEY: str = "copilot-open-github"
+pub const COPILOT_DIALOG_POLL_STATUS_KEY: str = "copilot-poll-status"
+pub const COPILOT_DIALOG_POLL_HELP_KEY: str = "copilot-poll-help"
+pub const COPILOT_TRIGGER_KEY: str = "copilot-trigger"
+
+pub const SETTINGS_DIALOG_KEY: str = "settings-dialog"
+pub const SETTINGS_DIALOG_TITLE_KEY: str = "settings-title"
+pub const SETTINGS_DIALOG_STATUS_KEY: str = "settings-usage-status"
+pub const SETTINGS_DIALOG_ERROR_KEY: str = "settings-usage-error"
+pub const SETTINGS_DIALOG_STALE_KEY: str = "settings-usage-stale"
+pub const SETTINGS_DIALOG_PROVIDER_KEY: str = "settings-usage-provider"
+pub const SETTINGS_DIALOG_METERS_KEY: str = "settings-usage-meters"
+pub const SETTINGS_DIALOG_UNAVAILABLE_KEY: str = "settings-usage-unavailable"
+pub const SETTINGS_DIALOG_REFRESH_KEY: str = "settings-usage-refresh"
+pub const SETTINGS_DIALOG_CLOSE_KEY: str = "settings-close"
+pub const SETTINGS_DIALOG_ACTIONS_KEY: str = "settings-actions"
+pub const SETTINGS_DIALOG_NOTE_KEY: str = "settings-usage-note"
+pub const SETTINGS_TRIGGER_KEY: str = "settings-trigger"
+
+pub const RESET_TIME_UNAVAILABLE: str = "Reset time unavailable"
+
+pub const OPEN_MCP_CONTROL: str = "open_mcp"
+pub const OPEN_MCP_SETTINGS_CONTROL: str = "open_mcp_settings"
+pub const MCP_RELOAD_CONTROL: str = "mcp_reload"
+pub const MCP_CLOSE_CONTROL: str = "mcp_close"
+pub const MCP_TOGGLE_ENABLED_CONTROL: str = "mcp_toggle_enabled"
+pub const MCP_TRUST_ASK_CONTROL: str = "mcp_trust_ask"
+pub const MCP_TRUST_AUTO_CONTROL: str = "mcp_trust_auto"
+
+pub const OPEN_COPILOT_CONTROL: str = "open_copilot"
+pub const COPILOT_CLOSE_CONTROL: str = "copilot_close"
+pub const COPILOT_RETRY_CONTROL: str = "copilot_retry"
+pub const COPILOT_START_CONTROL: str = "copilot_start"
+pub const COPILOT_DISCONNECT_CONTROL: str = "copilot_disconnect"
+pub const COPILOT_OPEN_GITHUB_CONTROL: str = "copilot_open_github"
+
+pub const OPEN_SETTINGS_CONTROL: str = "open_settings"
+pub const OPEN_QUOTA_CONTROL: str = "open_quota"
+pub const QUOTA_CLOSE_CONTROL: str = "quota_close"
+pub const QUOTA_REFRESH_CONTROL: str = "quota_refresh"
+
+/// Request key convention for the two catalog uses of Operation.Models.
+/// entity == "quota" asks the transport adapter for GET /api/models
+/// (includeQuota default true); entity == "catalog" is the quota-free startup
+/// catalog (GET /api/models?includeQuota=false).
+pub const MODELS_OPERATION: str = "models"
+pub const MODELS_QUOTA_ENTITY: str = "quota"
+pub const MODELS_CATALOG_ENTITY: str = "catalog"
+
+pub const REFRESH_CATALOG_CONTROL: str = "refresh_catalog"
+pub const OPEN_URL_CONTROL: str = "open_url"
+
+@derive(Copy, Eq)
+pub enum LoadPhase { Idle, Loading, Ready, Failed }
+
+@derive(Copy, Eq)
+pub enum McpField { Enabled, Trust }
+
+@derive(Copy, Eq)
+pub enum McpRequestKind { List, Reload }
+
+pub struct McpPendingLoad {
+    pub request_id: u64
+    pub kind: McpRequestKind
+    pub generation: u64
+    pub key: anvil.contracts.RequestKey
+}
+
+pub struct McpPendingUpdate {
+    pub request_id: u64
+    pub server: str
+    pub field: McpField
+    pub value_enabled: bool
+    pub value_trust: anvil.contracts.McpTrust
+    pub order: u64
+    pub generation: u64
+    pub key: anvil.contracts.RequestKey
+}
+
+pub struct McpQueuedUpdate {
+    pub server: str
+    pub field: McpField
+    pub value_enabled: bool
+    pub value_trust: anvil.contracts.McpTrust
+    pub order: u64
+}
+
+pub struct McpUpdateError {
+    pub server: str
+    pub message: str
+}
+
+pub struct McpServerOrder {
+    pub server: str
+    pub order: u64
+}
+
+pub struct CopilotFlow {
+    pub id: u64
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub interval_secs: f64
+    pub expires_at: f64
+    pub next_poll_at: Option<f64>
+    pub last_status: Option<anvil.contracts.CopilotDeviceFlowStatus>
+}
+
+pub struct CopilotPendingAuth {
+    pub request_id: u64
+    pub generation: u64
+    pub seq: u64
+    pub key: anvil.contracts.RequestKey
+}
+
+pub struct CopilotPendingStart {
+    pub request_id: u64
+    pub generation: u64
+    pub key: anvil.contracts.RequestKey
+}
+
+pub struct CopilotPendingPoll {
+    pub request_id: u64
+    pub generation: u64
+    pub flow_id: u64
+    pub key: anvil.contracts.RequestKey
+}
+
+pub struct CopilotPendingDisconnect {
+    pub request_id: u64
+    pub generation: u64
+    pub key: anvil.contracts.RequestKey
+}
+
+pub struct QuotaPending {
+    pub request_id: u64
+    pub generation: u64
+    pub key: anvil.contracts.RequestKey
+}
+
+pub struct State {
+    // Connection scope observed from FrameContext. Only server + generation
+    // retire prior work; project/thread changes leave these global services.
+    pub scope: anvil.contracts.Scope = anvil.contracts.Scope {
+        server: "http://127.0.0.1:3001"
+        generation: 1
+    }
+    pub next_request_id: u64 = 1
+
+    // 09.01 / 09.02 — MCP status and explicit settings.
+    pub mcp_open: bool = false
+    pub mcp_servers: Option<Vec<anvil.contracts.McpServerStatus>> = .None
+    pub mcp_phase: LoadPhase = .Idle
+    pub mcp_error: str = ""
+    pub mcp_request_generation: u64 = 1
+    pub mcp_pending_load: Option<McpPendingLoad> = .None
+    pub mcp_pending_updates: Vec<McpPendingUpdate> = []
+    pub mcp_queued_updates: Vec<McpQueuedUpdate> = []
+    pub mcp_update_errors: Vec<McpUpdateError> = []
+    pub mcp_server_orders: Vec<McpServerOrder> = []
+    pub mcp_order_seq: u64 = 0
+
+    // 09.03 — GitHub Copilot provider auth and device flow.
+    pub copilot_open: bool = false
+    pub copilot_auth: Option<anvil.contracts.ProviderAuthStatus> = .None
+    pub copilot_auth_phase: LoadPhase = .Idle
+    pub copilot_generation: u64 = 1
+    pub copilot_auth_seq: u64 = 0
+    pub copilot_pending_auth: Option<CopilotPendingAuth> = .None
+    pub copilot_pending_start: Option<CopilotPendingStart> = .None
+    pub copilot_pending_poll: Option<CopilotPendingPoll> = .None
+    pub copilot_pending_disconnect: Option<CopilotPendingDisconnect> = .None
+    pub copilot_flow_seq: u64 = 0
+    pub copilot_flow: Option<CopilotFlow> = .None
+    pub copilot_error: str = ""
+
+    // 09.04 — Provider usage quota, requested only on demand.
+    pub quota_open: bool = false
+    pub quota: Option<anvil.contracts.ProviderQuotaSummary> = .None
+    pub quota_phase: LoadPhase = .Idle
+    pub quota_error: str = ""
+    pub quota_stale: bool = false
+    pub quota_request_generation: u64 = 1
+    pub quota_pending: Option<QuotaPending> = .None
+}

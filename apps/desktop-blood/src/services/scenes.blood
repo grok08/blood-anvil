@@ -1,0 +1,166 @@
+namespace anvil.services
+
+// Deterministic no-network scene states for the four services requirement IDs.
+// Lead registers these in the scene registry; constructing them never issues
+// effects and never touches disk or network.
+
+pub const COPILOT_SCENE_DEVICE_CODE: str = "fixture-device-code-sentinel"
+
+priv fn fixture_scope() -> anvil.contracts.Scope {
+    anvil.contracts.Scope {
+        server: "fixture"
+        generation: 1
+        project_id: .Some("project-1")
+        thread_id: .Some("thread-services")
+    }
+}
+
+priv fn fixture_server(
+    name: str,
+    transport: anvil.contracts.McpTransport,
+    enabled: bool,
+    connected: bool,
+    trust: anvil.contracts.McpTrust,
+    tools: Vec<str>,
+    error: Option<str>,
+) -> anvil.contracts.McpServerStatus {
+    anvil.contracts.McpServerStatus {
+        name: name.clone()
+        transport: transport
+        enabled: enabled
+        connected: connected
+        trust: trust
+        tool_count: tools.len()
+        tools: tools.clone()
+        error: error.clone()
+    }
+}
+
+priv fn fixture_mcp_servers() -> Vec<anvil.contracts.McpServerStatus> {
+    let list: Vec<anvil.contracts.McpServerStatus> = []
+    list.push(fixture_server("filesystem", .Stdio, true, true, .Ask, ["read_file", "write_file"], .None))
+    list.push(fixture_server("remote-docs", .Http, true, false, .Auto, [], .None))
+    list.push(fixture_server(
+        "issue-tracker",
+        .Http,
+        true,
+        false,
+        .Ask,
+        [],
+        .Some("Connection refused: https://issues.example.test/mcp"),
+    ))
+    list.push(fixture_server("paused-shell", .Stdio, false, false, .Ask, [], .None))
+    list
+}
+
+priv fn fixture_mcp_settings_servers() -> Vec<anvil.contracts.McpServerStatus> {
+    let list: Vec<anvil.contracts.McpServerStatus> = []
+    list.push(fixture_server("filesystem", .Stdio, true, true, .Ask, ["read_file", "write_file"], .None))
+    list.push(fixture_server("remote-docs", .Http, true, false, .Auto, [], .None))
+    list.push(fixture_server("paused-shell", .Stdio, true, false, .Ask, [], .None))
+    list.push(fixture_server("issue-tracker", .Http, false, false, .Ask, [], .None))
+    list
+}
+
+pub fn scene_mcp() -> State {
+    State {
+        scope: fixture_scope()
+        mcp_open: true
+        mcp_servers: .Some(fixture_mcp_servers())
+        mcp_phase: .Failed
+        mcp_error: "Could not reload MCP servers: mcp manager unavailable"
+    }
+}
+
+pub fn scene_mcp_settings() -> State {
+    let state = State {
+        scope: fixture_scope()
+        mcp_open: true
+        mcp_servers: .Some(fixture_mcp_settings_servers())
+        mcp_phase: .Ready
+        mcp_error: ""
+        mcp_pending_updates: [
+            McpPendingUpdate {
+                request_id: 7u64
+                server: "remote-docs"
+                field: .Trust
+                value_enabled: true
+                value_trust: .Ask
+                order: 7u64
+                generation: 1u64
+                key: anvil.contracts.RequestKey {
+                    scope: fixture_scope()
+                    request_id: 7u64
+                    operation: "mcp_update"
+                    entity: "remote-docs"
+                }
+            }
+        ]
+        mcp_update_errors: [
+            McpUpdateError {
+                server: "paused-shell"
+                message: "Could not update MCP server paused-shell: change rejected by server"
+            }
+        ]
+    }
+    state
+}
+
+pub fn scene_copilot() -> State {
+    State {
+        scope: fixture_scope()
+        copilot_open: true
+        copilot_auth: .Some(anvil.contracts.ProviderAuthStatus {
+            provider: "github-copilot"
+            connected: false
+            account_label: .None
+            expires_at: .None
+            error: .None
+        })
+        copilot_auth_phase: .Ready
+        copilot_flow: .Some(CopilotFlow {
+            id: 1u64
+            device_code: COPILOT_SCENE_DEVICE_CODE
+            user_code: "ABCD-1234"
+            verification_uri: "https://github.com/login/device"
+            interval_secs: 5.0
+            expires_at: 900.0
+            next_poll_at: .Some(300.0)
+            last_status: .Some(.Pending)
+        })
+    }
+}
+
+pub fn scene_quota() -> State {
+    State {
+        scope: fixture_scope()
+        quota_open: true
+        quota: .Some(anvil.contracts.ProviderQuotaSummary {
+            provider: "opencode-go"
+            rolling: anvil.contracts.ProviderUsageMeter {
+                status: .Ok
+                percent: 0.0
+                resets_at: "2026-12-18T20:00:00.000Z"
+            }
+            weekly: anvil.contracts.ProviderUsageMeter {
+                status: .RateLimited
+                percent: 100.0
+                resets_at: "2026-12-21T09:30:00.000Z"
+            }
+            monthly: anvil.contracts.ProviderUsageMeter {
+                status: .Ok
+                percent: 92.5
+                resets_at: "2027-01-01T00:00:00.000Z"
+            }
+        })
+        quota_phase: .Ready
+    }
+}
+
+pub fn apply_scene(name: str) -> Option<State> {
+    if name == "mcp" { return .Some(scene_mcp()) }
+    if name == "mcp-settings" { return .Some(scene_mcp_settings()) }
+    if name == "copilot" { return .Some(scene_copilot()) }
+    if name == "quota" { return .Some(scene_quota()) }
+    .None
+}

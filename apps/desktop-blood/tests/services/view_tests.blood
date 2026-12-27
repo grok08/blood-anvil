@@ -1,0 +1,101 @@
+namespace anvil.tests.services
+
+priv fn render_count_theme(
+    state: anvil.services.State,
+    frame: anvil.contracts.FrameContext,
+    width: f32,
+    height: f32,
+) -> u64 {
+    let v = ui.View.empty<anvil.contracts.Intent>(width, height)
+    anvil.services.view(state, frame, mut v)
+    let count = ui.View.node_count(v)
+    ui.View.finish_build(v)
+    count
+}
+
+test "services scenes apply by name, render in both themes, and stay isolated" {
+    let f = frame_at(0.0)
+    let empty = anvil.services.initial()
+    assert render_count(empty, f) == 0u64
+
+    let mcp = anvil.services.apply_scene("mcp")
+    assert mcp is .Some(_)
+    if mcp is .Some(state) {
+        assert state.mcp_open
+        assert render_count(state, f) > 0u64
+    }
+    let mcp_settings = anvil.services.apply_scene("mcp-settings")
+    assert mcp_settings is .Some(_)
+    if mcp_settings is .Some(state) {
+        assert state.mcp_open
+        assert render_count(state, f) > 0u64
+    }
+    let copilot = anvil.services.apply_scene("copilot")
+    assert copilot is .Some(_)
+    if copilot is .Some(state) {
+        assert state.copilot_open
+        assert render_count(state, f) > 0u64
+        let dark = anvil.contracts.FrameContext { scope: f.scope.clone(), now_seconds: 0.0, width: 1024.0, height: 720.0, dark: true }
+        assert render_count_theme(state, dark, 720.0, 640.0) > 0u64
+    }
+    let quota = anvil.services.apply_scene("quota")
+    assert quota is .Some(_)
+    if quota is .Some(state) {
+        assert state.quota_open
+        assert render_count(state, f) > 0u64
+        let dark = anvil.contracts.FrameContext { scope: f.scope.clone(), now_seconds: 0.0, width: 1024.0, height: 720.0, dark: true }
+        assert render_count_theme(state, dark, 720.0, 640.0) > 0u64
+    }
+    assert anvil.services.apply_scene("missing") is .None
+
+    // Viewing a scene never mutates it and never returns effects (view is pure).
+    let scene = anvil.services.scene_mcp_settings();
+    let before = scene.mcp_pending_updates.len()
+    let _ = render_count(scene, f)
+    assert scene.mcp_pending_updates.len() == before
+}
+
+test "opening one service dialog closes the others and preserves deterministic state" {
+    let s = anvil.services.scene_quota()
+    assert s.quota_open
+    let f = frame_at(0.0)
+    let open_mcp = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    assert s.mcp_open
+    assert !s.quota_open
+    let cmd = expect_command(open_mcp)
+    assert cmd.key.operation == "mcp_list"
+    // Closing the replaced quota dialog cancelled nothing (scene had no pending request).
+    assert cancel_keys(open_mcp).len() == 0u64
+    let list_reply = anvil.services.receive(mut s, reply_for(cmd, servers_reply([filesystem()])), f)
+    assert commands(list_reply).len() == 0u64
+    let open_copilot = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    assert s.copilot_open
+    assert !s.mcp_open
+    let cancel = cancel_keys(open_copilot)
+    assert cancel.len() == 0u64
+    let auth_cmd = expect_command(open_copilot)
+    assert auth_cmd.key.operation == "providers_auth"
+    let open_quota = anvil.services.update(mut s, activate("open_settings", ""), f)
+    assert s.quota_open
+    assert !s.copilot_open
+    let quota_cmd = expect_command(open_quota)
+    assert quota_cmd.key.operation == "models"
+}
+
+test "unknown controls and unsupported intents are inert" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let unknown = anvil.services.update(mut s, activate("does-not-exist", "value"), f)
+    assert commands(unknown).len() == 0u64
+    let navigate = anvil.services.update(mut s, anvil.contracts.Intent.Navigate(.Services), f)
+    assert commands(navigate).len() == 0u64
+    let submit = anvil.services.update(
+        mut s,
+        anvil.contracts.Intent.Submit(anvil.contracts.StartTurnRequest { input: "hello", parent_turn_id: .Root }),
+        f,
+    )
+    assert commands(submit).len() == 0u64
+    let noop = anvil.services.update(mut s, activate("noop", ""), f)
+    assert commands(noop).len() == 0u64
+    assert !s.mcp_open && !s.copilot_open && !s.quota_open
+}

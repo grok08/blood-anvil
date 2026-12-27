@@ -1,0 +1,710 @@
+namespace anvil.tests.services
+
+test "09.03 open fetches provider auth and failed fetch can be retried" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    assert auth_cmd.key.operation == "providers_auth"
+    assert auth_cmd.key.entity == "github-copilot"
+    match auth_cmd.op {
+        .Providers => {}
+        _ => assert false
+    }
+    assert s.copilot_open
+    assert anvil.services.copilot_auth_loading(s)
+    assert s.copilot_auth_phase == .Loading
+    assert anvil.services.copilot_state_text(s) == "Checking connection…"
+
+    let failed = anvil.services.receive(mut s, reply_for(auth_cmd, .Failed(fault(.Unavailable, "provider registry unavailable"))), f)
+    assert commands(failed).len() == 0u64
+    assert s.copilot_auth_phase == .Failed
+    assert s.copilot_error == "Could not load GitHub Copilot status: provider registry unavailable"
+    assert anvil.services.copilot_connected(s) == false
+    assert s.copilot_auth is .None
+    assert anvil.services.copilot_account_label(s) is .None
+    assert anvil.services.copilot_state_text(s) == "Connection status unavailable"
+    // Start is blocked while auth is unavailable.
+    let start_blocked = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    assert commands(start_blocked).len() == 0u64
+    assert render_count(s, f) > 0u64
+
+    let retry = anvil.services.update(mut s, activate("copilot_retry", ""), f)
+    let retry_cmd = expect_command(retry)
+    assert retry_cmd.key.operation == "providers_auth"
+    assert s.copilot_error == ""
+    let ok = anvil.services.receive(
+        mut s,
+        reply_for(retry_cmd, providers_reply([auth_status(false, .None)])),
+        f,
+    )
+    assert commands(ok).len() == 0u64
+    assert s.copilot_auth_phase == .Ready
+    assert s.copilot_error == ""
+    assert anvil.services.copilot_state_text(s) == "Not connected"
+
+    // Missing github-copilot entry is an honest failure, not connected.
+    let retry2 = anvil.services.update(mut s, activate("copilot_retry", ""), f)
+    let retry2_cmd = expect_command(retry2)
+    let missing = anvil.services.receive(
+        mut s,
+        reply_for(retry2_cmd, providers_reply([])),
+        f,
+    )
+    assert commands(missing).len() == 0u64
+    assert s.copilot_auth_phase == .Failed
+    assert s.copilot_error == "Could not load GitHub Copilot status: Server did not report GitHub Copilot auth status."
+}
+
+test "09.03 pending device flow waits full interval and never polls early" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    // Auth load itself never starts a device flow.
+    assert s.copilot_flow is .None
+    assert s.copilot_pending_start is .None
+
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    assert start_cmd.key.operation == "copilot_start"
+    // Double activation while start is in flight sends nothing new.
+    let duplicate = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    assert commands(duplicate).len() == 0u64
+    let direct_start = anvil.services.start_copilot_flow(mut s, f)
+    assert commands(direct_start).len() == 0u64
+
+    let sentinel = "fixture-device-code-secret-0903"
+    let started = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start(sentinel, 5u64, 900u64))),
+        f,
+    )
+    assert commands(started).len() == 0u64
+    assert wake_times(started)[0] == 5.0
+    assert s.copilot_flow is .Some(_)
+    if s.copilot_flow is .Some(flow) {
+        assert flow.user_code == "ABCD-1234"
+        assert flow.verification_uri == "https://github.com/login/device"
+        assert flow.interval_secs == 5.0
+        assert flow.expires_at == 900.0
+        assert flow.next_poll_at == .Some(5.0)
+    }
+    assert anvil.services.copilot_state_text(s) == "Not connected — device flow in progress"
+    assert anvil.services.copilot_next_deadline(s) == .Some(5.0)
+    // Device code never appears in user-facing projections.
+    assert !anvil.services.copilot_state_text(s).contains(sentinel)
+    assert !anvil.services.copilot_poll_status_text(s).contains(sentinel)
+    assert anvil.services.copilot_account_label(s) is .None
+    assert render_count(s, f) > 0u64
+
+    let early = anvil.services.update(mut s, anvil.contracts.Intent.Tick(4.9), f)
+    assert commands(early).len() == 0u64
+    let due = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll_cmd = expect_command(due)
+    assert poll_cmd.key.operation == "copilot_poll"
+    match poll_cmd.op {
+        .DevicePoll(req) => assert req.device_code == sentinel
+        _ => assert false
+    }
+    assert wake_times(due)[0] == 900.0
+    assert anvil.services.copilot_poll_in_flight(s)
+    assert anvil.services.copilot_poll_status_text(s) == "Checking authorization with GitHub…"
+
+    // Repeated tick while the poll is in flight does not send a concurrent request.
+    let repeated = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    assert commands(repeated).len() == 0u64
+    let direct_poll = anvil.services.update(mut s, anvil.contracts.Intent.Tick(6.0), f)
+    assert commands(direct_poll).len() == 0u64
+
+    let pending = anvil.services.receive(
+        mut s,
+        reply_for(poll_cmd, poll_reply(.Pending, .None)),
+        frame_at(5.0),
+    )
+    assert commands(pending).len() == 0u64
+    assert wake_times(pending)[0] == 10.0
+    assert s.copilot_pending_poll is .None
+    if s.copilot_flow is .Some(flow) {
+        assert flow.last_status == .Some(.Pending)
+        assert flow.next_poll_at == .Some(10.0)
+    }
+    let early2 = anvil.services.update(mut s, anvil.contracts.Intent.Tick(9.9), f)
+    assert commands(early2).len() == 0u64
+    let due2 = anvil.services.update(mut s, anvil.contracts.Intent.Tick(10.0), f)
+    let poll2 = expect_command(due2)
+    assert poll2.key.request_id > poll_cmd.key.request_id
+}
+
+test "09.03 slow_down adds five seconds and never polls early" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start("fixture-device-code-secret-slow", 5u64, 900u64))),
+        f,
+    )
+    let due = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll_cmd = expect_command(due)
+    let slowed = anvil.services.receive(
+        mut s,
+        reply_for(poll_cmd, poll_reply(.SlowDown, .None)),
+        frame_at(5.0),
+    )
+    assert commands(slowed).len() == 0u64
+    assert wake_times(slowed)[0] == 15.0
+    if s.copilot_flow is .Some(flow) {
+        assert flow.interval_secs == 10.0
+        assert flow.next_poll_at == .Some(15.0)
+        assert flow.last_status == .Some(.SlowDown)
+    }
+    assert anvil.services.copilot_poll_status_text(s) == "GitHub asked to slow down. The next check will wait longer."
+    let early = anvil.services.update(mut s, anvil.contracts.Intent.Tick(14.9), f)
+    assert commands(early).len() == 0u64
+    let next = anvil.services.update(mut s, anvil.contracts.Intent.Tick(15.0), f)
+    let next_cmd = expect_command(next)
+    assert next_cmd.key.request_id > poll_cmd.key.request_id
+    match next_cmd.op {
+        .DevicePoll(req) => assert req.device_code == "fixture-device-code-secret-slow"
+        _ => assert false
+    }
+}
+
+test "09.03 authorized refreshes auth and routes catalog refresh once then stops polling" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start("fixture-device-code-secret-auth", 5u64, 900u64))),
+        f,
+    )
+    let due = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll_cmd = expect_command(due)
+    let authorized = anvil.services.receive(
+        mut s,
+        reply_for(poll_cmd, poll_reply(.Authorized, .Some("Octo Fixture"))),
+        frame_at(5.0),
+    )
+    assert s.copilot_flow is .None
+    assert s.copilot_pending_poll is .None
+    assert anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_account_label(s) == .Some("Octo Fixture")
+    assert s.copilot_error == ""
+    assert s.copilot_auth_phase == .Loading
+    let effects_cmds = commands(authorized)
+    assert effects_cmds.len() == 1u64
+    assert effects_cmds[0].key.operation == "providers_auth"
+    let routes = route_intents(authorized)
+    assert routes.len() == 1u64
+    match routes[0] {
+        .Activate { owner, control, value } => {
+            assert owner == .Shell
+            assert control == "refresh_catalog"
+            assert value == "copilot_authorized"
+        }
+        _ => assert false
+    }
+    // No poll wakeups are scheduled after terminal authorization.
+    assert wake_times(authorized).len() == 0u64
+    assert anvil.services.copilot_next_deadline(s) is .None
+    let after = anvil.services.update(mut s, anvil.contracts.Intent.Tick(1000.0), f)
+    assert commands(after).len() == 0u64
+    assert wake_times(after).len() == 0u64
+
+    // Refreshed auth truth settles ready/connected.
+    let refreshed = anvil.services.receive(
+        mut s,
+        reply_for(effects_cmds[0].clone(), providers_reply([auth_status(true, .Some("Octo Fixture"))])),
+        frame_at(1000.0),
+    )
+    assert commands(refreshed).len() == 0u64
+    assert s.copilot_auth_phase == .Ready
+    assert anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_account_label(s) == .Some("Octo Fixture")
+    assert anvil.services.copilot_state_text(s) == "Connected"
+    assert render_count(s, f) > 0u64
+}
+
+test "09.03 denied and expired are terminal with specific errors and no refresh" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start("fixture-device-code-secret-denied", 5u64, 900u64))),
+        f,
+    );
+    let due = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll_cmd = expect_command(due)
+    let denied = anvil.services.receive(
+        mut s,
+        reply_for(poll_cmd, poll_reply(.Denied, .None)),
+        frame_at(5.0),
+    )
+    assert commands(denied).len() == 0u64
+    assert route_intents(denied).len() == 0u64
+    assert wake_times(denied).len() == 0u64
+    assert s.copilot_flow is .None
+    assert s.copilot_error == "GitHub denied the authorization."
+    assert !anvil.services.copilot_connected(s)
+    let later = anvil.services.update(mut s, anvil.contracts.Intent.Tick(1000.0), f)
+    assert commands(later).len() == 0u64
+    assert s.copilot_pending_poll is .None
+
+    // New code, server-expired terminal path.
+    let start2 = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start2_cmd = expect_command(start2)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start2_cmd, .DeviceStart(flow_start("fixture-device-code-secret-expired", 5u64, 900u64))),
+        f,
+    );
+    let due2 = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll2 = expect_command(due2)
+    let expired = anvil.services.receive(
+        mut s,
+        reply_for(poll2, poll_reply(.Expired, .None)),
+        frame_at(5.0),
+    )
+    assert commands(expired).len() == 0u64
+    assert route_intents(expired).len() == 0u64
+    assert wake_times(expired).len() == 0u64
+    assert s.copilot_flow is .None
+    assert s.copilot_error == "The device code expired. Request a new code."
+    let later2 = anvil.services.update(mut s, anvil.contracts.Intent.Tick(1000.0), f)
+    assert commands(later2).len() == 0u64
+}
+
+test "09.03 local timeout expires while poll pending and ignores late reply" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start("fixture-device-code-secret-timeout", 5u64, 12u64))),
+        f,
+    );
+    let due = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll_cmd = expect_command(due)
+    assert poll_cmd.key.operation == "copilot_poll"
+    assert anvil.services.copilot_poll_in_flight(s)
+
+    let timeout = anvil.services.update(mut s, anvil.contracts.Intent.Tick(12.0), frame_at(12.0))
+    assert commands(timeout).len() == 0u64
+    let cancels = cancel_keys(timeout)
+    assert cancels.len() == 1u64
+    assert cancels[0].request_id == poll_cmd.key.request_id
+    assert s.copilot_flow is .None
+    assert s.copilot_pending_poll is .None
+    assert s.copilot_error == "The device code expired — request a new code."
+    assert !anvil.services.copilot_connected(s)
+    let after = anvil.services.update(mut s, anvil.contracts.Intent.Tick(100.0), f)
+    assert commands(after).len() == 0u64
+    assert wake_times(after).len() == 0u64
+
+    // Late authorized reply is ignored and cannot connect or replace error.
+    let late = anvil.services.receive(
+        mut s,
+        reply_for(poll_cmd, poll_reply(.Authorized, .Some("Stale Account"))),
+        frame_at(12.0),
+    )
+    assert commands(late).len() == 0u64
+    assert route_intents(late).len() == 0u64
+    assert !anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_account_label(s) is .None
+    assert s.copilot_error == "The device code expired — request a new code."
+
+    // Waiting timeout with long interval never sends a poll.
+    let start2 = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start2_cmd = expect_command(start2)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start2_cmd, .DeviceStart(flow_start("fixture-device-code-secret-wait", 100u64, 3u64))),
+        f,
+    );
+    let wait_expired = anvil.services.update(mut s, anvil.contracts.Intent.Tick(3.0), frame_at(3.0))
+    assert commands(wait_expired).len() == 0u64
+    assert s.copilot_flow is .None
+    assert s.copilot_error == "The device code expired — request a new code."
+    let much_later = anvil.services.update(mut s, anvil.contracts.Intent.Tick(500.0), f)
+    assert commands(much_later).len() == 0u64
+}
+
+test "09.03 close cancels polling clears secret and reopen fetches truth" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let sentinel = "fixture-device-code-secret-close"
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start(sentinel, 5u64, 900u64))),
+        f,
+    );
+    let due = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll_cmd = expect_command(due)
+    assert anvil.services.copilot_poll_in_flight(s)
+
+    let closed = anvil.services.update(mut s, activate("copilot_close", ""), f)
+    assert !s.copilot_open
+    assert s.copilot_flow is .None
+    assert s.copilot_pending_poll is .None
+    assert s.copilot_auth is .None
+    assert s.copilot_auth_phase == .Idle
+    assert s.copilot_error == ""
+    assert commands(closed).len() == 0u64
+    let cancels = cancel_keys(closed)
+    assert cancels.len() == 1u64
+    assert cancels[0].request_id == poll_cmd.key.request_id
+    assert focus_keys(closed)[0] == anvil.services.COPILOT_TRIGGER_KEY
+    assert !anvil.services.copilot_state_text(s).contains(sentinel)
+    assert !anvil.services.copilot_poll_status_text(s).contains(sentinel)
+
+    let late = anvil.services.receive(
+        mut s,
+        reply_for(poll_cmd, poll_reply(.Authorized, .Some("Stale Account"))),
+        f,
+    )
+    assert commands(late).len() == 0u64
+    assert route_intents(late).len() == 0u64
+    assert !anvil.services.copilot_connected(s)
+    assert s.copilot_auth is .None
+
+    let reopen = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let reopen_cmd = expect_command(reopen)
+    assert reopen_cmd.key.operation == "providers_auth"
+    assert reopen_cmd.key.request_id > auth_cmd.key.request_id
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(reopen_cmd, providers_reply([auth_status(true, .Some("Truth Account"))])),
+        f,
+    );
+    assert anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_account_label(s) == .Some("Truth Account")
+    assert s.copilot_error == ""
+    assert render_count(s, f) > 0u64
+}
+
+test "09.03 close discards late auth start and disconnect replies" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let closed_auth = anvil.services.update(mut s, activate("copilot_close", ""), f)
+    assert cancel_keys(closed_auth)[0].request_id == auth_cmd.key.request_id
+    let late_auth = anvil.services.receive(
+        mut s,
+        reply_for(auth_cmd, providers_reply([auth_status(true, .Some("Late Auth"))])),
+        f,
+    )
+    assert commands(late_auth).len() == 0u64
+    assert s.copilot_auth is .None
+    assert !anvil.services.copilot_connected(s)
+
+    let open2 = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth2 = expect_command(open2)
+    let _ = anvil.services.receive(mut s, reply_for(auth2, providers_reply([auth_status(false, .None)])), f)
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let closed_start = anvil.services.update(mut s, activate("copilot_close", ""), f)
+    assert cancel_keys(closed_start)[0].request_id == start_cmd.key.request_id
+    let late_start = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start("fixture-device-code-secret-late", 5u64, 900u64))),
+        f,
+    )
+    assert commands(late_start).len() == 0u64
+    assert s.copilot_flow is .None
+    assert s.copilot_error == ""
+
+    let open3 = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth3 = expect_command(open3)
+    let _ = anvil.services.receive(mut s, reply_for(auth3, providers_reply([auth_status(true, .Some("Late Disconnect"))])), f)
+    let disconnect = anvil.services.update(mut s, activate("copilot_disconnect", ""), f)
+    let disconnect_cmd = expect_command(disconnect)
+    let closed_disconnect = anvil.services.update(mut s, activate("copilot_close", ""), f)
+    assert cancel_keys(closed_disconnect)[0].request_id == disconnect_cmd.key.request_id
+    let late_disconnect = anvil.services.receive(
+        mut s,
+        reply_for(disconnect_cmd, .Flag(true)),
+        f,
+    )
+    assert commands(late_disconnect).len() == 0u64
+    assert route_intents(late_disconnect).len() == 0u64
+    assert s.copilot_auth is .None
+    assert s.copilot_error == ""
+}
+
+test "09.03 poll failure redacts device code and allows a new code" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let sentinel = "fixture-device-code-secret-0903"
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start(sentinel, 5u64, 900u64))),
+        f,
+    );
+    let due = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll_cmd = expect_command(due)
+    let failed = anvil.services.receive(
+        mut s,
+        reply_for(
+            poll_cmd,
+            .Failed(fault(.Http, "poll failed while sending fixture-device-code-secret-0903 to the provider")),
+        ),
+        frame_at(5.0),
+    )
+    assert commands(failed).len() == 0u64
+    assert s.copilot_flow is .None
+    assert s.copilot_error.contains("Could not check GitHub authorization")
+    assert s.copilot_error.contains("[redacted]")
+    assert !s.copilot_error.contains(sentinel)
+    assert render_count(s, f) > 0u64
+
+    let start2 = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start2_cmd = expect_command(start2)
+    assert start2_cmd.key.request_id > start_cmd.key.request_id
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start2_cmd, .DeviceStart(flow_start("fixture-device-code-secret-0903-b", 5u64, 900u64))),
+        f,
+    );
+    assert s.copilot_flow is .Some(_)
+    if s.copilot_flow is .Some(flow) {
+        assert flow.next_poll_at == .Some(5.0)
+    }
+    assert anvil.services.copilot_state_text(s) == "Not connected — device flow in progress"
+    // New flow did not reuse old poll or error.
+    let no_poll = anvil.services.update(mut s, anvil.contracts.Intent.Tick(4.9), f)
+    assert commands(no_poll).len() == 0u64
+}
+
+test "09.03 disconnect waits for confirmation refreshes auth and catalog and retries failure" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(auth_cmd, providers_reply([auth_status(true, .Some("Octo Fixture"))])),
+        f,
+    );
+    assert anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_account_label(s) == .Some("Octo Fixture")
+
+    let disconnect = anvil.services.update(mut s, activate("copilot_disconnect", ""), f)
+    let disconnect_cmd = expect_command(disconnect)
+    assert disconnect_cmd.key.operation == "copilot_disconnect"
+    match disconnect_cmd.op {
+        .Disconnect => {}
+        _ => assert false
+    }
+    assert anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_disconnect_in_flight(s)
+    let duplicate = anvil.services.update(mut s, activate("copilot_disconnect", ""), f)
+    assert commands(duplicate).len() == 0u64
+    let direct = anvil.services.disconnect_copilot(mut s, f)
+    assert commands(direct).len() == 0u64
+
+    let confirmed = anvil.services.receive(mut s, reply_for(disconnect_cmd, .Flag(true)), f)
+    assert !anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_account_label(s) is .None
+    assert s.copilot_error == ""
+    let effects_cmds = commands(confirmed)
+    assert effects_cmds.len() == 1u64
+    assert effects_cmds[0].key.operation == "providers_auth"
+    let routes = route_intents(confirmed)
+    assert routes.len() == 1u64
+    match routes[0] {
+        .Activate { owner, control, value } => {
+            assert owner == .Shell
+            assert control == "refresh_catalog"
+            assert value == "copilot_disconnected"
+        }
+        _ => assert false
+    }
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(effects_cmds[0].clone(), providers_reply([auth_status(false, .None)])),
+        f,
+    );
+    assert s.copilot_auth_phase == .Ready
+    assert anvil.services.copilot_state_text(s) == "Not connected"
+
+    // Failed disconnect keeps connected state and shows error; retry succeeds.
+    let open2 = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth2 = expect_command(open2)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(auth2, providers_reply([auth_status(true, .Some("Octo Retry"))])),
+        f,
+    );
+    let disconnect2 = anvil.services.update(mut s, activate("copilot_disconnect", ""), f)
+    let disconnect2_cmd = expect_command(disconnect2)
+    let failed = anvil.services.receive(
+        mut s,
+        reply_for(disconnect2_cmd, .Failed(fault(.Http, "server refused disconnect"))),
+        f,
+    )
+    assert commands(failed).len() == 0u64
+    assert s.copilot_error == "Could not disconnect GitHub Copilot: server refused disconnect"
+    assert anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_account_label(s) == .Some("Octo Retry")
+    assert !anvil.services.copilot_disconnect_in_flight(s)
+    let retry = anvil.services.update(mut s, activate("copilot_disconnect", ""), f)
+    let retry_cmd = expect_command(retry)
+    let confirmed2 = anvil.services.receive(mut s, reply_for(retry_cmd, .Flag(true)), f)
+    assert !anvil.services.copilot_connected(s)
+    assert commands(confirmed2).len() == 1u64
+    assert route_intents(confirmed2).len() == 1u64
+}
+
+test "09.03 reconnect invalidates flow clears secret and reloads open auth" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    let auth_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let sentinel = "fixture-device-code-secret-reconnect"
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start(sentinel, 5u64, 900u64))),
+        f,
+    );
+    let due = anvil.services.update(mut s, anvil.contracts.Intent.Tick(5.0), f)
+    let poll_cmd = expect_command(due)
+
+    let f2 = frame_gen(2u64, 0.0)
+    let reconnect = anvil.services.update(mut s, anvil.contracts.Intent.Tick(0.0), f2)
+    assert s.copilot_open
+    assert s.copilot_flow is .None
+    assert s.copilot_pending_poll is .None
+    assert s.copilot_auth is .None
+    assert s.copilot_auth_phase == .Loading
+    let cancels = cancel_keys(reconnect)
+    assert cancels.len() == 1u64
+    assert cancels[0].request_id == poll_cmd.key.request_id
+    let new_auth = expect_command(reconnect)
+    assert new_auth.key.operation == "providers_auth"
+    assert new_auth.key.scope.generation == 2u64
+    assert !anvil.services.copilot_state_text(s).contains(sentinel)
+
+    let stale = anvil.services.receive(
+        mut s,
+        reply_for(poll_cmd, poll_reply(.Authorized, .Some("Stale Account"))),
+        f2,
+    )
+    assert commands(stale).len() == 0u64
+    assert route_intents(stale).len() == 0u64
+    assert !anvil.services.copilot_connected(s)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(new_auth, providers_reply([auth_status(true, .Some("After Reconnect"))])),
+        f2,
+    );
+    assert anvil.services.copilot_connected(s)
+    assert anvil.services.copilot_account_label(s) == .Some("After Reconnect")
+    assert s.copilot_auth_phase == .Ready
+}
+
+test "09.03 open GitHub requires explicit valid action and never auto-opens" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_copilot", ""), f)
+    assert route_intents(open).len() == 0u64
+    let auth_cmd = expect_command(open)
+    let authed = anvil.services.receive(mut s, reply_for(auth_cmd, providers_reply([auth_status(false, .None)])), f)
+    assert route_intents(authed).len() == 0u64
+    let start = anvil.services.update(mut s, activate("copilot_start", ""), f)
+    let start_cmd = expect_command(start)
+    let started = anvil.services.receive(
+        mut s,
+        reply_for(start_cmd, .DeviceStart(flow_start("fixture-device-code-secret-url", 5u64, 900u64))),
+        f,
+    );
+    assert route_intents(started).len() == 0u64
+    assert render_count(s, f) > 0u64
+
+    let clicked = anvil.services.update(mut s, activate("copilot_open_github", ""), f)
+    assert commands(clicked).len() == 0u64
+    let routes = route_intents(clicked)
+    assert routes.len() == 1u64
+    match routes[0] {
+        .Activate { owner, control, value } => {
+            assert owner == .Host
+            assert control == "open_url"
+            assert value == "https://github.com/login/device"
+        }
+        _ => assert false
+    }
+
+    // Unsupported scheme is rejected without dispatching a route.
+    let bad_flow = anvil.services.CopilotFlow {
+        id: 99u64
+        device_code: "fixture-device-code-secret-bad-url"
+        user_code: "ABCD-1234"
+        verification_uri: "javascript:alert(1)"
+        interval_secs: 5.0
+        expires_at: 900.0
+        next_poll_at: .Some(300.0)
+        last_status: .Some(.Pending)
+    }
+    s.copilot_flow = .Some(bad_flow)
+    let blocked = anvil.services.update(mut s, activate("copilot_open_github", ""), f)
+    assert route_intents(blocked).len() == 0u64
+}
+
+test "09.03 scene renders deterministically without exposing device code" {
+    let scene = anvil.services.scene_copilot()
+    assert scene.copilot_open
+    assert scene.copilot_auth_phase == .Ready
+    assert !anvil.services.copilot_connected(scene)
+    let sentinel = anvil.services.COPILOT_SCENE_DEVICE_CODE
+    assert scene.copilot_flow is .Some(_)
+    if scene.copilot_flow is .Some(flow) {
+        assert flow.user_code == "ABCD-1234"
+        assert flow.verification_uri == "https://github.com/login/device"
+        assert flow.interval_secs == 5.0
+    }
+    assert anvil.services.copilot_state_text(scene) == "Not connected — device flow in progress"
+    assert anvil.services.copilot_poll_status_text(scene) == "Waiting for GitHub authorization…"
+    assert !anvil.services.copilot_state_text(scene).contains(sentinel)
+    assert !anvil.services.copilot_poll_status_text(scene).contains(sentinel)
+    assert anvil.services.redact_copilot_secret("bad $sentinel value", sentinel) == "bad [redacted] value"
+    let f = frame_at(0.0)
+    let count = render_count(scene, f)
+    assert count > 0u64
+    assert render_count(anvil.services.scene_copilot(), f) == count
+    assert anvil.services.valid_external_url("https://github.com/login/device")
+    assert !anvil.services.valid_external_url("javascript:alert(1)")
+    assert !anvil.services.valid_external_url("")
+}

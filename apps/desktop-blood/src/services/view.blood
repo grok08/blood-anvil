@@ -1,0 +1,650 @@
+namespace anvil.services
+
+// Native Blood view for the services lane dialogs. The view is pure: it reads
+// lane state and emits Intent.Activate messages with stable control keys.
+
+struct ViewStyles {
+    dialog: ui.StyleId
+    card: ui.StyleId
+    heading: ui.StyleId
+    muted: ui.StyleId
+    accent: ui.StyleId
+    danger: ui.StyleId
+    warning: ui.StyleId
+    button: ui.StyleId
+    selected: ui.StyleId
+    track: ui.StyleId
+    fill_ok: ui.StyleId
+    fill_warn: ui.StyleId
+    fill_danger: ui.StyleId
+}
+
+priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, frame: anvil.contracts.FrameContext) -> ViewStyles {
+    let dark = frame.dark
+    let text = if dark { ui.Color.srgb(237u8, 237u8, 237u8, 1.0) } else { ui.Color.srgb(23u8, 23u8, 23u8, 1.0) }
+    let muted = if dark { ui.Color.srgb(179u8, 179u8, 179u8, 1.0) } else { ui.Color.srgb(82u8, 82u8, 82u8, 1.0) }
+    let bg = if dark { ui.Color.srgb(10u8, 10u8, 10u8, 1.0) } else { ui.Color.srgb(255u8, 255u8, 255u8, 1.0) }
+    let card_bg = if dark { ui.Color.srgb(25u8, 25u8, 25u8, 1.0) } else { ui.Color.srgb(250u8, 250u8, 250u8, 1.0) }
+    let border = if dark { ui.Color.srgb(38u8, 38u8, 38u8, 1.0) } else { ui.Color.srgb(229u8, 229u8, 229u8, 1.0) }
+    let subtle = if dark { ui.Color.srgb(15u8, 15u8, 15u8, 1.0) } else { ui.Color.srgb(240u8, 240u8, 240u8, 1.0) }
+    let brand = if dark { ui.Color.srgb(82u8, 161u8, 255u8, 1.0) } else { ui.Color.srgb(36u8, 92u8, 180u8, 1.0) }
+    let fill = if dark { ui.Color.srgb(44u8, 103u8, 197u8, 1.0) } else { ui.Color.srgb(44u8, 103u8, 197u8, 1.0) }
+    let warning = if dark { ui.Color.srgb(241u8, 202u8, 128u8, 1.0) } else { ui.Color.srgb(135u8, 96u8, 22u8, 1.0) }
+    let danger = if dark { ui.Color.srgb(248u8, 113u8, 113u8, 1.0) } else { ui.Color.srgb(185u8, 28u8, 28u8, 1.0) }
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+
+    let dialog = v.style(ui.Style {
+        pad: ui.Insets.all(12.0)
+        bg: .Some(card_bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 12.0
+        color: .Some(text)
+    })
+    let card = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 8.0
+        color: .Some(text)
+    })
+    let heading = v.style(ui.Style {
+        color: .Some(text)
+        font: ui.Font.sized(15.0, 1u8)
+    })
+    let muted_style = v.style(ui.Style { color: .Some(muted) })
+    let accent = v.style(ui.Style { color: .Some(brand) })
+    let danger_style = v.style(ui.Style { color: .Some(danger) })
+    let warning_style = v.style(ui.Style { color: .Some(warning) })
+    let button = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(subtle)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(text)
+    })
+    let selected = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(fill)
+        border: .Some(fill)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(white)
+    })
+    let track = v.style(ui.Style {
+        bg: .Some(subtle)
+        radius: 3.0
+    })
+    let fill_ok = v.style(ui.Style { bg: .Some(fill), radius: 3.0 })
+    let fill_warn = v.style(ui.Style { bg: .Some(warning), radius: 3.0 })
+    let fill_danger = v.style(ui.Style { bg: .Some(danger), radius: 3.0 })
+    ViewStyles {
+        dialog: dialog
+        card: card
+        heading: heading
+        muted: muted_style
+        accent: accent
+        danger: danger_style
+        warning: warning_style
+        button: button
+        selected: selected
+        track: track
+        fill_ok: fill_ok
+        fill_warn: fill_warn
+        fill_danger: fill_danger
+    }
+}
+
+priv fn control_intent(control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: .Services
+        control: control.clone()
+        value: value.clone()
+    }
+}
+
+priv fn action_button(
+    mut v: ui.View<anvil.contracts.Intent>,
+    key: str,
+    label: str,
+    enabled: bool,
+    style: ui.StyleId,
+    click_label: str,
+    move msg: anvil.contracts.Intent,
+) {
+    if enabled {
+        v.button_styled(key, label, style, move msg)
+    } else {
+        v.button_styled(key, label, style, control_intent("noop", ""))
+        v.describe(ui.DISABLED, "")
+    }
+    if click_label.len() > 0u64 {
+        v.describe_click_label(click_label)
+    }
+}
+
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let styles = make_styles(mut v, frame)
+    if s.mcp_open {
+        render_mcp(mut v, s, styles)
+    } else if s.copilot_open {
+        render_copilot(mut v, s, styles)
+    } else if s.quota_open {
+        render_quota(mut v, s, styles)
+    }
+}
+
+priv fn render_mcp(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    v.col(MCP_DIALOG_KEY, ui.Box.fill().with_style(styles.dialog).with_gap(8.0)) { mut v =>
+        v.describe_dialog()
+        v.key(ui.KeyIn.Escape, ui.Mods {}, control_intent(MCP_CLOSE_CONTROL, ""))
+
+        // Header row: title + close.
+        v.row("mcp-settings-title-row", ui.Box.row(8.0).with_style(ui.StyleId.none()), { mut v =>
+            v.text_box(MCP_DIALOG_TITLE_KEY, "MCP servers", .Fill, .Hug, styles.heading)
+            v.describe_heading()
+            action_button(mut v, MCP_DIALOG_CLOSE_KEY, "Close", true, styles.button, "Close MCP settings and restore focus to the trigger", control_intent(MCP_CLOSE_CONTROL, ""))
+        })
+        // Summary row: count + reload.
+        v.row("mcp-settings-summary-row", ui.Box.row(8.0), { mut v =>
+            v.text_box(MCP_DIALOG_SUMMARY_KEY, mcp_summary_text(s), .Fill, .Hug, styles.muted)
+            let reloading = mcp_reload_in_flight(s)
+            let busy = mcp_request_in_flight(s)
+            let reload_label = if reloading { "Reloading…" } else { "Reload" }
+            let desc = if busy {
+                "Reloading MCP servers; wait for the current request to finish"
+            } else {
+                "Reload MCP server configuration from the server"
+            }
+            action_button(mut v, MCP_DIALOG_RELOAD_KEY, reload_label, !busy, styles.button, desc, control_intent(MCP_RELOAD_CONTROL, ""))
+        })
+
+        v.scroll("mcp-settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, { mut v =>
+            v.col("mcp-settings-content", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+                if s.mcp_phase == .Loading {
+                    v.text_box(MCP_DIALOG_LOADING_KEY, mcp_loading_text(s), .Fill, .Hug, styles.muted)
+                }
+                if s.mcp_phase == .Failed {
+                    v.text_box(MCP_DIALOG_ERROR_KEY, s.mcp_error.clone(), .Fill, .Hug, styles.danger)
+                }
+
+                // Trust explanation shown for both 09.01 and 09.02 views.
+                v.col(MCP_DIALOG_TRUST_COPY_KEY, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.card), { mut v =>
+                    v.text_box("mcp-settings-trust-copy-title", "Trust and approvals", .Fill, .Hug, styles.heading)
+                    v.text_box(
+                        "mcp-settings-trust-copy-body",
+                        "Ask requires your approval before a server writes or acts. Auto lets the server act without asking for each tool action. Choose a setting explicitly; opening or reloading this dialog never changes a server.",
+                        .Fill,
+                        .Hug,
+                        styles.muted,
+                    )
+                })
+
+                render_mcp_list(mut v, s, styles)
+
+                // Config help card.
+                v.col(MCP_DIALOG_HELP_KEY, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.card), { mut v =>
+                    v.text_box("mcp-settings-help-title", "Server configuration", .Fill, .Hug, styles.heading)
+                    v.text_box(
+                        "mcp-settings-help-config",
+                        "Config file: ~/.anvil/mcp.json (or set ANVIL_MCP_CONFIG).",
+                        .Fill,
+                        .Hug,
+                        styles.muted,
+                    )
+                    v.text_box(
+                        "mcp-settings-help-note",
+                        "No servers configured? Add one entry and choose Reload. Keep trust set to ask unless a server should act without approval.",
+                        .Fill,
+                        .Hug,
+                        styles.muted,
+                    )
+                })
+            })
+        })
+    }
+}
+
+priv fn render_mcp_list(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    if s.mcp_servers is .Some(list) {
+        if list.is_empty() {
+            v.col(MCP_DIALOG_EMPTY_KEY, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.card), { mut v =>
+                v.text_box("mcp-settings-empty-title", "No MCP servers configured yet.", .Fill, .Hug, styles.heading)
+                v.text_box(
+                    "mcp-settings-empty-copy",
+                    "MCP servers let Anvil use external tools such as files, issue trackers or documentation. Add one entry to the config file, then Reload to connect.",
+                    .Fill,
+                    .Hug,
+                    styles.muted,
+                )
+            })
+        } else {
+            v.col(MCP_DIALOG_LIST_KEY, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+                for server in list {
+                    render_mcp_server(mut v, s, server.clone(), styles)
+                }
+            })
+        }
+    } else if s.mcp_phase == .Idle {
+        v.text_box("mcp-settings-idle", "MCP servers have not been loaded yet.", .Fill, .Hug, styles.muted)
+    }
+}
+
+priv fn render_mcp_server(
+    mut v: ui.View<anvil.contracts.Intent>,
+    s: State,
+    server: anvil.contracts.McpServerStatus,
+    styles: ViewStyles,
+) {
+    let base = mcp_server_key(server.name)
+    let name = server.name.clone()
+    let transport_text = "Transport: ${mcp_transport_label(server)}"
+    let connection = mcp_server_connection_label(server)
+    let enabled_effective = mcp_server_effective_enabled(s, server.clone())
+    let trust_effective = mcp_server_effective_trust(s, server.clone())
+    let enabled_label = if enabled_effective { "Enabled" } else { "Disabled" }
+    let trust_badge = mcp_trust_label(server.trust)
+    let tools_count = server.tool_count
+    let error_text: Option<str> = match server.error {
+        .Some(message) => if !message.trim().is_empty() { Option<str>.Some("Server error: ${message}") } else { Option<str>.None }
+        .None => Option<str>.None
+    }
+    let update_error = mcp_server_update_error(s, server.name)
+    let load_in_flight = mcp_load_in_flight(s)
+    let enabled_pending = mcp_server_field_pending(s, server.name, .Enabled)
+    let trust_pending = mcp_server_field_pending(s, server.name, .Trust)
+    let saving = mcp_server_saving(s, server.name)
+    let toggle_label = if enabled_effective { "Disable" } else { "Enable" }
+    let toggle_click = "${toggle_label} ${server.name}. Changes apply only after the server confirms."
+    let ask_selected = trust_effective == .Ask
+    let auto_selected = trust_effective == .Auto
+    let ask_click = if ask_selected {
+        "Selected. Set ${server.name} trust to ask; requires approval before the server writes or acts."
+    } else {
+        "Set ${server.name} trust to ask; requires approval before the server writes or acts."
+    }
+    let auto_click = if auto_selected {
+        "Selected. Set ${server.name} trust to auto; lets the server act without asking for each tool action."
+    } else {
+        "Set ${server.name} trust to auto; lets the server act without asking for each tool action."
+    }
+    let tools: Vec<str> = server.tools.clone()
+    let tool_total = server.tools.len()
+    let name_for_toggle = server.name.clone()
+    let name_for_ask = server.name.clone()
+    let name_for_auto = server.name.clone()
+
+    v.col(base.clone(), ui.Box { w: .Fill, h: .Hug, gap: 6.0 }.with_style(styles.card), { mut v =>
+        v.text_box("${base}-name", name.clone(), .Fill, .Hug, styles.heading)
+
+        // Status badges, wrapped as separate text nodes.
+        v.row("${base}-badges", ui.Box.row(8.0).with_align(.Start), { mut v =>
+            v.text_box("${base}-transport", transport_text, .Hug, .Hug, styles.accent)
+            v.text_box("${base}-enabled", enabled_label, .Hug, .Hug, styles.muted)
+            v.text_box("${base}-connection", connection, .Hug, .Hug, if connection == "Error" { styles.danger } else { styles.muted })
+            v.text_box("${base}-trust", trust_badge, .Hug, .Hug, if trust_effective == .Auto { styles.accent } else { styles.warning })
+        })
+        v.text_box("${base}-tool-count", "Tools: $tools_count", .Fill, .Hug, styles.muted)
+
+        if tool_total > 0u64 {
+            v.row("${base}-tools", ui.Box.row(6.0).with_align(.Start), { mut v =>
+                for i in 0..tool_total {
+                    v.text_box(mcp_server_tool_key(server.name, i), tools[i].clone(), .Hug, .Hug, styles.muted)
+                }
+            })
+        }
+
+        // Explicit controls: enable/disable and ask/auto trust.
+        v.row(mcp_server_controls_key(server.name), ui.Box.row(6.0).with_align(.Center), { mut v =>
+            let toggle_enabled = !load_in_flight && !enabled_pending
+            action_button(
+                mut v,
+                mcp_server_toggle_key(server.name),
+                toggle_label,
+                toggle_enabled,
+                styles.button,
+                toggle_click,
+                control_intent(MCP_TOGGLE_ENABLED_CONTROL, name_for_toggle.clone()),
+            )
+            v.text_box("${base}-trust-label", "Trust:", .Hug, .Hug, styles.muted)
+            let ask_enabled = !load_in_flight && !trust_pending
+            action_button(
+                mut v,
+                mcp_server_trust_ask_key(server.name),
+                if ask_selected { "Ask ✓" } else { "Ask" },
+                ask_enabled,
+                if ask_selected { styles.selected } else { styles.button },
+                ask_click.clone(),
+                control_intent(MCP_TRUST_ASK_CONTROL, name_for_ask.clone()),
+            )
+            if ask_selected {
+                v.describe_radio(true)
+            }
+            let auto_enabled = !load_in_flight && !trust_pending
+            action_button(
+                mut v,
+                mcp_server_trust_auto_key(server.name),
+                if auto_selected { "Auto ✓" } else { "Auto" },
+                auto_enabled,
+                if auto_selected { styles.selected } else { styles.button },
+                auto_click.clone(),
+                control_intent(MCP_TRUST_AUTO_CONTROL, name_for_auto.clone()),
+            )
+            if auto_selected {
+                v.describe_radio(true)
+            }
+        })
+
+        if saving {
+            v.text_box(mcp_server_pending_key(server.name), "Saving…", .Fill, .Hug, styles.warning)
+        }
+        match error_text {
+            .Some(message) => {
+                v.text_box("${base}-error", message, .Fill, .Hug, styles.danger)
+            }
+            .None => {}
+        }
+        match update_error {
+            .Some(message) => {
+                v.text_box(mcp_server_update_error_key(server.name), message, .Fill, .Hug, styles.danger)
+            }
+            .None => {}
+        }
+    })
+}
+
+// A queued edit on another field is allowed while a server has a PATCH in flight;
+// only the in-flight field itself is disabled (see mcp_server_field_pending).
+
+priv fn render_copilot(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    v.col(COPILOT_DIALOG_KEY, ui.Box.fill().with_style(styles.dialog).with_gap(8.0)) { mut v =>
+        v.describe_dialog()
+        v.key(ui.KeyIn.Escape, ui.Mods {}, control_intent(COPILOT_CLOSE_CONTROL, ""))
+        v.row("copilot-title-row", ui.Box.row(8.0).with_align(.Center), { mut v =>
+            v.text_box(COPILOT_DIALOG_TITLE_KEY, "GitHub Copilot", .Fill, .Hug, styles.heading)
+            v.describe_heading()
+            if s.copilot_auth_phase == .Failed && !copilot_auth_loading(s) {
+                action_button(
+                    mut v,
+                    COPILOT_DIALOG_RETRY_KEY,
+                    "Retry",
+                    true,
+                    styles.button,
+                    "Retry loading GitHub Copilot connection status",
+                    control_intent(COPILOT_RETRY_CONTROL, ""),
+                )
+            }
+            action_button(
+                mut v,
+                COPILOT_DIALOG_CLOSE_KEY,
+                "Close",
+                true,
+                styles.button,
+                "Close GitHub Copilot settings and restore focus to the trigger",
+                control_intent(COPILOT_CLOSE_CONTROL, ""),
+            )
+        })
+        v.text_box(COPILOT_DIALOG_STATE_KEY, copilot_state_text(s), .Fill, .Hug, styles.muted)
+
+        v.scroll("copilot-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, { mut v =>
+            v.col("copilot-content", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+                if copilot_auth_loading(s) {
+                    let loading_text = if s.copilot_auth is .Some(_) {
+                        "Refreshing GitHub Copilot connection…"
+                    } else {
+                        "Checking GitHub Copilot connection…"
+                    }
+                    v.text_box(COPILOT_DIALOG_LOADING_KEY, loading_text, .Fill, .Hug, styles.muted)
+                }
+                if s.copilot_error.len() > 0u64 {
+                    v.text_box(COPILOT_DIALOG_ERROR_KEY, s.copilot_error.clone(), .Fill, .Hug, styles.danger)
+                }
+                match copilot_provider_error(s) {
+                    .Some(message) => {
+                        v.text_box(COPILOT_DIALOG_PROVIDER_ERROR_KEY, "Provider error: ${message}", .Fill, .Hug, styles.danger)
+                    }
+                    .None => {}
+                }
+
+                if s.copilot_flow is .Some(flow) {
+                    render_copilot_flow(mut v, s, flow.clone(), styles)
+                } else if s.copilot_auth is .Some(auth) {
+                    if auth.connected {
+                        render_copilot_connected(mut v, s, styles)
+                    } else {
+                        render_copilot_disconnected(mut v, s, styles)
+                    }
+                }
+            })
+        })
+    }
+}
+
+priv fn render_copilot_flow(mut v: ui.View<anvil.contracts.Intent>, s: State, flow: CopilotFlow, styles: ViewStyles) {
+    let uri = flow.verification_uri.clone()
+    let uri_valid = valid_external_url(uri)
+    let user_code = flow.user_code.clone()
+    v.col(COPILOT_DIALOG_FLOW_KEY, ui.Box { w: .Fill, h: .Hug, gap: 6.0 }.with_style(styles.card), { mut v =>
+        v.text_box(
+            COPILOT_DIALOG_FLOW_INSTRUCTIONS_KEY,
+            "Enter this one-time code on GitHub to connect your subscription.",
+            .Fill,
+            .Hug,
+            styles.muted,
+        )
+        v.text_box("copilot-user-code-label", "One-time code", .Fill, .Hug, styles.muted)
+        v.text_box(COPILOT_DIALOG_USER_CODE_KEY, user_code, .Fill, .Hug, styles.heading)
+        v.text_box("copilot-uri-label", "Verification page", .Fill, .Hug, styles.muted)
+        v.text_box(COPILOT_DIALOG_VERIFICATION_URI_KEY, uri, .Fill, .Hug, styles.muted)
+        action_button(
+            mut v,
+            COPILOT_DIALOG_OPEN_GITHUB_KEY,
+            "Open GitHub device activation",
+            uri_valid,
+            styles.button,
+            "Open the GitHub device activation page in your browser. Nothing opens automatically.",
+            control_intent(COPILOT_OPEN_GITHUB_CONTROL, ""),
+        )
+        v.text_box(COPILOT_DIALOG_POLL_STATUS_KEY, copilot_poll_status_text(s), .Fill, .Hug, styles.accent)
+        v.text_box(
+            COPILOT_DIALOG_POLL_HELP_KEY,
+            "This dialog checks GitHub automatically while open. Close cancels the device code and stops polling.",
+            .Fill,
+            .Hug,
+            styles.muted,
+        )
+    })
+}
+
+priv fn render_copilot_connected(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    let disconnect_busy = copilot_disconnect_in_flight(s)
+    let start_busy = copilot_start_in_flight(s)
+    let label = if disconnect_busy { "Disconnecting…" } else { "Disconnect" }
+    let desc = if disconnect_busy {
+        "Disconnecting GitHub Copilot; wait for the server response"
+    } else {
+        "Disconnect GitHub Copilot; changes apply only after the server confirms"
+    }
+    let account = copilot_account_label(s)
+    v.col("copilot-connected", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }.with_style(styles.card), { mut v =>
+        v.text_box(COPILOT_DIALOG_COPY_KEY, "Connected to GitHub Copilot.", .Fill, .Hug, styles.heading)
+        match account {
+            .Some(label_text) => {
+                v.text_box(COPILOT_DIALOG_ACCOUNT_KEY, "Account: ${label_text}", .Fill, .Hug, styles.muted)
+            }
+            .None => {}
+        }
+        action_button(
+            mut v,
+            COPILOT_DIALOG_DISCONNECT_KEY,
+            label,
+            !disconnect_busy && !start_busy,
+            styles.button,
+            desc,
+            control_intent(COPILOT_DISCONNECT_CONTROL, ""),
+        )
+    })
+}
+
+priv fn render_copilot_disconnected(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    let start_busy = copilot_start_in_flight(s)
+    let disconnect_busy = copilot_disconnect_in_flight(s)
+    let loading = copilot_auth_loading(s)
+    let label = if start_busy { "Starting…" } else { "Generate device code" }
+    let desc = if start_busy {
+        "Starting the GitHub device flow; wait for the code"
+    } else {
+        "Generate a one-time GitHub device code to connect GitHub Copilot"
+    }
+    v.col("copilot-disconnected", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }.with_style(styles.card), { mut v =>
+        v.text_box(
+            COPILOT_DIALOG_COPY_KEY,
+            "Connect your GitHub Copilot subscription to use Copilot models.",
+            .Fill,
+            .Hug,
+            styles.muted,
+        )
+        action_button(
+            mut v,
+            COPILOT_DIALOG_START_KEY,
+            label,
+            !start_busy && !disconnect_busy && !loading,
+            styles.button,
+            desc,
+            control_intent(COPILOT_START_CONTROL, ""),
+        )
+    })
+}
+
+priv fn render_quota(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    let in_flight = quota_request_in_flight(s)
+    let refresh_label = if in_flight { "Refreshing…" } else { "Refresh usage" }
+    let refresh_desc = if in_flight {
+        "Refreshing provider usage; wait for the current request to finish"
+    } else {
+        "Refresh provider usage and reset times from the server"
+    }
+    v.col(SETTINGS_DIALOG_KEY, ui.Box.fill().with_style(styles.dialog).with_gap(8.0)) { mut v =>
+        v.describe_dialog()
+        v.key(ui.KeyIn.Escape, ui.Mods {}, control_intent(QUOTA_CLOSE_CONTROL, ""))
+        v.row("settings-title-row", ui.Box.row(8.0).with_align(.Center), { mut v =>
+            v.text_box(SETTINGS_DIALOG_TITLE_KEY, "Provider usage", .Fill, .Hug, styles.heading)
+            v.describe_heading()
+            action_button(
+                mut v,
+                SETTINGS_DIALOG_REFRESH_KEY,
+                refresh_label,
+                !in_flight,
+                styles.button,
+                refresh_desc,
+                control_intent(QUOTA_REFRESH_CONTROL, ""),
+            )
+            action_button(
+                mut v,
+                SETTINGS_DIALOG_CLOSE_KEY,
+                "Close",
+                true,
+                styles.button,
+                "Close provider usage and restore focus to the trigger",
+                control_intent(QUOTA_CLOSE_CONTROL, ""),
+            )
+        })
+        v.text_box("settings-subtitle", "Quotas and reset times reported by the server.", .Fill, .Hug, styles.muted)
+
+        v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, { mut v =>
+            v.col("settings-content", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+                v.text_box(SETTINGS_DIALOG_STATUS_KEY, quota_status_text(s), .Fill, .Hug, styles.muted)
+                if s.quota_phase == .Failed {
+                    v.text_box(
+                        SETTINGS_DIALOG_ERROR_KEY,
+                        "Could not load provider usage: ${s.quota_error}",
+                        .Fill,
+                        .Hug,
+                        styles.danger,
+                    )
+                }
+                if s.quota_stale {
+                    v.text_box(
+                        SETTINGS_DIALOG_STALE_KEY,
+                        "Usage may be out of date after a provider connection change. Select Refresh usage to load current provider usage.",
+                        .Fill,
+                        .Hug,
+                        styles.warning,
+                    )
+                }
+                if s.quota is .Some(quota) {
+                    let provider_text = "${quota_display_provider(quota.provider.clone())} usage"
+                    v.text_box(SETTINGS_DIALOG_PROVIDER_KEY, provider_text, .Fill, .Hug, styles.heading)
+                    v.describe_heading()
+                    v.col(SETTINGS_DIALOG_METERS_KEY, ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+                        render_quota_meter(mut v, "rolling", "5h rolling", quota.rolling.clone(), styles)
+                        render_quota_meter(mut v, "weekly", "Weekly", quota.weekly.clone(), styles)
+                        render_quota_meter(mut v, "monthly", "Monthly", quota.monthly.clone(), styles)
+                    })
+                } else if s.quota_phase != .Loading {
+                    v.col(SETTINGS_DIALOG_UNAVAILABLE_KEY, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.card), { mut v =>
+                        v.text_box("settings-usage-unavailable-title", "Usage unavailable", .Fill, .Hug, styles.heading)
+                        v.text_box("settings-usage-unavailable-copy", quota_unavailable_copy(s), .Fill, .Hug, styles.muted)
+                    })
+                }
+                v.text_box(
+                    SETTINGS_DIALOG_NOTE_KEY,
+                    "Usage is requested only when you open this dialog or select Refresh usage. It does not poll in the background.",
+                    .Fill,
+                    .Hug,
+                    styles.muted,
+                )
+            })
+        })
+    }
+}
+
+priv fn render_quota_meter(
+    mut v: ui.View<anvil.contracts.Intent>,
+    id: str,
+    label: str,
+    meter: anvil.contracts.ProviderUsageMeter,
+    styles: ViewStyles,
+) {
+    let meter_key = quota_meter_key(id)
+    let percent_text = quota_meter_percent_text(meter)
+    let rate_limited = quota_meter_is_rate_limited(meter)
+    let limit = quota_limit_label(meter.percent)
+    let reset_text = format_reset_time(meter.resets_at)
+    let fill_width = quota_meter_fill_width(meter.percent)
+    let fill_style = if rate_limited || limit == Option<str>.Some("Limit reached") {
+        styles.fill_danger
+    } else if limit is .Some(_) {
+        styles.fill_warn
+    } else {
+        styles.fill_ok
+    }
+    v.col(meter_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.card), { mut v =>
+        v.describe_range((clamped_quota_percent(meter.percent)).to_f32(), 0.0, 100.0, false, false)
+        v.row("${meter_key}-heading", ui.Box.row(8.0).with_align(.Center), { mut v =>
+            v.text_box("${meter_key}-label", label, .Fill, .Hug, styles.heading)
+            v.text_box(quota_meter_percent_key(id), percent_text, .Hug, .Hug, styles.muted)
+        })
+        // Lightweight native bar: fixed-width track and proportional fill node.
+        v.row(quota_meter_bar_key(id), ui.Box.row(0.0).with_align(.Start), { mut v =>
+            v.rect("${meter_key}-track", ui.Box.fixed(220.0, 6.0).with_style(styles.track))
+            if fill_width > 0.0 {
+                v.rect(quota_meter_fill_key(id), ui.Box.fixed(fill_width, 6.0).with_style(fill_style))
+            } else {
+                v.rect(quota_meter_fill_key(id), ui.Box.fixed(0.0, 6.0).with_style(fill_style))
+            }
+        })
+        if rate_limited {
+            v.text_box(quota_meter_status_key(id), "Rate limited", .Fill, .Hug, styles.danger)
+        }
+        match limit {
+            .Some(limit_text) => {
+                v.text_box(quota_meter_limit_key(id), limit_text, .Fill, .Hug, if limit_text == "Limit reached" { styles.danger } else { styles.warning })
+            }
+            .None => {}
+        }
+        v.text_box(quota_meter_reset_key(id), reset_text, .Fill, .Hug, styles.muted)
+    })
+}

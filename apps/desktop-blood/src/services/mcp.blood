@@ -1,0 +1,784 @@
+namespace anvil.services
+
+// 09.01 MCP status list/reload and 09.02 explicit per-server availability/trust.
+
+pub fn sanitize_mcp_key(value: str) -> str {
+    let out: str = ""
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum {
+            out.push(value[i..i + 1u64])
+        } else if !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    let n = out.len()
+    if n > 0u64 && out.ends_with("-") {
+        out[0..n - 1u64].clone()
+    } else {
+        out
+    }
+}
+
+pub fn mcp_server_key(name: str) -> str {
+    "mcp-server-${sanitize_mcp_key(name)}"
+}
+
+pub fn mcp_server_tool_key(name: str, index: u64) -> str {
+    "${mcp_server_key(name)}-tool-$index"
+}
+
+pub fn mcp_server_toggle_key(name: str) -> str {
+    "${mcp_server_key(name)}-toggle"
+}
+
+pub fn mcp_server_trust_ask_key(name: str) -> str {
+    "${mcp_server_key(name)}-trust-ask"
+}
+
+pub fn mcp_server_trust_auto_key(name: str) -> str {
+    "${mcp_server_key(name)}-trust-auto"
+}
+
+pub fn mcp_server_controls_key(name: str) -> str {
+    "${mcp_server_key(name)}-controls"
+}
+
+pub fn mcp_server_pending_key(name: str) -> str {
+    "${mcp_server_key(name)}-pending"
+}
+
+pub fn mcp_server_update_error_key(name: str) -> str {
+    "${mcp_server_key(name)}-update-error"
+}
+
+pub fn find_server(s: State, name: str) -> Option<anvil.contracts.McpServerStatus> {
+    if s.mcp_servers is .Some(list) {
+        for server in list {
+            if server.name == name {
+                return .Some(server.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn mcp_load_in_flight(s: State) -> bool {
+    if !s.mcp_open {
+        return false
+    }
+    s.mcp_pending_load is .Some(_)
+}
+
+pub fn mcp_request_in_flight(s: State) -> bool {
+    if !s.mcp_open {
+        return false
+    }
+    s.mcp_pending_load is .Some(_) || !s.mcp_pending_updates.is_empty()
+}
+
+pub fn mcp_reload_in_flight(s: State) -> bool {
+    if !s.mcp_open {
+        return false
+    }
+    if s.mcp_pending_load is .Some(p) {
+        return p.kind == .Reload
+    }
+    false
+}
+
+pub fn mcp_update_in_flight(s: State) -> bool {
+    if !s.mcp_open {
+        return false
+    }
+    !s.mcp_pending_updates.is_empty()
+}
+
+pub fn mcp_connected_count(s: State) -> u64 {
+    let count: u64 = 0
+    if s.mcp_servers is .Some(list) {
+        for server in list {
+            if server.connected {
+                count = count + 1u64
+            }
+        }
+    }
+    count
+}
+
+pub fn mcp_phase_label(phase: LoadPhase) -> str {
+    match phase {
+        .Idle => "idle"
+        .Loading => "loading"
+        .Ready => "ready"
+        .Failed => "failed"
+    }
+}
+
+pub fn mcp_summary_text(s: State) -> str {
+    if s.mcp_servers is .Some(list) {
+        return "${mcp_connected_count(s)} / ${list.len()} connected"
+    }
+    "Not loaded"
+}
+
+pub fn mcp_loading_text(s: State) -> str {
+    if s.mcp_servers is .Some(_) {
+        "Refreshing MCP servers…"
+    } else {
+        "Loading MCP servers…"
+    }
+}
+
+priv fn find_pending_update_index(s: State, rid: u64) -> Option<u64> {
+    for i in 0..s.mcp_pending_updates.len() {
+        if s.mcp_pending_updates[i].request_id == rid {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_pending_update_index_by_id(s: State, rid: u64) -> Option<u64> {
+    find_pending_update_index(s, rid)
+}
+
+priv fn remove_pending_update(move v: Vec<McpPendingUpdate>, skip: u64) -> Vec<McpPendingUpdate> {
+    let out: Vec<McpPendingUpdate> = []
+    for i in 0..v.len() {
+        if i != skip {
+            out.push(v[i].clone())
+        }
+    }
+    out
+}
+
+priv fn next_order(mut s: State) -> u64 {
+    s.mcp_order_seq = s.mcp_order_seq + 1u64
+    s.mcp_order_seq
+}
+
+priv fn server_order(s: State, name: str) -> u64 {
+    for entry in s.mcp_server_orders {
+        if entry.server == name {
+            return entry.order
+        }
+    }
+    0u64
+}
+
+priv fn has_server_order(s: State, name: str) -> bool {
+    for entry in s.mcp_server_orders {
+        if entry.server == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn set_server_order(mut s: State, name: str, order: u64) {
+    for i in 0..s.mcp_server_orders.len() {
+        if s.mcp_server_orders[i].server == name {
+            if order > s.mcp_server_orders[i].order {
+                s.mcp_server_orders[i].order = order
+            }
+            return
+        }
+    }
+    s.mcp_server_orders.push(McpServerOrder { server: name.clone(), order: order })
+}
+
+pub fn mcp_server_update_error(s: State, server: str) -> Option<str> {
+    for entry in s.mcp_update_errors {
+        if entry.server == server {
+            return .Some(entry.message.clone())
+        }
+    }
+    .None
+}
+
+priv fn set_update_error(mut s: State, server: str, message: str) {
+    for i in 0..s.mcp_update_errors.len() {
+        if s.mcp_update_errors[i].server == server {
+            s.mcp_update_errors[i].message = message.clone()
+            return
+        }
+    }
+    s.mcp_update_errors.push(McpUpdateError { server: server.clone(), message: message.clone() })
+}
+
+priv fn remove_update_error(mut s: State, server: str) {
+    let out: Vec<McpUpdateError> = []
+    for entry in s.mcp_update_errors {
+        if entry.server != server {
+            out.push(entry.clone())
+        }
+    }
+    s.mcp_update_errors = out
+}
+
+pub fn mcp_server_field_pending(s: State, server: str, field: McpField) -> bool {
+    if !s.mcp_open {
+        return false
+    }
+    for queued in s.mcp_queued_updates {
+        if queued.server == server && queued.field == field {
+            return true
+        }
+    }
+    for target in s.mcp_pending_updates {
+        if target.server == server && target.field == field && target.generation == s.mcp_request_generation {
+            return true
+        }
+    }
+    false
+}
+
+pub fn mcp_server_saving(s: State, server: str) -> bool {
+    if !s.mcp_open {
+        return false
+    }
+    for queued in s.mcp_queued_updates {
+        if queued.server == server {
+            return true
+        }
+    }
+    for target in s.mcp_pending_updates {
+        if target.server == server && target.generation == s.mcp_request_generation {
+            return true
+        }
+    }
+    false
+}
+
+priv fn latest_enabled_intent(s: State, server: str) -> Option<(bool, u64)> {
+    if !s.mcp_open {
+        return .None
+    }
+    let have: bool = false
+    let best_order: u64 = 0u64
+    let best_value: bool = false
+    for queued in s.mcp_queued_updates {
+        if queued.server == server && queued.field == .Enabled {
+            if !have || queued.order > best_order {
+                have = true
+                best_order = queued.order
+                best_value = queued.value_enabled
+            }
+        }
+    }
+    for target in s.mcp_pending_updates {
+        if target.server == server && target.field == .Enabled && target.generation == s.mcp_request_generation {
+            if !have || target.order > best_order {
+                have = true
+                best_order = target.order
+                best_value = target.value_enabled
+            }
+        }
+    }
+    if have { .Some((best_value, best_order)) } else { .None }
+}
+
+priv fn latest_trust_intent(s: State, server: str) -> Option<(anvil.contracts.McpTrust, u64)> {
+    if !s.mcp_open {
+        return .None
+    }
+    let have: bool = false
+    let best_order: u64 = 0u64
+    let best_value: anvil.contracts.McpTrust = .Ask
+    for queued in s.mcp_queued_updates {
+        if queued.server == server && queued.field == .Trust {
+            if !have || queued.order > best_order {
+                have = true
+                best_order = queued.order
+                best_value = queued.value_trust
+            }
+        }
+    }
+    for target in s.mcp_pending_updates {
+        if target.server == server && target.field == .Trust && target.generation == s.mcp_request_generation {
+            if !have || target.order > best_order {
+                have = true
+                best_order = target.order
+                best_value = target.value_trust
+            }
+        }
+    }
+    if have { .Some((best_value, best_order)) } else { .None }
+}
+
+pub fn mcp_server_effective_enabled(s: State, server: anvil.contracts.McpServerStatus) -> bool {
+    match latest_enabled_intent(s, server.name) {
+        .Some((value, _)) => value
+        .None => server.enabled
+    }
+}
+
+pub fn mcp_server_effective_trust(s: State, server: anvil.contracts.McpServerStatus) -> anvil.contracts.McpTrust {
+    match latest_trust_intent(s, server.name) {
+        .Some((value, _)) => value
+        .None => server.trust
+    }
+}
+
+pub fn mcp_server_enabled_label(server: anvil.contracts.McpServerStatus, effective_enabled: bool) -> str {
+    if effective_enabled { "Enabled" } else { "Disabled" }
+}
+
+pub fn mcp_server_connection_label(server: anvil.contracts.McpServerStatus) -> str {
+    if server.connected {
+        return "Connected"
+    }
+    if server.enabled {
+        if server.error is .Some(message) {
+            if !message.trim().is_empty() {
+                return "Error"
+            }
+        }
+    }
+    "Disconnected"
+}
+
+pub fn mcp_transport_label(server: anvil.contracts.McpServerStatus) -> str {
+    match server.transport {
+        .Stdio => "stdio"
+        .Http => "http"
+    }
+}
+
+pub fn mcp_trust_label(trust: anvil.contracts.McpTrust) -> str {
+    match trust {
+        .Ask => "Trust: ask"
+        .Auto => "Trust: auto"
+    }
+}
+
+pub fn dispatch_mcp_servers(mut s: State, frame: anvil.contracts.FrameContext, kind: McpRequestKind) -> Vec<anvil.contracts.Effect> {
+    if s.mcp_pending_load is .Some(p) {
+        let _ = p
+    }
+    s.mcp_request_generation = s.mcp_request_generation + 1u64
+    let generation = s.mcp_request_generation
+    s.mcp_phase = .Loading
+    s.mcp_error = ""
+    let key = if kind == .List {
+        make_key(mut s, frame, "mcp_list", "servers")
+    } else {
+        make_key(mut s, frame, "mcp_reload", "servers")
+    }
+    let op = if kind == .List {
+        anvil.contracts.Operation.Servers
+    } else {
+        anvil.contracts.Operation.Reload
+    }
+    let pending = McpPendingLoad {
+        request_id: key.request_id
+        kind: kind
+        generation: generation
+        key: key.clone()
+    }
+    s.mcp_pending_load = .Some(pending)
+    [dispatch_command(key, op)]
+}
+
+pub fn dismiss_mcp_internal(mut s: State) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.mcp_open {
+        return effects
+    }
+    s.mcp_open = false
+    s.mcp_request_generation = s.mcp_request_generation + 1u64
+    if s.mcp_pending_load is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    s.mcp_pending_load = .None
+    if s.mcp_phase == .Loading {
+        s.mcp_phase = .Idle
+    }
+    for p in s.mcp_pending_updates {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    s.mcp_pending_updates = []
+    s.mcp_queued_updates = []
+    s.mcp_update_errors = []
+    s.mcp_server_orders = []
+    effects
+}
+
+pub fn open_mcp_dialog(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if s.copilot_open {
+        let closed = dismiss_copilot_internal(mut s)
+        for e in move closed { effects.push(e) }
+    }
+    if s.quota_open {
+        let closed = dismiss_quota_internal(mut s)
+        for e in move closed { effects.push(e) }
+    }
+    let was_open = s.mcp_open
+    s.mcp_open = true
+    if !was_open {
+        s.mcp_queued_updates = []
+        s.mcp_update_errors = []
+        s.mcp_server_orders = []
+    }
+    if !mcp_request_in_flight(s) {
+        let load = dispatch_mcp_servers(mut s, frame, .List)
+        for e in move load { effects.push(e) }
+    }
+    effects
+}
+
+pub fn close_mcp_dialog(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let _ = frame
+    let was_open = s.mcp_open
+    let effects = dismiss_mcp_internal(mut s)
+    if was_open {
+        effects.push(focus_effect(MCP_TRIGGER_KEY))
+    }
+    effects
+}
+
+pub fn reload_mcp_servers(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if !s.mcp_open || mcp_request_in_flight(s) {
+        return []
+    }
+    dispatch_mcp_servers(mut s, frame, .Reload)
+}
+
+priv fn take_mcp_pending_load(mut s: State) -> Option<McpPendingLoad> {
+    let pending = s.mcp_pending_load.clone()
+    s.mcp_pending_load = .None
+    pending
+}
+
+pub fn handle_mcp_load_reply(
+    mut s: State,
+    pending: McpPendingLoad,
+    reply: anvil.contracts.Reply,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    let _ = frame
+    if !s.mcp_open || pending.generation != s.mcp_request_generation {
+        return []
+    }
+    match reply {
+        .Servers(response) => {
+            s.mcp_servers = .Some(response.servers.clone())
+            s.mcp_phase = .Ready
+            s.mcp_error = ""
+            s.mcp_update_errors = []
+            s.mcp_server_orders = []
+            s.mcp_queued_updates = []
+            []
+        }
+        .Failed(fault) => {
+            let label = if pending.kind == .List { "load" } else { "reload" }
+            s.mcp_error = "Could not $label MCP servers: ${fault.message}"
+            s.mcp_phase = .Failed
+            []
+        }
+        _ => {
+            let label = if pending.kind == .List { "load" } else { "reload" }
+            s.mcp_error = "Could not $label MCP servers: unexpected server response."
+            s.mcp_phase = .Failed
+            []
+        }
+    }
+}
+
+priv fn has_pending_for_server(s: State, server: str) -> bool {
+    for target in s.mcp_pending_updates {
+        if target.server == server && target.generation == s.mcp_request_generation {
+            return true
+        }
+    }
+    false
+}
+
+priv fn queued_has_same(s: State, server: str, field: McpField, value_enabled: bool, value_trust: anvil.contracts.McpTrust) -> bool {
+    for queued in s.mcp_queued_updates {
+        if queued.server == server && queued.field == field {
+            if field == .Enabled && queued.value_enabled == value_enabled {
+                return true
+            }
+            if field == .Trust && queued.value_trust == value_trust {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn upsert_queued(mut s: State, server: str, field: McpField, value_enabled: bool, value_trust: anvil.contracts.McpTrust, order: u64) {
+    for i in 0..s.mcp_queued_updates.len() {
+        if s.mcp_queued_updates[i].server == server && s.mcp_queued_updates[i].field == field {
+            s.mcp_queued_updates[i].value_enabled = value_enabled
+            s.mcp_queued_updates[i].value_trust = value_trust
+            s.mcp_queued_updates[i].order = order
+            return
+        }
+    }
+    s.mcp_queued_updates.push(McpQueuedUpdate {
+        server: server.clone()
+        field: field
+        value_enabled: value_enabled
+        value_trust: value_trust
+        order: order
+    })
+}
+
+priv fn dispatch_mcp_update(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    server: str,
+    field: McpField,
+    value_enabled: bool,
+    value_trust: anvil.contracts.McpTrust,
+    clear_error: bool,
+) -> Vec<anvil.contracts.Effect> {
+    let order = next_order(mut s)
+    let key = make_key(mut s, frame, "mcp_update", server)
+    let request = if field == .Enabled {
+        anvil.contracts.UpdateMcpServerRequest {
+            enabled: .Some(value_enabled)
+            trust: .None
+        }
+    } else {
+        anvil.contracts.UpdateMcpServerRequest {
+            enabled: .None
+            trust: .Some(value_trust)
+        }
+    }
+    let pending = McpPendingUpdate {
+        request_id: key.request_id
+        server: server.clone()
+        field: field
+        value_enabled: value_enabled
+        value_trust: value_trust
+        order: order
+        generation: s.mcp_request_generation
+        key: key.clone()
+    }
+    s.mcp_pending_updates.push(pending)
+    if clear_error {
+        remove_update_error(mut s, server)
+    }
+    let op = anvil.contracts.Operation.UpdateServer(request)
+    [dispatch_command(key, op)]
+}
+
+pub fn request_mcp_server_update(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    server: str,
+    request: anvil.contracts.UpdateMcpServerRequest,
+) -> Vec<anvil.contracts.Effect> {
+    if !s.mcp_open || mcp_load_in_flight(s) {
+        return []
+    }
+    let has_enabled = request.enabled.is_some()
+    let has_trust = request.trust.is_some()
+    if has_enabled == has_trust {
+        return []
+    }
+    let field = if has_enabled { McpField.Enabled } else { McpField.Trust }
+    let confirmed = match find_server(s, server) {
+        .Some(server_status) => server_status
+        .None => return []
+    }
+    let value_enabled = confirmed.enabled
+    let value_trust = confirmed.trust
+    let desired_matches = false
+    if field == .Enabled {
+        if request.enabled is .Some(v) {
+            let current_effective = mcp_server_effective_enabled(s, confirmed.clone())
+            if current_effective == v {
+                return []
+            }
+            value_enabled = v
+        } else {
+            return []
+        }
+    } else {
+        if request.trust is .Some(v) {
+            let current_effective = mcp_server_effective_trust(s, confirmed.clone())
+            if current_effective == v {
+                return []
+            }
+            value_trust = v
+        } else {
+            return []
+        }
+    }
+    if has_pending_for_server(s, server) {
+        if queued_has_same(s, server, field, value_enabled, value_trust) {
+            return []
+        }
+        let order = next_order(mut s)
+        upsert_queued(mut s, server, field, value_enabled, value_trust, order)
+        []
+    } else {
+        dispatch_mcp_update(mut s, frame, server, field, value_enabled, value_trust, true)
+    }
+}
+
+pub fn set_mcp_server_enabled(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    server: str,
+    enabled: bool,
+) -> Vec<anvil.contracts.Effect> {
+    let request = anvil.contracts.UpdateMcpServerRequest {
+        enabled: .Some(enabled)
+        trust: .None
+    }
+    request_mcp_server_update(mut s, frame, server, request)
+}
+
+pub fn set_mcp_server_trust(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    server: str,
+    trust: anvil.contracts.McpTrust,
+) -> Vec<anvil.contracts.Effect> {
+    let request = anvil.contracts.UpdateMcpServerRequest {
+        enabled: .None
+        trust: .Some(trust)
+    }
+    request_mcp_server_update(mut s, frame, server, request)
+}
+
+pub fn toggle_mcp_server_enabled(mut s: State, frame: anvil.contracts.FrameContext, server: str) -> Vec<anvil.contracts.Effect> {
+    let confirmed = match find_server(s, server) {
+        .Some(server_status) => server_status
+        .None => return []
+    }
+    // The explicit button action is derived from confirmed server state, so
+    // double activation while a disable/enable PATCH is pending deduplicates
+    // against the already-pending effective value instead of queueing a reversal.
+    set_mcp_server_enabled(mut s, frame, server, !confirmed.enabled)
+}
+
+priv fn merge_mcp_update_servers(
+    mut s: State,
+    target: McpPendingUpdate,
+    incoming: Vec<anvil.contracts.McpServerStatus>,
+) {
+    let order = target.order
+    let owned_incoming = incoming.clone()
+    if s.mcp_servers is .None {
+        s.mcp_servers = .Some(owned_incoming)
+        s.mcp_phase = .Ready
+        set_server_order(mut s, target.server, order)
+        return
+    }
+    let incoming_names: Vec<str> = []
+    let merged: Vec<anvil.contracts.McpServerStatus> = []
+    for entry in move owned_incoming {
+        let name = entry.name.clone()
+        incoming_names.push(name.clone())
+        let applied = server_order(s, name)
+        let keep_existing = if name == target.server {
+            applied > order
+        } else {
+            has_server_order(s, name)
+        }
+        if keep_existing {
+            match find_server(s, name) {
+                .Some(existing) => merged.push(existing)
+                .None => merged.push(entry)
+            }
+        } else {
+            merged.push(entry)
+        }
+    }
+    if s.mcp_servers is .Some(current) {
+        for existing in current {
+            if !incoming_names.contains(existing.name) && server_order(s, existing.name) > order {
+                merged.push(existing.clone())
+            }
+        }
+    }
+    s.mcp_servers = .Some(merged)
+    s.mcp_phase = .Ready
+    let watermark = server_order(s, target.server)
+    if order > watermark {
+        set_server_order(mut s, target.server, order)
+    }
+}
+
+priv fn take_next_queued(mut s: State, server: str) -> Option<McpQueuedUpdate> {
+    let have: bool = false
+    let best_index: u64 = 0u64
+    let best_order: u64 = 0u64
+    for i in 0..s.mcp_queued_updates.len() {
+        let queued = s.mcp_queued_updates[i].clone()
+        if queued.server == server {
+            if !have || queued.order < best_order {
+                have = true
+                best_index = i
+                best_order = queued.order
+            }
+        }
+    }
+    if !have {
+        return .None
+    }
+    let skip = best_index
+    let picked = s.mcp_queued_updates[skip].clone()
+    let out: Vec<McpQueuedUpdate> = []
+    for i in 0..s.mcp_queued_updates.len() {
+        if i != skip {
+            out.push(s.mcp_queued_updates[i].clone())
+        }
+    }
+    s.mcp_queued_updates = out
+    .Some(picked)
+}
+
+pub fn handle_mcp_update_reply(
+    mut s: State,
+    target: McpPendingUpdate,
+    reply: anvil.contracts.Reply,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.mcp_open || target.generation != s.mcp_request_generation {
+        return effects
+    }
+    match reply {
+        .Servers(response) => {
+            merge_mcp_update_servers(mut s, target, response.servers.clone())
+            remove_update_error(mut s, target.server)
+        }
+        .Failed(fault) => {
+            set_update_error(mut s, target.server, "Could not update MCP server ${target.server}: ${fault.message}")
+        }
+        _ => {
+            set_update_error(mut s, target.server, "Could not update MCP server ${target.server}: unexpected server response.")
+        }
+    }
+    match take_next_queued(mut s, target.server) {
+        .Some(next) => {
+            let dispatched = dispatch_mcp_update(mut s, frame, target.server, next.field, next.value_enabled, next.value_trust, false)
+            for e in move dispatched { effects.push(e) }
+        }
+        .None => {}
+    }
+    effects
+}
+
+pub fn mcp_update_request_summary(request: anvil.contracts.UpdateMcpServerRequest) -> str {
+    if request.enabled is .Some(value) {
+        return "enabled=$value"
+    }
+    if request.trust is .Some(trust) {
+        return match trust {
+            .Ask => "trust=ask"
+            .Auto => "trust=auto"
+        }
+    }
+    "empty"
+}

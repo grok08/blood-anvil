@@ -1,0 +1,550 @@
+namespace anvil.tests.services
+
+test "09.01 lists and reloads MCP servers on demand and retains views across failure" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp", ""), f)
+    let list_cmd = expect_command(open)
+    assert list_cmd.owner == .Services
+    assert list_cmd.key.operation == "mcp_list"
+    assert list_cmd.key.entity == "servers"
+    assert list_cmd.key.scope.server == "fixture"
+    assert list_cmd.key.scope.generation == 1u64
+    assert s.mcp_open
+    assert s.mcp_phase == .Loading
+    assert anvil.services.mcp_request_in_flight(s)
+
+    let listed = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([filesystem()])), f)
+    assert commands(listed).len() == 0u64
+    assert s.mcp_phase == .Ready
+    assert s.mcp_error == ""
+    assert anvil.services.mcp_summary_text(s) == "1 / 1 connected"
+
+    let reload = anvil.services.update(mut s, activate("mcp_reload", ""), f)
+    let reload_cmd = expect_command(reload)
+    assert reload_cmd.key.operation == "mcp_reload"
+    assert reload_cmd.key.request_id > list_cmd.key.request_id
+    assert s.mcp_phase == .Loading
+    assert s.mcp_servers is .Some(_)
+    assert anvil.services.mcp_loading_text(s) == "Refreshing MCP servers…"
+
+    let duplicate = anvil.services.update(mut s, activate("mcp_reload", ""), f)
+    assert commands(duplicate).len() == 0u64
+
+    let failed = anvil.services.receive(mut s, reply_for(reload_cmd, .Failed(fault(.Unavailable, "mcp manager unavailable"))), f)
+    assert commands(failed).len() == 0u64
+    assert s.mcp_phase == .Failed
+    assert s.mcp_error == "Could not reload MCP servers: mcp manager unavailable"
+    assert s.mcp_servers is .Some(_)
+    assert anvil.services.mcp_summary_text(s) == "1 / 1 connected"
+
+    let retry = anvil.services.update(mut s, activate("mcp_reload", ""), f)
+    let retry_cmd = expect_command(retry)
+    assert retry_cmd.key.operation == "mcp_reload"
+    let replacement = anvil.services.receive(
+        mut s,
+        reply_for(retry_cmd, servers_reply([remote_docs(.Auto)])),
+        f,
+    )
+    assert commands(replacement).len() == 0u64
+    assert s.mcp_phase == .Ready
+    assert s.mcp_error == ""
+    assert anvil.services.find_server(s, "remote-docs") is .Some(_)
+    assert anvil.services.find_server(s, "filesystem") is .None
+    assert anvil.services.mcp_summary_text(s) == "0 / 1 connected"
+}
+
+test "09.01 failed initial list shows error and reload recovers" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let failed = anvil.services.receive(mut s, reply_for(list_cmd, .Failed(fault(.Http, "mcp list failed"))), f)
+    assert commands(failed).len() == 0u64
+    assert s.mcp_phase == .Failed
+    assert s.mcp_error == "Could not load MCP servers: mcp list failed"
+    assert s.mcp_servers is .None
+    assert anvil.services.mcp_summary_text(s) == "Not loaded"
+    assert render_count(s, f) > 0u64
+
+    let reload = anvil.services.update(mut s, activate("mcp_reload", ""), f)
+    let reload_cmd = expect_command(reload)
+    assert reload_cmd.key.operation == "mcp_reload"
+    let _ = anvil.services.receive(mut s, reply_for(reload_cmd, servers_reply([filesystem()])), f)
+    assert s.mcp_phase == .Ready
+    assert s.mcp_error == ""
+    assert anvil.services.find_server(s, "filesystem") is .Some(_)
+}
+
+test "09.01 stale list and reload replies are ignored after close and reopen" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp", ""), f)
+    let first_cmd = expect_command(open)
+    let close = anvil.services.update(mut s, activate("mcp_close", ""), f)
+    assert s.mcp_open == false
+    assert s.mcp_phase == .Idle
+    assert cancel_keys(close).len() == 1u64
+    assert cancel_keys(close)[0].request_id == first_cmd.key.request_id
+    assert focus_keys(close).len() == 1u64
+    assert focus_keys(close)[0] == anvil.services.MCP_TRIGGER_KEY
+
+    let reopen = anvil.services.update(mut s, activate("open_mcp", ""), f)
+    let second_cmd = expect_command(reopen)
+    assert second_cmd.key.request_id > first_cmd.key.request_id
+    let stale = anvil.services.receive(
+        mut s,
+        reply_for(first_cmd, servers_reply([server_status("stale-server", .Stdio, true, true, .Ask, [], .None)])),
+        f,
+    )
+    assert commands(stale).len() == 0u64
+    assert s.mcp_phase == .Loading
+    assert s.mcp_error == ""
+    let fresh = anvil.services.receive(
+        mut s,
+        reply_for(second_cmd, servers_reply([remote_docs(.Auto)])),
+        f,
+    )
+    assert commands(fresh).len() == 0u64
+    assert s.mcp_phase == .Ready
+    assert anvil.services.find_server(s, "remote-docs") is .Some(_)
+    assert anvil.services.find_server(s, "stale-server") is .None
+
+    // Late reload error after close stays inert and never becomes chat/global error.
+    let reload = anvil.services.update(mut s, activate("mcp_reload", ""), f)
+    let reload_cmd = expect_command(reload)
+    let close2 = anvil.services.update(mut s, activate("mcp_close", ""), f)
+    assert s.mcp_phase == .Idle
+    assert cancel_keys(close2).len() == 1u64
+    let late = anvil.services.receive(
+        mut s,
+        reply_for(reload_cmd, .Failed(fault(.Unavailable, "late reload failure"))),
+        f,
+    )
+    assert commands(late).len() == 0u64
+    assert s.mcp_open == false
+    assert s.mcp_phase == .Idle
+    assert s.mcp_error == ""
+}
+
+test "09.01 status fields and empty state are represented without mutating" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp", ""), f)
+    assert commands(open).len() == 1u64
+    let cmd = expect_command(open)
+    match cmd.op {
+        .Servers => {}
+        _ => assert false
+    }
+    // Opening did not PATCH anything; the only request is GET servers.
+    let empty = anvil.services.receive(mut s, reply_for(cmd.clone(), servers_reply([])), f)
+    assert commands(empty).len() == 0u64
+    assert s.mcp_servers is .Some(_)
+    assert anvil.services.mcp_connected_count(s) == 0u64
+    assert anvil.services.mcp_summary_text(s) == "0 / 0 connected"
+
+    let states = [
+        server_status("filesystem", .Stdio, true, true, .Ask, ["read_file", "write_file"], .None)
+        server_status("remote-docs", .Http, true, false, .Auto, [], .None)
+        server_status("issue-tracker", .Http, true, false, .Ask, [], .Some("spawn failed: command not found"))
+        server_status("paused-shell", .Stdio, false, false, .Ask, [], .None)
+    ]
+    assert anvil.services.mcp_transport_label(states[0]) == "stdio"
+    assert anvil.services.mcp_transport_label(states[1]) == "http"
+    assert anvil.services.mcp_server_connection_label(states[0]) == "Connected"
+    assert anvil.services.mcp_server_connection_label(states[1]) == "Disconnected"
+    assert anvil.services.mcp_server_connection_label(states[2]) == "Error"
+    assert anvil.services.mcp_trust_label(states[0].trust) == "Trust: ask"
+    assert anvil.services.mcp_trust_label(states[1].trust) == "Trust: auto"
+    assert anvil.services.mcp_server_connection_label(states[3]) == "Disconnected"
+
+    // Render is pure: zero effects and deterministic node count.
+    let before = render_count(s, f)
+    let again = render_count(s, f)
+    assert before > 0u64
+    assert before == again
+}
+
+test "09.02 toggle and trust send single-field PATCH for encoded server names" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let encoded_name = "team docs/é?#%v1"
+    let target = server_status(encoded_name, .Http, true, false, .Ask, [], .None)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([target.clone()])), f)
+
+    let disable = anvil.services.update(mut s, activate("mcp_toggle_enabled", encoded_name), f)
+    let disable_cmd = expect_command(disable)
+    assert disable_cmd.key.entity == encoded_name
+    assert disable_cmd.key.operation == "mcp_update"
+    match disable_cmd.op {
+        .UpdateServer(req) => {
+            assert req.enabled == .Some(false)
+            assert req.trust == .None
+        }
+        _ => assert false
+    }
+    assert anvil.services.mcp_server_saving(s, encoded_name)
+    assert !anvil.services.mcp_server_effective_enabled(s, target.clone())
+    assert anvil.services.mcp_server_field_pending(s, encoded_name, .Enabled)
+    assert !anvil.services.mcp_server_field_pending(s, encoded_name, .Trust)
+
+    let disabled = server_status(encoded_name, .Http, false, false, .Ask, [], .None)
+    let applied = anvil.services.receive(mut s, reply_for(disable_cmd, servers_reply([disabled.clone()])), f)
+    assert commands(applied).len() == 0u64
+    assert !anvil.services.mcp_server_saving(s, encoded_name)
+    assert !anvil.services.mcp_server_effective_enabled(s, disabled.clone())
+    assert anvil.services.mcp_server_update_error(s, encoded_name) is .None
+
+    // Selecting the already-confirmed value is a no-op.
+    let noop = anvil.services.update(mut s, activate("mcp_trust_ask", encoded_name), f)
+    assert commands(noop).len() == 0u64
+
+    let auto = anvil.services.update(mut s, activate("mcp_trust_auto", encoded_name), f)
+    let auto_cmd = expect_command(auto)
+    assert auto_cmd.key.entity == encoded_name
+    match auto_cmd.op {
+        .UpdateServer(req) => {
+            assert req.enabled == .None
+            assert req.trust == .Some(.Auto)
+        }
+        _ => assert false
+    }
+    assert anvil.services.mcp_server_effective_trust(s, disabled.clone()) == .Auto
+
+    let auto_saved = server_status(encoded_name, .Http, false, false, .Auto, [], .None)
+    let _ = anvil.services.receive(mut s, reply_for(auto_cmd, servers_reply([auto_saved.clone()])), f)
+    assert anvil.services.mcp_server_effective_trust(s, auto_saved.clone()) == .Auto
+    assert anvil.services.mcp_server_update_error(s, encoded_name) is .None
+
+    let ask = anvil.services.update(mut s, activate("mcp_trust_ask", encoded_name), f)
+    let ask_cmd = expect_command(ask)
+    match ask_cmd.op {
+        .UpdateServer(req) => {
+            assert req.enabled == .None
+            assert req.trust == .Some(.Ask)
+        }
+        _ => assert false
+    }
+    let ask_saved = server_status(encoded_name, .Http, false, false, .Ask, [], .None)
+    let _ = anvil.services.receive(mut s, reply_for(ask_cmd, servers_reply([ask_saved])), f)
+    assert anvil.services.mcp_server_effective_trust(s, disabled) == .Ask
+}
+
+test "09.02 rejected update rolls back and reports scoped error" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([filesystem(), remote_docs(.Ask)])), f)
+
+    let disable = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    let cmd = expect_command(disable)
+    assert anvil.services.mcp_server_saving(s, "filesystem")
+    assert !anvil.services.mcp_server_effective_enabled(s, filesystem())
+
+    let failed = anvil.services.receive(mut s, reply_for(cmd, .Failed(fault(.Http, "server refused disable"))), f)
+    assert commands(failed).len() == 0u64
+    assert !anvil.services.mcp_server_saving(s, "filesystem")
+    assert anvil.services.mcp_server_effective_enabled(s, filesystem())
+    match anvil.services.mcp_server_update_error(s, "filesystem") {
+        .Some(message) => assert message == "Could not update MCP server filesystem: server refused disable"
+        .None => assert false
+    }
+    assert anvil.services.mcp_server_update_error(s, "remote-docs") is .None
+    assert s.mcp_phase == .Ready
+    assert render_count(s, f) > 0u64
+
+    // A later success clears only that server's error.
+    let retry = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    let retry_cmd = expect_command(retry)
+    let disabled = server_status("filesystem", .Stdio, false, false, .Ask, ["read_file", "write_file"], .None)
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(retry_cmd, servers_reply([disabled, remote_docs(.Ask)])),
+        f,
+    )
+    assert anvil.services.mcp_server_update_error(s, "filesystem") is .None
+}
+
+test "09.02 duplicate activation while pending deduplicates" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([filesystem()])), f)
+
+    let first = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    let cmd = expect_command(first)
+    let second = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    assert commands(second).len() == 0u64
+    let direct = anvil.services.set_mcp_server_enabled(mut s, f, "filesystem", false)
+    assert commands(direct).len() == 0u64
+    assert anvil.services.mcp_server_saving(s, "filesystem")
+
+    let disabled = server_status("filesystem", .Stdio, false, false, .Ask, ["read_file", "write_file"], .None)
+    let _ = anvil.services.receive(mut s, reply_for(cmd, servers_reply([disabled])), f)
+    assert !anvil.services.mcp_server_saving(s, "filesystem")
+}
+
+test "09.02 out-of-order replies preserve newer edit and apply own server change" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([filesystem(), remote_docs(.Ask)])), f)
+
+    let disable = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    let older_cmd = expect_command(disable)
+    let trust = anvil.services.update(mut s, activate("mcp_trust_auto", "remote-docs"), f)
+    let newer_cmd = expect_command(trust)
+    assert newer_cmd.key.request_id > older_cmd.key.request_id
+
+    // Newer remote-docs reply arrives first.
+    let _ = anvil.services.receive(
+        mut s,
+        reply_for(newer_cmd, servers_reply([filesystem(), remote_docs(.Auto)])),
+        f,
+    );
+    assert s.mcp_pending_updates.len() == 1u64
+    assert anvil.services.mcp_server_saving(s, "filesystem")
+
+    // Older filesystem reply carries stale remote-docs trust; it must not clobber Auto.
+    let disabled = server_status("filesystem", .Stdio, false, false, .Ask, ["read_file", "write_file"], .None)
+    let late = anvil.services.receive(
+        mut s,
+        reply_for(older_cmd, servers_reply([disabled, remote_docs(.Ask)])),
+        f,
+    )
+    assert commands(late).len() == 0u64
+    assert s.mcp_pending_updates.len() == 0u64
+    let confirmed_fs = anvil.services.find_server(s, "filesystem")
+    assert confirmed_fs is .Some(_)
+    if confirmed_fs is .Some(v) {
+        assert v.enabled == false
+        assert anvil.services.mcp_server_effective_enabled(s, v.clone()) == false
+    }
+    let confirmed_remote = anvil.services.find_server(s, "remote-docs")
+    assert confirmed_remote is .Some(_)
+    if confirmed_remote is .Some(v) { assert v.trust == .Auto }
+    assert s.mcp_update_errors.len() == 0u64
+}
+
+test "09.02 same-server edits queue latest intent and dispatch after reply" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([filesystem()])), f)
+
+    let disable = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    let first_cmd = expect_command(disable)
+    assert s.mcp_pending_updates.len() == 1u64
+
+    // Trust change while enable PATCH is in flight queues instead of dispatching.
+    let trust = anvil.services.update(mut s, activate("mcp_trust_auto", "filesystem"), f)
+    assert commands(trust).len() == 0u64
+    assert anvil.services.mcp_server_effective_trust(s, filesystem()) == .Auto
+    assert anvil.services.mcp_server_saving(s, "filesystem")
+    assert anvil.services.mcp_server_field_pending(s, "filesystem", .Trust)
+    assert s.mcp_queued_updates.len() == 1u64
+
+    let disabled_ask = server_status("filesystem", .Stdio, false, false, .Ask, ["read_file", "write_file"], .None)
+    let after_first = anvil.services.receive(mut s, reply_for(first_cmd, servers_reply([disabled_ask])), f)
+    let second_cmd = expect_command(after_first)
+    assert second_cmd.key.request_id > first_cmd.key.request_id
+    match second_cmd.op {
+        .UpdateServer(req) => {
+            assert req.enabled == .None
+            assert req.trust == .Some(.Auto)
+        }
+        _ => assert false
+    }
+    assert s.mcp_pending_updates.len() == 1u64
+    assert anvil.services.mcp_server_saving(s, "filesystem")
+
+    let disabled_auto = server_status("filesystem", .Stdio, false, false, .Auto, ["read_file", "write_file"], .None)
+    let done = anvil.services.receive(mut s, reply_for(second_cmd, servers_reply([disabled_auto.clone()])), f)
+    assert commands(done).len() == 0u64
+    assert !anvil.services.mcp_server_saving(s, "filesystem")
+    assert anvil.services.mcp_server_effective_enabled(s, disabled_auto.clone()) == false
+    assert anvil.services.mcp_server_effective_trust(s, disabled_auto) == .Auto
+    assert s.mcp_update_errors.len() == 0u64
+}
+
+test "09.02 same-field reedit while in flight delivers latest value" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([remote_docs(.Ask)])), f)
+
+    let auto = anvil.services.update(mut s, activate("mcp_trust_auto", "remote-docs"), f)
+    let first_cmd = expect_command(auto)
+    let ask = anvil.services.update(mut s, activate("mcp_trust_ask", "remote-docs"), f)
+    assert commands(ask).len() == 0u64
+    assert anvil.services.mcp_server_effective_trust(s, remote_docs(.Ask)) == .Ask
+
+    let after_first = anvil.services.receive(
+        mut s,
+        reply_for(first_cmd, servers_reply([remote_docs(.Auto)])),
+        f,
+    )
+    let second_cmd = expect_command(after_first)
+    match second_cmd.op {
+        .UpdateServer(req) => {
+            assert req.enabled == .None
+            assert req.trust == .Some(.Ask)
+        }
+        _ => assert false
+    }
+    let _ = anvil.services.receive(mut s, reply_for(second_cmd, servers_reply([remote_docs(.Ask)])), f)
+    let confirmed = anvil.services.find_server(s, "remote-docs")
+    assert confirmed is .Some(_)
+    if confirmed is .Some(v) { assert v.trust == .Ask }
+    assert s.mcp_update_errors.len() == 0u64
+}
+
+test "09.02 close discards pending update and reopen reads server truth" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([filesystem()])), f)
+
+    let disable = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    let update_cmd = expect_command(disable)
+    let closed = anvil.services.update(mut s, activate("mcp_close", ""), f)
+    assert !s.mcp_open
+    assert !anvil.services.mcp_server_saving(s, "filesystem")
+    assert s.mcp_pending_updates.len() == 0u64
+    assert s.mcp_queued_updates.len() == 0u64
+    assert s.mcp_update_errors.len() == 0u64
+    assert cancel_keys(closed).len() == 1u64
+    assert cancel_keys(closed)[0].request_id == update_cmd.key.request_id
+    assert focus_keys(closed)[0] == anvil.services.MCP_TRIGGER_KEY
+
+    let late = anvil.services.receive(
+        mut s,
+        reply_for(update_cmd, servers_reply([server_status("filesystem", .Stdio, false, false, .Ask, [], .None)])),
+        f,
+    )
+    assert commands(late).len() == 0u64
+    assert !s.mcp_open
+
+    let reopen = anvil.services.update(mut s, activate("open_mcp", ""), f)
+    let reopen_cmd = expect_command(reopen)
+    let _ = anvil.services.receive(mut s, reply_for(reopen_cmd, servers_reply([remote_docs(.Auto)])), f)
+    assert anvil.services.find_server(s, "remote-docs") is .Some(_)
+    assert anvil.services.find_server(s, "filesystem") is .None
+    assert render_count(s, f) > 0u64
+}
+
+test "09.02 reconnect clears pending update and reloads open dialog" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([filesystem()])), f)
+    let disable = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    let update_cmd = expect_command(disable)
+
+    let f2 = frame_gen(2u64, 0.0)
+    let reconnect = anvil.services.update(mut s, anvil.contracts.Intent.Tick(0.0), f2)
+    assert s.mcp_open
+    assert s.mcp_pending_updates.len() == 0u64
+    assert s.mcp_queued_updates.len() == 0u64
+    assert s.mcp_update_errors.len() == 0u64
+    let cancels = cancel_keys(reconnect)
+    assert cancels.len() == 1u64
+    assert cancels[0].request_id == update_cmd.key.request_id
+    let new_list = expect_command(reconnect)
+    assert new_list.key.operation == "mcp_list"
+    assert new_list.key.scope.generation == 2u64
+
+    // Late old-generation update reply is ignored.
+    let stale = anvil.services.receive(
+        mut s,
+        reply_for(update_cmd, servers_reply([server_status("filesystem", .Stdio, false, false, .Ask, [], .None)])),
+        f2,
+    )
+    assert commands(stale).len() == 0u64
+    let _ = anvil.services.receive(mut s, reply_for(new_list, servers_reply([remote_docs(.Auto)])), f2)
+    assert s.mcp_phase == .Ready
+    assert anvil.services.find_server(s, "remote-docs") is .Some(_)
+    assert anvil.services.find_server(s, "filesystem") is .None
+    assert s.mcp_update_errors.len() == 0u64
+}
+
+test "09.02 unrelated chat operation and approval reply leave MCP untouched" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_mcp_settings", ""), f)
+    let list_cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(list_cmd, servers_reply([filesystem()])), f)
+    let disable = anvil.services.update(mut s, activate("mcp_toggle_enabled", "filesystem"), f)
+    let update_cmd = expect_command(disable)
+    let request_id_before = update_cmd.key.request_id
+
+    // Chat-owned activation and replies are ignored by services.
+    let chat_intent = anvil.contracts.Intent.Activate {
+        owner: .Chat
+        control: "approve"
+        value: "apr_1"
+    }
+    let ignored_update = anvil.services.update(mut s, chat_intent, f)
+    assert commands(ignored_update).len() == 0u64
+    assert s.mcp_pending_updates.len() == 1u64
+    let approval_msg = anvil.contracts.BackendMsg {
+        key: anvil.contracts.RequestKey {
+            scope: f.scope.clone()
+            request_id: request_id_before + 100u64
+            operation: "approve"
+            entity: "apr_1"
+        }
+        owner: .Chat
+        reply: .Flag(true)
+    }
+    let ignored_receive = anvil.services.receive(mut s, approval_msg, f)
+    assert commands(ignored_receive).len() == 0u64
+    assert s.mcp_pending_updates.len() == 1u64
+    assert s.mcp_pending_updates[0].request_id == request_id_before
+}
+
+test "09.02 keys sanitize names and scenes are deterministic" {
+    assert anvil.services.mcp_server_key("filesystem") == "mcp-server-filesystem"
+    assert anvil.services.mcp_server_key("team docs/é?#%v1") == "mcp-server-team-docs-v1"
+    assert anvil.services.mcp_server_tool_key("filesystem", 1u64) == "mcp-server-filesystem-tool-1"
+    assert anvil.services.mcp_server_toggle_key("filesystem") == "mcp-server-filesystem-toggle"
+    assert anvil.services.mcp_server_trust_ask_key("filesystem") == "mcp-server-filesystem-trust-ask"
+    assert anvil.services.mcp_server_trust_auto_key("filesystem") == "mcp-server-filesystem-trust-auto"
+
+    let scene = anvil.services.scene_mcp()
+    assert scene.mcp_open
+    assert scene.mcp_phase == .Failed
+    assert scene.mcp_error == "Could not reload MCP servers: mcp manager unavailable"
+    assert anvil.services.mcp_connected_count(scene) == 1u64
+    assert anvil.services.mcp_summary_text(scene) == "1 / 4 connected"
+    let f = frame_at(0.0)
+    let count = render_count(scene, f)
+    assert count > 0u64
+    let again = anvil.services.scene_mcp()
+    assert render_count(again, f) == count
+
+    let settings_scene = anvil.services.scene_mcp_settings()
+    assert settings_scene.mcp_pending_updates.len() == 1u64
+    assert settings_scene.mcp_update_errors.len() == 1u64
+    let remote = anvil.services.find_server(settings_scene, "remote-docs")
+    assert remote is .Some(_)
+    if remote is .Some(v) {
+        assert anvil.services.mcp_server_effective_trust(settings_scene, v) == .Ask
+    }
+    assert anvil.services.mcp_server_saving(settings_scene, "remote-docs")
+    match anvil.services.mcp_server_update_error(settings_scene, "paused-shell") {
+        .Some(message) => assert message == "Could not update MCP server paused-shell: change rejected by server"
+        .None => assert false
+    }
+    assert render_count(settings_scene, f) > 0u64
+}

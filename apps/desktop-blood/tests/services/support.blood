@@ -1,0 +1,240 @@
+namespace anvil.tests.services
+
+pub fn frame_at(now: f64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope {
+            server: "fixture"
+            generation: 1
+            project_id: .Some("project-1")
+            thread_id: .Some("thread-services")
+        }
+        now_seconds: now
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+pub fn frame_gen(generation: u64, now: f64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope {
+            server: "fixture"
+            generation: generation
+            project_id: .Some("project-1")
+            thread_id: .Some("thread-services")
+        }
+        now_seconds: now
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+pub fn activate(control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: .Services
+        control: control.clone()
+        value: value.clone()
+    }
+}
+
+pub fn dummy_key() -> anvil.contracts.RequestKey {
+    anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope { server: "fixture", generation: 1 }
+        request_id: 0u64
+        operation: "noop"
+        entity: "noop"
+    }
+}
+
+pub fn dummy_command() -> anvil.contracts.Command {
+    anvil.contracts.Command {
+        key: dummy_key()
+        owner: .Services
+        op: .Health
+    }
+}
+
+pub fn commands(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Command> {
+    let out: Vec<anvil.contracts.Command> = []
+    for e in effects {
+        match e {
+            .Dispatch(cmd) => out.push(cmd.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn expect_command(effects: Vec<anvil.contracts.Effect>) -> anvil.contracts.Command {
+    let found = commands(effects)
+    if found.len() == 0u64 {
+        assert false
+        return dummy_command()
+    }
+    found[0].clone()
+}
+
+pub fn cancel_keys(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.RequestKey> {
+    let out: Vec<anvil.contracts.RequestKey> = []
+    for e in effects {
+        match e {
+            .Cancel(key) => out.push(key.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn focus_keys(effects: Vec<anvil.contracts.Effect>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in effects {
+        match e {
+            .Focus(key) => out.push(key.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn wake_times(effects: Vec<anvil.contracts.Effect>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for e in effects {
+        match e {
+            .WakeAt(at) => out.push(at)
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn route_intents(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Intent> {
+    let out: Vec<anvil.contracts.Intent> = []
+    for e in effects {
+        match e {
+            .Route(intent) => out.push(intent.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn reply_for(cmd: anvil.contracts.Command, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg {
+        key: cmd.key.clone()
+        owner: cmd.owner
+        reply: reply.clone()
+    }
+}
+
+pub fn server_status(
+    name: str,
+    transport: anvil.contracts.McpTransport,
+    enabled: bool,
+    connected: bool,
+    trust: anvil.contracts.McpTrust,
+    tools: Vec<str>,
+    error: Option<str>,
+) -> anvil.contracts.McpServerStatus {
+    anvil.contracts.McpServerStatus {
+        name: name.clone()
+        transport: transport
+        enabled: enabled
+        connected: connected
+        trust: trust
+        tool_count: tools.len()
+        tools: tools.clone()
+        error: error.clone()
+    }
+}
+
+pub fn filesystem() -> anvil.contracts.McpServerStatus {
+    server_status("filesystem", .Stdio, true, true, .Ask, ["read_file", "write_file"], .None)
+}
+
+pub fn remote_docs(trust: anvil.contracts.McpTrust) -> anvil.contracts.McpServerStatus {
+    server_status("remote-docs", .Http, true, false, trust, [], .None)
+}
+
+pub fn servers_reply(servers: Vec<anvil.contracts.McpServerStatus>) -> anvil.contracts.Reply {
+    anvil.contracts.Reply.Servers(anvil.contracts.ServersResponse { servers: servers.clone() })
+}
+
+pub fn fault(kind: anvil.contracts.FaultKind, message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: kind, message: message.clone() }
+}
+
+pub fn catalog(quota: Option<anvil.contracts.ProviderQuotaSummary>) -> anvil.contracts.ModelCatalog {
+    anvil.contracts.ModelCatalog {
+        default_model_id: "other/default"
+        models: []
+        skills: []
+        quota: quota.clone()
+    }
+}
+
+pub fn meter(
+    percent: f64,
+    status: anvil.contracts.MeterStatus,
+    resets_at: str,
+) -> anvil.contracts.ProviderUsageMeter {
+    anvil.contracts.ProviderUsageMeter {
+        status: status
+        percent: percent
+        resets_at: resets_at.clone()
+    }
+}
+
+pub fn quota_summary(
+    rolling: f64,
+    weekly: f64,
+    monthly: f64,
+    weekly_status: anvil.contracts.MeterStatus,
+) -> anvil.contracts.ProviderQuotaSummary {
+    anvil.contracts.ProviderQuotaSummary {
+        provider: "opencode-go"
+        rolling: meter(rolling, .Ok, "2026-12-18T20:00:00.000Z")
+        weekly: meter(weekly, weekly_status, "2026-12-21T09:30:00.000Z")
+        monthly: meter(monthly, .Ok, "2027-01-01T00:00:00.000Z")
+    }
+}
+
+pub fn auth_status(connected: bool, account: Option<str>) -> anvil.contracts.ProviderAuthStatus {
+    anvil.contracts.ProviderAuthStatus {
+        provider: "github-copilot"
+        connected: connected
+        account_label: account.clone()
+    }
+}
+
+pub fn providers_reply(providers: Vec<anvil.contracts.ProviderAuthStatus>) -> anvil.contracts.Reply {
+    anvil.contracts.Reply.Providers(anvil.contracts.ProvidersResponse { providers: providers.clone() })
+}
+
+pub fn flow_start(device_code: str, interval: u64, expires_in: u64) -> anvil.contracts.CopilotDeviceFlowStart {
+    anvil.contracts.CopilotDeviceFlowStart {
+        device_code: device_code.clone()
+        user_code: "ABCD-1234"
+        verification_uri: "https://github.com/login/device"
+        expires_in: expires_in
+        interval: interval
+    }
+}
+
+pub fn poll_reply(
+    status: anvil.contracts.CopilotDeviceFlowStatus,
+    account: Option<str>,
+) -> anvil.contracts.Reply {
+    anvil.contracts.Reply.DevicePoll(anvil.contracts.DevicePollResponse {
+        status: status
+        account_label: account.clone()
+    })
+}
+
+pub fn render_count(state: anvil.services.State, frame: anvil.contracts.FrameContext) -> u64 {
+    let v = ui.View.empty<anvil.contracts.Intent>(1024.0, 720.0)
+    anvil.services.view(state, frame, mut v)
+    let count = ui.View.node_count(v)
+    ui.View.finish_build(v)
+    count
+}

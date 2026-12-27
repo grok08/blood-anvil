@@ -1,0 +1,294 @@
+namespace anvil.services
+
+// Public lane surface required by API revision 2:
+//   initial, update, receive, view (view lives in view.blood).
+// Every operation below is deterministic and side-effect free; network work is
+// requested only through anvil.contracts.Effect values.
+
+pub fn initial() -> State {
+    State {}
+}
+
+pub fn append_effects(move a: Vec<anvil.contracts.Effect>, move b: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Effect> {
+    let out = a
+    for e in move b {
+        out.push(e)
+    }
+    out
+}
+
+pub fn make_key(mut s: State, frame: anvil.contracts.FrameContext, operation: str, entity: str) -> anvil.contracts.RequestKey {
+    let id = s.next_request_id
+    s.next_request_id = s.next_request_id + 1u64
+    anvil.contracts.RequestKey {
+        scope: frame.scope.clone()
+        request_id: id
+        operation: operation.clone()
+        entity: entity.clone()
+    }
+}
+
+pub fn dispatch_command(key: anvil.contracts.RequestKey, op: anvil.contracts.Operation) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.Dispatch(anvil.contracts.Command {
+        key: key.clone()
+        owner: .Services
+        op: op.clone()
+    })
+}
+
+pub fn cancel_effect(key: anvil.contracts.RequestKey) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.Cancel(key.clone())
+}
+
+pub fn wake_at_effect(at: f64) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.WakeAt(at)
+}
+
+pub fn focus_effect(key: str) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.Focus(key.clone())
+}
+
+pub fn route_activate_effect(owner: anvil.contracts.Feature, control: str, value: str) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.Route(anvil.contracts.Intent.Activate {
+        owner: owner
+        control: control.clone()
+        value: value.clone()
+    })
+}
+
+priv fn reset_for_scope(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+
+    // Cancel and retire all previous-generation work before reloading open docks.
+    if s.mcp_pending_load is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    for p in s.mcp_pending_updates {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    s.mcp_pending_load = .None
+    s.mcp_pending_updates = []
+    s.mcp_queued_updates = []
+    s.mcp_update_errors = []
+    s.mcp_server_orders = []
+    s.mcp_servers = .None
+    s.mcp_phase = .Idle
+    s.mcp_error = ""
+    s.mcp_request_generation = s.mcp_request_generation + 1u64
+
+    if s.copilot_pending_auth is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    if s.copilot_pending_start is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    if s.copilot_pending_poll is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    if s.copilot_pending_disconnect is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    s.copilot_pending_auth = .None
+    s.copilot_pending_start = .None
+    s.copilot_pending_poll = .None
+    s.copilot_pending_disconnect = .None
+    s.copilot_flow = .None
+    s.copilot_auth = .None
+    s.copilot_auth_phase = .Idle
+    s.copilot_error = ""
+    s.copilot_generation = s.copilot_generation + 1u64
+    s.copilot_auth_seq = s.copilot_auth_seq + 1u64
+
+    if s.quota_pending is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    s.quota_pending = .None
+    s.quota = .None
+    s.quota_phase = .Idle
+    s.quota_error = ""
+    s.quota_stale = false
+    s.quota_request_generation = s.quota_request_generation + 1u64
+
+    if s.mcp_open {
+        let load = dispatch_mcp_servers(mut s, frame, .List)
+        effects = append_effects(move effects, move load)
+    }
+    if s.copilot_open {
+        let auth = dispatch_copilot_auth(mut s, frame)
+        effects = append_effects(move effects, move auth)
+    }
+    if s.quota_open {
+        let quota = dispatch_quota_request(mut s, frame)
+        effects = append_effects(move effects, move quota)
+    }
+    effects
+}
+
+priv fn sync_scope(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if s.scope.server != frame.scope.server || s.scope.generation != frame.scope.generation {
+        s.scope = frame.scope.clone()
+        return reset_for_scope(mut s, frame)
+    }
+    s.scope = frame.scope.clone()
+    []
+}
+
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects = sync_scope(mut s, frame)
+    match intent {
+        .Tick(t) => {
+            let clock = process_copilot_clock(mut s, frame, t)
+            effects = append_effects(move effects, move clock)
+        }
+        .Activate { owner, control, value } => {
+            let now = frame.now_seconds
+            let clock = process_copilot_clock(mut s, frame, now)
+            effects = append_effects(move effects, move clock)
+            if owner == .Services {
+                let acted = handle_control(mut s, frame, control.clone(), value.clone())
+                effects = append_effects(move effects, move acted)
+            }
+        }
+        _ => {
+            let clock = process_copilot_clock(mut s, frame, frame.now_seconds)
+            effects = append_effects(move effects, move clock)
+        }
+    }
+    effects
+}
+
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects = sync_scope(mut s, frame)
+    let clock = process_copilot_clock(mut s, frame, frame.now_seconds)
+    effects = append_effects(move effects, move clock)
+    if msg.owner != .Services {
+        return effects
+    }
+    if msg.key.scope.server != s.scope.server || msg.key.scope.generation != s.scope.generation {
+        return effects
+    }
+    let key = msg.key.clone()
+    let handled = route_reply(mut s, key, msg.reply.clone(), frame)
+    append_effects(move effects, move handled)
+}
+
+priv fn handle_control(mut s: State, frame: anvil.contracts.FrameContext, control: str, value: str) -> Vec<anvil.contracts.Effect> {
+    if control == OPEN_MCP_CONTROL || control == OPEN_MCP_SETTINGS_CONTROL {
+        return open_mcp_dialog(mut s, frame)
+    }
+    if control == MCP_CLOSE_CONTROL {
+        return close_mcp_dialog(mut s, frame)
+    }
+    if control == MCP_RELOAD_CONTROL {
+        return reload_mcp_servers(mut s, frame)
+    }
+    if control == MCP_TOGGLE_ENABLED_CONTROL {
+        return toggle_mcp_server_enabled(mut s, frame, value)
+    }
+    if control == MCP_TRUST_ASK_CONTROL {
+        return set_mcp_server_trust(mut s, frame, value, .Ask)
+    }
+    if control == MCP_TRUST_AUTO_CONTROL {
+        return set_mcp_server_trust(mut s, frame, value, .Auto)
+    }
+    if control == OPEN_COPILOT_CONTROL {
+        return open_copilot_dialog(mut s, frame)
+    }
+    if control == COPILOT_CLOSE_CONTROL {
+        return close_copilot_dialog(mut s, frame)
+    }
+    if control == COPILOT_RETRY_CONTROL {
+        return retry_copilot_auth(mut s, frame)
+    }
+    if control == COPILOT_START_CONTROL {
+        return start_copilot_flow(mut s, frame)
+    }
+    if control == COPILOT_DISCONNECT_CONTROL {
+        return disconnect_copilot(mut s, frame)
+    }
+    if control == COPILOT_OPEN_GITHUB_CONTROL {
+        return open_copilot_github(mut s)
+    }
+    if control == OPEN_SETTINGS_CONTROL || control == OPEN_QUOTA_CONTROL {
+        return open_quota_dialog(mut s, frame)
+    }
+    if control == QUOTA_CLOSE_CONTROL {
+        return close_quota_dialog(mut s, frame)
+    }
+    if control == QUOTA_REFRESH_CONTROL {
+        return refresh_quota(mut s, frame)
+    }
+    []
+}
+
+priv fn route_reply(
+    mut s: State,
+    key: anvil.contracts.RequestKey,
+    reply: anvil.contracts.Reply,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    let rid = key.request_id
+
+    if s.mcp_pending_load is .Some(p) {
+        if p.request_id == rid {
+            match take_mcp_pending_load(mut s) {
+                .Some(pending) => return handle_mcp_load_reply(mut s, pending, reply, frame)
+                .None => {}
+            }
+        }
+    }
+    let update_index = find_pending_update_index(s, rid)
+    if update_index is .Some(index) {
+        let target = s.mcp_pending_updates[index].clone()
+        s.mcp_pending_updates = remove_pending_update(move s.mcp_pending_updates, index)
+        return handle_mcp_update_reply(mut s, target, reply, frame)
+    }
+    if s.copilot_pending_auth is .Some(p) {
+        if p.request_id == rid {
+            let pending = s.copilot_pending_auth.clone()
+            s.copilot_pending_auth = .None
+            if pending is .Some(target) {
+                return handle_copilot_auth_reply(mut s, target, reply, frame)
+            }
+        }
+    }
+    if s.copilot_pending_start is .Some(p) {
+        if p.request_id == rid {
+            let pending = s.copilot_pending_start.clone()
+            s.copilot_pending_start = .None
+            if pending is .Some(target) {
+                return handle_copilot_start_reply(mut s, target, reply, frame)
+            }
+        }
+    }
+    if s.copilot_pending_poll is .Some(p) {
+        if p.request_id == rid {
+            let pending = s.copilot_pending_poll.clone()
+            s.copilot_pending_poll = .None
+            if pending is .Some(target) {
+                return handle_copilot_poll_reply(mut s, target, reply, frame)
+            }
+        }
+    }
+    if s.copilot_pending_disconnect is .Some(p) {
+        if p.request_id == rid {
+            let pending = s.copilot_pending_disconnect.clone()
+            s.copilot_pending_disconnect = .None
+            if pending is .Some(target) {
+                return handle_copilot_disconnect_reply(mut s, target, reply, frame)
+            }
+        }
+    }
+    if s.quota_pending is .Some(p) {
+        if p.request_id == rid {
+            let pending = s.quota_pending.clone()
+            s.quota_pending = .None
+            if pending is .Some(target) {
+                return handle_quota_reply(mut s, target, reply, frame)
+            }
+        }
+    }
+    // Replies for discarded/closed/old-generation requests are consumed and ignored.
+    []
+}
+

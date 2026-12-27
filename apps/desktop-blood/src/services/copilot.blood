@@ -1,0 +1,592 @@
+namespace anvil.services
+
+// 09.03 GitHub Copilot connection and device flow. Device codes are credentials:
+// they live only in the active CopilotFlow, are never rendered, logged or
+// persisted, and are redacted from poll failures before reaching user text.
+
+pub fn redact_copilot_secret(detail: str, secret: str) -> str {
+    if secret.len() == 0u64 {
+        return detail.clone()
+    }
+    detail.replace(secret, "[redacted]")
+}
+
+pub fn copilot_connected(s: State) -> bool {
+    match s.copilot_auth {
+        .Some(auth) => auth.connected
+        .None => false
+    }
+}
+
+pub fn copilot_account_label(s: State) -> Option<str> {
+    match s.copilot_auth {
+        .Some(auth) => match auth.account_label {
+            .Some(label) => .Some(label.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn copilot_provider_error(s: State) -> Option<str> {
+    match s.copilot_auth {
+        .Some(auth) => match auth.error {
+            .Some(message) => if !message.trim().is_empty() { .Some(message.clone()) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn copilot_auth_loading(s: State) -> bool {
+    if !s.copilot_open {
+        return false
+    }
+    match s.copilot_pending_auth {
+        .Some(p) => p.generation == s.copilot_generation && p.seq == s.copilot_auth_seq
+        .None => false
+    }
+}
+
+pub fn copilot_start_in_flight(s: State) -> bool {
+    if !s.copilot_open {
+        return false
+    }
+    match s.copilot_pending_start {
+        .Some(p) => p.generation == s.copilot_generation
+        .None => false
+    }
+}
+
+pub fn copilot_disconnect_in_flight(s: State) -> bool {
+    if !s.copilot_open {
+        return false
+    }
+    match s.copilot_pending_disconnect {
+        .Some(p) => p.generation == s.copilot_generation
+        .None => false
+    }
+}
+
+pub fn copilot_poll_in_flight(s: State) -> bool {
+    if !s.copilot_open {
+        return false
+    }
+    match s.copilot_pending_poll {
+        .Some(p) => match s.copilot_flow {
+            .Some(flow) => p.generation == s.copilot_generation && p.flow_id == flow.id
+            .None => false
+        }
+        .None => false
+    }
+}
+
+pub fn copilot_state_text(s: State) -> str {
+    if s.copilot_auth is .None && s.copilot_auth_phase == .Loading {
+        return "Checking connection…"
+    }
+    if copilot_connected(s) {
+        return "Connected"
+    }
+    if s.copilot_flow is .Some(_) {
+        return "Not connected — device flow in progress"
+    }
+    if s.copilot_auth is .Some(_) {
+        return "Not connected"
+    }
+    "Connection status unavailable"
+}
+
+pub fn copilot_poll_status_text(s: State) -> str {
+    if copilot_poll_in_flight(s) {
+        return "Checking authorization with GitHub…"
+    }
+    match s.copilot_flow {
+        .Some(flow) => match flow.last_status {
+            .Some(status) => match status {
+                .SlowDown => "GitHub asked to slow down. The next check will wait longer."
+                _ => "Waiting for GitHub authorization…"
+            }
+            .None => "Waiting for GitHub authorization…"
+        }
+        .None => "Waiting for GitHub authorization…"
+    }
+}
+
+pub fn valid_external_url(url: str) -> bool {
+    let value = url.trim()
+    if value.len() == 0u64 {
+        return false
+    }
+    let http_ok = value.starts_with("https://") && value.len() > 8u64
+    let plain_ok = value.starts_with("http://") && value.len() > 7u64
+    if !http_ok && !plain_ok {
+        return false
+    }
+    for cp in value.chars() {
+        if cp <= 32u32 || cp == 127u32 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn copilot_next_deadline(s: State) -> Option<f64> {
+    if !s.copilot_open {
+        return .None
+    }
+    let flow = match s.copilot_flow {
+        .Some(value) => value
+        .None => return .None
+    }
+    let deadline: Option<f64> = if std.f64.is_finite(flow.expires_at) { .Some(flow.expires_at) } else { .None }
+    if copilot_poll_in_flight(s) {
+        return deadline
+    }
+    if flow.next_poll_at is .Some(next) {
+        if std.f64.is_finite(next) {
+            match deadline {
+                .Some(current) => if next < current { return .Some(next) }
+                .None => return .Some(next)
+            }
+        }
+    }
+    deadline
+}
+
+priv fn copilot_wake_effect(s: State) -> Vec<anvil.contracts.Effect> {
+    match copilot_next_deadline(s) {
+        .Some(deadline) => [wake_at_effect(deadline)]
+        .None => []
+    }
+}
+
+pub fn dispatch_copilot_auth(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.copilot_open {
+        return effects
+    }
+    if s.copilot_pending_auth is .Some(old) {
+        effects.push(cancel_effect(old.key.clone()))
+    }
+    s.copilot_auth_seq = s.copilot_auth_seq + 1u64
+    let seq = s.copilot_auth_seq
+    let generation = s.copilot_generation
+    s.copilot_auth_phase = .Loading
+    let key = make_key(mut s, frame, "providers_auth", "github-copilot")
+    s.copilot_pending_auth = .Some(CopilotPendingAuth {
+        request_id: key.request_id
+        generation: generation
+        seq: seq
+        key: key.clone()
+    })
+    effects.push(dispatch_command(key, anvil.contracts.Operation.Providers))
+    effects
+}
+
+pub fn dismiss_copilot_internal(mut s: State) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.copilot_open {
+        return effects
+    }
+    s.copilot_open = false
+    s.copilot_generation = s.copilot_generation + 1u64
+    s.copilot_auth_seq = s.copilot_auth_seq + 1u64
+    if s.copilot_pending_auth is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    if s.copilot_pending_start is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    if s.copilot_pending_poll is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    if s.copilot_pending_disconnect is .Some(p) {
+        effects.push(cancel_effect(p.key.clone()))
+    }
+    s.copilot_pending_auth = .None
+    s.copilot_pending_start = .None
+    s.copilot_pending_poll = .None
+    s.copilot_pending_disconnect = .None
+    s.copilot_flow = .None
+    s.copilot_auth = .None
+    s.copilot_auth_phase = .Idle
+    s.copilot_error = ""
+    effects
+}
+
+pub fn open_copilot_dialog(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if s.mcp_open {
+        let closed = dismiss_mcp_internal(mut s)
+        for e in move closed { effects.push(e) }
+    }
+    if s.quota_open {
+        let closed = dismiss_quota_internal(mut s)
+        for e in move closed { effects.push(e) }
+    }
+    if !s.copilot_open {
+        if s.copilot_pending_auth is .Some(p) { effects.push(cancel_effect(p.key.clone())) }
+        if s.copilot_pending_start is .Some(p) { effects.push(cancel_effect(p.key.clone())) }
+        if s.copilot_pending_poll is .Some(p) { effects.push(cancel_effect(p.key.clone())) }
+        if s.copilot_pending_disconnect is .Some(p) { effects.push(cancel_effect(p.key.clone())) }
+        s.copilot_pending_auth = .None
+        s.copilot_pending_start = .None
+        s.copilot_pending_poll = .None
+        s.copilot_pending_disconnect = .None
+        s.copilot_flow = .None
+        s.copilot_auth = .None
+        s.copilot_auth_phase = .Idle
+        s.copilot_error = ""
+        s.copilot_generation = s.copilot_generation + 1u64
+    }
+    s.copilot_open = true
+    let auth = dispatch_copilot_auth(mut s, frame)
+    for e in move auth { effects.push(e) }
+    effects
+}
+
+pub fn close_copilot_dialog(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let _ = frame
+    let was_open = s.copilot_open
+    let effects = dismiss_copilot_internal(mut s)
+    if was_open {
+        effects.push(focus_effect(COPILOT_TRIGGER_KEY))
+    }
+    effects
+}
+
+pub fn retry_copilot_auth(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if !s.copilot_open || copilot_auth_loading(s) {
+        return []
+    }
+    s.copilot_error = ""
+    dispatch_copilot_auth(mut s, frame)
+}
+
+pub fn start_copilot_flow(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if !s.copilot_open || s.copilot_flow is .Some(_) || copilot_start_in_flight(s) || copilot_disconnect_in_flight(s) || s.copilot_auth_phase == .Loading {
+        return []
+    }
+    let connected = match s.copilot_auth {
+        .Some(auth) => auth.connected
+        .None => return []
+    }
+    if connected {
+        return []
+    }
+    let generation = s.copilot_generation
+    s.copilot_error = ""
+    let key = make_key(mut s, frame, "copilot_start", "github-copilot")
+    s.copilot_pending_start = .Some(CopilotPendingStart {
+        request_id: key.request_id
+        generation: generation
+        key: key.clone()
+    })
+    [dispatch_command(key, anvil.contracts.Operation.DeviceStart)]
+}
+
+pub fn disconnect_copilot(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if !s.copilot_open || s.copilot_flow is .Some(_) || copilot_start_in_flight(s) || copilot_disconnect_in_flight(s) {
+        return []
+    }
+    let connected = match s.copilot_auth {
+        .Some(auth) => auth.connected
+        .None => return []
+    }
+    if !connected {
+        return []
+    }
+    let generation = s.copilot_generation
+    s.copilot_error = ""
+    let key = make_key(mut s, frame, "copilot_disconnect", "github-copilot")
+    s.copilot_pending_disconnect = .Some(CopilotPendingDisconnect {
+        request_id: key.request_id
+        generation: generation
+        key: key.clone()
+    })
+    [dispatch_command(key, anvil.contracts.Operation.Disconnect)]
+}
+
+pub fn open_copilot_github(mut s: State) -> Vec<anvil.contracts.Effect> {
+    if !s.copilot_open {
+        return []
+    }
+    match s.copilot_flow {
+        .Some(flow) => {
+            if valid_external_url(flow.verification_uri) {
+                return [route_activate_effect(.Host, OPEN_URL_CONTROL, flow.verification_uri.clone())]
+            }
+            []
+        }
+        .None => []
+    }
+}
+
+pub fn handle_copilot_auth_reply(
+    mut s: State,
+    pending: CopilotPendingAuth,
+    reply: anvil.contracts.Reply,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    let _ = frame
+    if !s.copilot_open || pending.generation != s.copilot_generation || pending.seq != s.copilot_auth_seq {
+        return []
+    }
+    let previous_connected = copilot_connected(s)
+    match reply {
+        .Providers(response) => {
+            let found: Option<anvil.contracts.ProviderAuthStatus> = .None
+            for status in response.providers {
+                if status.provider == "github-copilot" {
+                    found = .Some(status.clone())
+                }
+            }
+            match found {
+                .Some(status) => {
+                    if previous_connected != status.connected {
+                        let _ = note_provider_change(mut s)
+                    }
+                    s.copilot_auth = .Some(status.clone())
+                    s.copilot_auth_phase = .Ready
+                    s.copilot_error = ""
+                    []
+                }
+                .None => {
+                    s.copilot_auth_phase = .Failed
+                    s.copilot_error = "Could not load GitHub Copilot status: Server did not report GitHub Copilot auth status."
+                    []
+                }
+            }
+        }
+        .Failed(fault) => {
+            s.copilot_auth_phase = .Failed
+            s.copilot_error = "Could not load GitHub Copilot status: ${fault.message}"
+            []
+        }
+        _ => {
+            s.copilot_auth_phase = .Failed
+            s.copilot_error = "Could not load GitHub Copilot status: unexpected server response."
+            []
+        }
+    }
+}
+
+pub fn handle_copilot_start_reply(
+    mut s: State,
+    pending: CopilotPendingStart,
+    reply: anvil.contracts.Reply,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    if !s.copilot_open || pending.generation != s.copilot_generation || s.copilot_flow is .Some(_) {
+        return []
+    }
+    match reply {
+        .DeviceStart(start) => {
+            let now = frame.now_seconds
+            s.copilot_flow_seq = s.copilot_flow_seq + 1u64
+            let interval_secs = start.interval.to_f64()
+            let expires_at = now + start.expires_in.to_f64()
+            s.copilot_flow = .Some(CopilotFlow {
+                id: s.copilot_flow_seq
+                device_code: start.device_code.clone()
+                user_code: start.user_code.clone()
+                verification_uri: start.verification_uri.clone()
+                interval_secs: interval_secs
+                expires_at: expires_at
+                next_poll_at: .Some(now + interval_secs)
+                last_status: .Some(.Pending)
+            })
+            s.copilot_error = ""
+            copilot_wake_effect(s)
+        }
+        .Failed(fault) => {
+            s.copilot_error = "Could not start GitHub Copilot device flow: ${fault.message}"
+            []
+        }
+        _ => {
+            s.copilot_error = "Could not start GitHub Copilot device flow: unexpected server response."
+            []
+        }
+    }
+}
+
+pub fn handle_copilot_poll_reply(
+    mut s: State,
+    pending: CopilotPendingPoll,
+    reply: anvil.contracts.Reply,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    if !s.copilot_open || pending.generation != s.copilot_generation {
+        return []
+    }
+    let flow = match s.copilot_flow {
+        .Some(value) => value.clone()
+        .None => return []
+    }
+    if flow.id != pending.flow_id {
+        return []
+    }
+    let secret = flow.device_code.clone()
+    let now = frame.now_seconds
+    match reply {
+        .DevicePoll(response) => {
+            let account_label = response.account_label.clone()
+            match response.status {
+                .Pending => {
+                    let updated = flow.clone()
+                    updated.last_status = .Some(.Pending)
+                    updated.next_poll_at = .Some(now + updated.interval_secs)
+                    s.copilot_flow = .Some(updated)
+                    copilot_wake_effect(s)
+                }
+                .SlowDown => {
+                    let updated = flow.clone()
+                    updated.interval_secs = updated.interval_secs + 5.0
+                    updated.last_status = .Some(.SlowDown)
+                    updated.next_poll_at = .Some(now + updated.interval_secs)
+                    s.copilot_flow = .Some(updated)
+                    copilot_wake_effect(s)
+                }
+                .Authorized => {
+                    s.copilot_flow = .None
+                    s.copilot_pending_poll = .None
+                    s.copilot_auth = .Some(anvil.contracts.ProviderAuthStatus {
+                        provider: "github-copilot"
+                        connected: true
+                        account_label: account_label
+                        expires_at: .None
+                        error: .None
+                    })
+                    s.copilot_auth_phase = .Ready
+                    s.copilot_error = ""
+                    let _ = note_provider_change(mut s)
+                    let effects = dispatch_copilot_auth(mut s, frame)
+                    effects.push(route_activate_effect(.Shell, REFRESH_CATALOG_CONTROL, "copilot_authorized"))
+                    effects
+                }
+                .Denied => {
+                    s.copilot_flow = .None
+                    s.copilot_pending_poll = .None
+                    s.copilot_error = "GitHub denied the authorization."
+                    []
+                }
+                .Expired => {
+                    s.copilot_flow = .None
+                    s.copilot_pending_poll = .None
+                    s.copilot_error = "The device code expired. Request a new code."
+                    []
+                }
+            }
+        }
+        .Failed(fault) => {
+            s.copilot_flow = .None
+            s.copilot_pending_poll = .None
+            let detail = redact_copilot_secret(fault.message, secret)
+            s.copilot_error = "Could not check GitHub authorization: ${detail}"
+            []
+        }
+        _ => {
+            s.copilot_flow = .None
+            s.copilot_pending_poll = .None
+            s.copilot_error = "Could not check GitHub authorization: unexpected server response."
+            []
+        }
+    }
+}
+
+pub fn handle_copilot_disconnect_reply(
+    mut s: State,
+    pending: CopilotPendingDisconnect,
+    reply: anvil.contracts.Reply,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    if !s.copilot_open || pending.generation != s.copilot_generation {
+        return []
+    }
+    match reply {
+        .Flag(confirmed) => {
+            if confirmed {
+                let updated_auth: anvil.contracts.ProviderAuthStatus = match s.copilot_auth {
+                    .Some(auth) => {
+                        let updated = auth.clone()
+                        updated.connected = false
+                        updated.account_label = .None
+                        updated.expires_at = .None
+                        updated.error = .None
+                        updated
+                    }
+                    .None => anvil.contracts.ProviderAuthStatus {
+                        provider: "github-copilot"
+                        connected: false
+                    }
+                }
+                s.copilot_auth = .Some(updated_auth)
+                s.copilot_auth_phase = .Ready
+                s.copilot_error = ""
+                let _ = note_provider_change(mut s)
+                let effects = dispatch_copilot_auth(mut s, frame)
+                effects.push(route_activate_effect(.Shell, REFRESH_CATALOG_CONTROL, "copilot_disconnected"))
+                effects
+            } else {
+                s.copilot_error = "Could not disconnect GitHub Copilot: server did not confirm disconnect."
+                []
+            }
+        }
+        .Failed(fault) => {
+            s.copilot_error = "Could not disconnect GitHub Copilot: ${fault.message}"
+            []
+        }
+        _ => {
+            s.copilot_error = "Could not disconnect GitHub Copilot: unexpected server response."
+            []
+        }
+    }
+}
+
+pub fn process_copilot_clock(mut s: State, frame: anvil.contracts.FrameContext, now: f64) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.copilot_open {
+        return effects
+    }
+    let flow = match s.copilot_flow {
+        .Some(value) => value.clone()
+        .None => return effects
+    }
+    if now >= flow.expires_at {
+        if s.copilot_pending_poll is .Some(p) {
+            effects.push(cancel_effect(p.key.clone()))
+        }
+        s.copilot_pending_poll = .None
+        s.copilot_flow = .None
+        s.copilot_error = "The device code expired — request a new code."
+        return effects
+    }
+    if copilot_poll_in_flight(s) {
+        return effects
+    }
+    match flow.next_poll_at {
+        .Some(due) => {
+            if now < due {
+                return effects
+            }
+        }
+        .None => return effects
+    }
+    let key = make_key(mut s, frame, "copilot_poll", "github-copilot")
+    let request = anvil.contracts.DevicePollRequest { device_code: flow.device_code.clone() }
+    let updated = flow.clone()
+    updated.next_poll_at = .None
+    s.copilot_flow = .Some(updated)
+    s.copilot_pending_poll = .Some(CopilotPendingPoll {
+        request_id: key.request_id
+        generation: s.copilot_generation
+        flow_id: flow.id
+        key: key.clone()
+    })
+    effects.push(dispatch_command(key, anvil.contracts.Operation.DevicePoll(request)))
+    if std.f64.is_finite(flow.expires_at) {
+        effects.push(wake_at_effect(flow.expires_at))
+    }
+    effects
+}

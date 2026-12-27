@@ -1,0 +1,319 @@
+namespace anvil.tests.services
+
+test "09.04 opening usage requests quota once and null quota is unavailable" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_settings", ""), f)
+    let cmd = expect_command(open)
+    assert cmd.owner == .Services
+    assert cmd.key.operation == "models"
+    assert cmd.key.entity == "quota"
+    match cmd.op {
+        .Models => {}
+        _ => assert false
+    }
+    assert s.quota_open
+    assert s.quota_phase == .Loading
+    assert anvil.services.quota_request_in_flight(s)
+    assert anvil.services.quota_status_text(s) == "Loading provider usage…"
+    assert render_count(s, f) > 0u64
+
+    // Opening again while open does not duplicate the request.
+    let duplicate_open = anvil.services.update(mut s, activate("open_settings", ""), f)
+    assert commands(duplicate_open).len() == 0u64
+
+    let null_reply = anvil.services.receive(mut s, reply_for(cmd, .Models(catalog(.None))), f)
+    assert commands(null_reply).len() == 0u64
+    assert wake_times(null_reply).len() == 0u64
+    assert s.quota_phase == .Ready
+    assert s.quota is .None
+    assert anvil.services.quota_status_text(s) == "Provider usage is unavailable."
+    assert anvil.services.quota_unavailable_copy(s) == "The server did not report provider usage for this catalog. No usage meters are shown."
+    assert render_count(s, f) > 0u64
+
+    // No idle polling: ticks after ready produce no effects or wakes.
+    let idle_tick = anvil.services.update(mut s, anvil.contracts.Intent.Tick(900.0), frame_at(900.0))
+    assert commands(idle_tick).len() == 0u64
+    assert wake_times(idle_tick).len() == 0u64
+
+    let closed = anvil.services.update(mut s, activate("quota_close", ""), f)
+    assert !s.quota_open
+    assert s.quota is .None
+    assert s.quota_phase == .Idle
+    assert s.quota_stale == false
+    assert focus_keys(closed)[0] == anvil.services.SETTINGS_TRIGGER_KEY
+    let reopen = anvil.services.update(mut s, activate("open_quota", ""), f)
+    let reopen_cmd = expect_command(reopen)
+    assert reopen_cmd.key.request_id > cmd.key.request_id
+    assert reopen_cmd.key.entity == "quota"
+}
+
+test "09.04 usage values render clamped numeric and non-color limit indications" {
+    assert anvil.services.percent_display(-25.0) == 0u64
+    assert anvil.services.percent_display(0.0) == 0u64
+    assert anvil.services.percent_display(250.0) == 100u64
+    assert anvil.services.percent_display(99.6) == 100u64
+    assert anvil.services.percent_display(92.5) == 93u64
+    assert anvil.services.percent_display(42.5) == 43u64
+    assert anvil.services.percent_display(84.4) == 84u64
+    assert anvil.services.clamped_quota_percent(-25.0) == 0.0
+    assert anvil.services.clamped_quota_percent(250.0) == 100.0
+    assert anvil.services.quota_limit_label(99.6) == .Some("Limit reached")
+    assert anvil.services.quota_limit_label(100.0) == .Some("Limit reached")
+    assert anvil.services.quota_limit_label(85.0) == .Some("Near limit")
+    assert anvil.services.quota_limit_label(84.4) == .None
+
+    let zero = meter(0.0, .Ok, "2026-12-18T20:00:00.000Z")
+    let full = meter(100.0, .RateLimited, "2026-12-21T09:30:00.000Z")
+    let near = meter(92.5, .Ok, "2027-01-01T00:00:00.000Z")
+    assert anvil.services.quota_meter_percent_text(zero) == "0% used"
+    assert anvil.services.quota_meter_percent_text(full) == "100% used"
+    assert anvil.services.quota_meter_percent_text(near) == "93% used"
+    assert anvil.services.quota_meter_status_text(zero) == "Within allowance"
+    assert anvil.services.quota_meter_status_text(full) == "Rate limited"
+    assert anvil.services.quota_meter_is_rate_limited(full)
+    assert !anvil.services.quota_meter_is_rate_limited(zero)
+    let accessible = anvil.services.quota_meter_accessible_label("Weekly", full)
+    assert accessible.contains("Weekly usage meter")
+    assert accessible.contains("100% used")
+    assert accessible.contains("Rate limited")
+    assert accessible.contains("Limit reached")
+    assert accessible.contains("Resets 2026-12-21 09:30 UTC")
+    let near_label = anvil.services.quota_meter_accessible_label("Monthly", near)
+    assert near_label.contains("Near limit")
+    assert near_label.contains("93% used")
+    assert anvil.services.quota_meter_fill_width(0.0) == 0.0
+    assert anvil.services.quota_meter_fill_width(50.0) == 110.0
+    assert anvil.services.quota_meter_fill_width(250.0) == 220.0
+    assert anvil.services.quota_display_provider("opencode-go") == "OpenCode Go"
+    assert anvil.services.quota_display_provider("github-copilot") == "GitHub Copilot"
+    assert anvil.services.quota_display_provider("") == "Provider"
+    assert anvil.services.quota_meter_key("rolling") == "settings-usage-meter-rolling"
+    assert anvil.services.quota_meter_percent_key("weekly") == "settings-usage-meter-weekly-percent"
+    assert anvil.services.quota_meter_status_key("weekly") == "settings-usage-meter-weekly-status"
+    assert anvil.services.quota_meter_limit_key("monthly") == "settings-usage-meter-monthly-limit"
+    assert anvil.services.quota_meter_bar_key("rolling") == "settings-usage-meter-rolling-bar"
+    assert anvil.services.quota_meter_fill_key("weekly") == "settings-usage-meter-weekly-fill"
+    assert anvil.services.quota_meter_reset_key("rolling") == "settings-usage-meter-rolling-reset"
+}
+
+test "09.04 reset times are validated with safe fallback" {
+    let unavailable = anvil.services.RESET_TIME_UNAVAILABLE
+    assert unavailable == "Reset time unavailable"
+    assert anvil.services.format_reset_time("") == unavailable
+    assert anvil.services.format_reset_time("garbage") == unavailable
+    assert anvil.services.format_reset_time("not-a-timestamp") == unavailable
+    assert anvil.services.format_reset_time("2026-13-40T25:61:61Z") == unavailable
+    assert anvil.services.format_reset_time("2026-02-29T10:00:00Z") == unavailable
+    assert anvil.services.format_reset_time("2024-02-29T10:00:00Z") == "Resets 2024-02-29 10:00 UTC"
+    assert anvil.services.format_reset_time("2026-12-18T20:05:00.000Z") == "Resets 2026-12-18 20:05 UTC"
+    assert anvil.services.format_reset_time("2026-12-18T22:05:00+02:00") == "Resets 2026-12-18 22:05 UTC+02:00"
+    assert anvil.services.format_reset_time("2026-12-18T22:05:00-05:30") == "Resets 2026-12-18 22:05 UTC-05:30"
+    assert anvil.services.format_reset_time("2026-12-18T20:05:00.12Z") == "Resets 2026-12-18 20:05 UTC"
+    assert anvil.services.format_reset_time("2026-12-18T20:05:00.xyz") == unavailable
+    assert anvil.services.format_reset_time("2026-12-18T20:05:00+24:00") == unavailable
+    assert anvil.services.format_reset_time("2026-12-18T20:05:00+02:60") == unavailable
+    assert anvil.services.format_reset_time("2026-12-18 20:05:00Z") == unavailable
+    assert anvil.services.format_reset_time("é026-12-18T20:05:00Z") == unavailable
+}
+
+test "09.04 refresh failure retains last confirmed quota and never invents meters" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_settings", ""), f)
+    let first = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(first, .Models(catalog(.Some(quota_summary(25.0, 40.0, 55.0, .Ok))))), f)
+    assert s.quota_phase == .Ready
+    assert s.quota is .Some(_)
+    if s.quota is .Some(quota) {
+        assert quota.rolling.percent == 25.0
+        assert quota.weekly.percent == 40.0
+        assert quota.monthly.percent == 55.0
+    }
+    assert anvil.services.quota_status_text(s) == "Usage refreshed."
+    assert render_count(s, f) > 0u64
+
+    let refresh = anvil.services.update(mut s, activate("quota_refresh", ""), f)
+    let refresh_cmd = expect_command(refresh)
+    assert anvil.services.quota_request_in_flight(s)
+    assert s.quota is .Some(_)
+    // Duplicate refresh while pending is dropped.
+    let duplicate = anvil.services.update(mut s, activate("quota_refresh", ""), f)
+    assert commands(duplicate).len() == 0u64
+    let direct = anvil.services.refresh_quota(mut s, f)
+    assert commands(direct).len() == 0u64
+
+    let failed = anvil.services.receive(mut s, reply_for(refresh_cmd, .Failed(fault(.Http, "provider usage endpoint failed"))), f)
+    assert commands(failed).len() == 0u64
+    assert s.quota_phase == .Failed
+    assert s.quota_error == "provider usage endpoint failed"
+    assert s.quota is .Some(_)
+    if s.quota is .Some(quota) {
+        assert quota.rolling.percent == 25.0
+        assert quota.weekly.percent == 40.0
+        assert quota.monthly.percent == 55.0
+    }
+    assert anvil.services.quota_status_text(s) == "Refresh failed; showing last confirmed usage."
+    assert render_count(s, f) > 0u64
+
+    // Closed/reopened failure starts without confirmed quota and shows unavailable.
+    let closed = anvil.services.update(mut s, activate("quota_close", ""), f)
+    assert !s.quota_open
+    assert s.quota is .None
+    let reopen = anvil.services.update(mut s, activate("open_settings", ""), f)
+    let reopen_cmd = expect_command(reopen)
+    assert s.quota is .None
+    let failed2 = anvil.services.receive(mut s, reply_for(reopen_cmd, .Failed(fault(.Http, "second provider usage failure"))), f)
+    assert commands(failed2).len() == 0u64
+    assert s.quota_phase == .Failed
+    assert s.quota is .None
+    assert anvil.services.quota_status_text(s) == "Usage unavailable."
+    assert anvil.services.quota_unavailable_copy(s) == "The last provider usage request failed and no confirmed usage is available. No usage meters are shown."
+    assert render_count(s, f) > 0u64
+}
+
+test "09.04 refresh success replaces values and stale replies are ignored" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_settings", ""), f)
+    let first = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(first, .Models(catalog(.Some(quota_summary(20.0, 40.0, 60.0, .Ok))))), f)
+    let refresh = anvil.services.update(mut s, activate("quota_refresh", ""), f)
+    let refresh_cmd = expect_command(refresh)
+    let _ = anvil.services.receive(mut s, reply_for(refresh_cmd, .Models(catalog(.Some(quota_summary(50.0, 60.0, 70.0, .RateLimited))))), f)
+    assert s.quota_phase == .Ready
+    if s.quota is .Some(quota) {
+        assert quota.rolling.percent == 50.0
+        assert quota.weekly.percent == 60.0
+        assert quota.monthly.percent == 70.0
+        assert quota.weekly.status == .RateLimited
+    }
+    assert anvil.services.quota_status_text(s) == "Usage refreshed."
+
+    // Close while a gated reply is outstanding; reopen and settle fresh truth.
+    let refresh2 = anvil.services.update(mut s, activate("quota_refresh", ""), f)
+    let stale_cmd = expect_command(refresh2)
+    let closed = anvil.services.update(mut s, activate("quota_close", ""), f)
+    assert cancel_keys(closed)[0].request_id == stale_cmd.key.request_id
+    assert focus_keys(closed)[0] == anvil.services.SETTINGS_TRIGGER_KEY
+    let reopen = anvil.services.update(mut s, activate("open_settings", ""), f)
+    let fresh_cmd = expect_command(reopen)
+    let _ = anvil.services.receive(mut s, reply_for(fresh_cmd.clone(), .Models(catalog(.Some(quota_summary(77.0, 66.0, 55.0, .Ok))))), f)
+    let stale = anvil.services.receive(mut s, reply_for(stale_cmd, .Models(catalog(.Some(quota_summary(11.0, 22.0, 33.0, .Ok))))), f)
+    assert commands(stale).len() == 0u64
+    assert s.quota_phase == .Ready
+    if s.quota is .Some(quota) {
+        assert quota.rolling.percent == 77.0
+        assert quota.weekly.percent == 66.0
+        assert quota.monthly.percent == 55.0
+    }
+}
+
+test "09.04 provider connection change marks open usage stale without polling" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_settings", ""), f)
+    let cmd = expect_command(open)
+    let _ = anvil.services.receive(mut s, reply_for(cmd, .Models(catalog(.Some(quota_summary(10.0, 20.0, 30.0, .Ok))))), f)
+    assert !s.quota_stale
+    assert anvil.services.note_provider_change(mut s)
+    assert s.quota_stale
+    assert !anvil.services.note_provider_change(mut s)
+    // Stale marking is state-only; no automatic request or wake.
+    let tick = anvil.services.update(mut s, anvil.contracts.Intent.Tick(1200.0), f)
+    assert commands(tick).len() == 0u64
+    assert wake_times(tick).len() == 0u64
+    assert s.quota_stale
+    assert render_count(s, f) > 0u64
+
+    let refresh = anvil.services.update(mut s, activate("quota_refresh", ""), f)
+    let refresh_cmd = expect_command(refresh)
+    assert s.quota_stale
+    let fresh = anvil.services.receive(mut s, reply_for(refresh_cmd, .Models(catalog(.Some(quota_summary(90.0, 80.0, 70.0, .Ok))))), f)
+    assert commands(fresh).len() == 0u64
+    assert s.quota_stale == false
+    if s.quota is .Some(quota) {
+        assert quota.rolling.percent == 90.0
+    }
+
+    // Closed dialog never becomes stale.
+    let closed = anvil.services.update(mut s, activate("quota_close", ""), f)
+    assert focus_keys(closed)[0] == anvil.services.SETTINGS_TRIGGER_KEY
+    assert !anvil.services.note_provider_change(mut s)
+    assert s.quota_stale == false
+}
+
+test "09.04 reconnect invalidates in-flight quota and reloads open dialog fresh" {
+    let s = anvil.services.initial()
+    let f = frame_at(0.0)
+    let open = anvil.services.update(mut s, activate("open_settings", ""), f)
+    let old_cmd = expect_command(open)
+    let f2 = frame_gen(2u64, 0.0)
+    let reconnect = anvil.services.update(mut s, anvil.contracts.Intent.Tick(0.0), f2)
+    assert s.quota_open
+    assert s.quota is .None
+    assert s.quota_pending is .Some(_)
+    if s.quota_pending is .Some(pending) {
+        assert pending.key.scope.generation == 2u64
+    }
+    let cancels = cancel_keys(reconnect)
+    assert cancels.len() == 1u64
+    assert cancels[0].request_id == old_cmd.key.request_id
+    let fresh_cmd = expect_command(reconnect)
+    assert fresh_cmd.key.operation == "models"
+    assert fresh_cmd.key.entity == "quota"
+    assert fresh_cmd.key.scope.generation == 2u64
+    let _ = anvil.services.receive(mut s, reply_for(old_cmd, .Models(catalog(.Some(quota_summary(15.0, 25.0, 35.0, .Ok))))), f2)
+    assert s.quota is .None
+    let _ = anvil.services.receive(mut s, reply_for(fresh_cmd, .Models(catalog(.Some(quota_summary(85.0, 75.0, 65.0, .Ok))))), f2)
+    assert s.quota_phase == .Ready
+    if s.quota is .Some(quota) {
+        assert quota.rolling.percent == 85.0
+        assert quota.weekly.percent == 75.0
+        assert quota.monthly.percent == 65.0
+    }
+    assert s.quota_error == ""
+}
+
+test "09.04 quota refresh leaves other service state untouched" {
+    let s = anvil.services.scene_mcp()
+    s.quota_open = true
+    let f = frame_at(0.0)
+    let open_cmd = anvil.services.dispatch_quota_request(mut s, f)
+    let cmd = expect_command(open_cmd)
+    assert s.mcp_open
+    assert s.mcp_servers is .Some(_)
+    assert s.mcp_phase == .Failed
+    assert s.mcp_error == "Could not reload MCP servers: mcp manager unavailable"
+    let _ = anvil.services.receive(mut s, reply_for(cmd, .Models(catalog(.Some(quota_summary(42.0, 52.0, 62.0, .Ok))))), f)
+    assert s.mcp_open
+    assert s.mcp_servers is .Some(_)
+    assert s.mcp_phase == .Failed
+    assert s.mcp_error == "Could not reload MCP servers: mcp manager unavailable"
+    assert s.quota_phase == .Ready
+}
+
+test "09.04 scene renders deterministic meters and text" {
+    let scene = anvil.services.scene_quota()
+    assert scene.quota_open
+    assert scene.quota_phase == .Ready
+    assert scene.quota is .Some(_)
+    assert anvil.services.quota_status_text(scene) == "Usage refreshed."
+    if scene.quota is .Some(quota) {
+        assert anvil.services.quota_display_provider(quota.provider) == "OpenCode Go"
+        assert anvil.services.quota_meter_percent_text(quota.rolling) == "0% used"
+        assert anvil.services.quota_meter_percent_text(quota.weekly) == "100% used"
+        assert anvil.services.quota_meter_percent_text(quota.monthly) == "93% used"
+        assert anvil.services.quota_limit_label(quota.weekly.percent) == .Some("Limit reached")
+        assert anvil.services.quota_limit_label(quota.monthly.percent) == .Some("Near limit")
+        assert anvil.services.quota_meter_status_text(quota.weekly) == "Rate limited"
+        assert anvil.services.format_reset_time(quota.rolling.resets_at) == "Resets 2026-12-18 20:00 UTC"
+        assert anvil.services.format_reset_time(quota.weekly.resets_at) == "Resets 2026-12-21 09:30 UTC"
+        assert anvil.services.format_reset_time(quota.monthly.resets_at) == "Resets 2027-01-01 00:00 UTC"
+        assert anvil.services.quota_meter_accessible_label("5h rolling", quota.rolling).contains("5h rolling usage meter")
+    }
+    let f = frame_at(0.0)
+    let count = render_count(scene, f)
+    assert count > 0u64
+    assert render_count(anvil.services.scene_quota(), f) == count
+}
