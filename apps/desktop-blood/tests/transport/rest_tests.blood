@@ -1,0 +1,531 @@
+namespace anvil.tests.transport
+
+// Behavior 01.05: loopback REST client, framing, errors and validation.
+
+priv fn health_fault(c: anvil.transport.Client) -> Option<anvil.contracts.Fault> needs { std.sys.Net } {
+    match try anvil.transport.Client.health(c) {
+        .Ok(_) => .None
+        .Err(f) => .Some(f)
+    }
+}
+
+priv fn assert_fault_kind(fault: anvil.contracts.Fault, kind: anvil.contracts.FaultKind) {
+    assert fault.kind == kind
+}
+
+test "01.05 endpoint validation accepts only loopback http origins with explicit port" {
+    let good: Vec<str> = ["http://127.0.0.1:3001", "http://127.0.0.1:3001/", "http://localhost:3001", "http://[::1]:3001"]
+    let expected: Vec<str> = ["http://127.0.0.1:3001", "http://127.0.0.1:3001", "http://localhost:3001", "http://[::1]:3001"]
+    for i in 0..good.len() {
+        let created = try anvil.transport.Client.new(good[i])
+        match created {
+            .Ok(c) => assert anvil.transport.Client.base_url(c) == expected[i]
+            .Err(_) => assert false
+        }
+    }
+    let bad: Vec<str> = [
+        "",
+        "https://127.0.0.1:3001",
+        "http://10.0.0.8:3001",
+        "http://192.168.1.5:3001",
+        "http://example.com:3001",
+        "http://user:secret@127.0.0.1:3001",
+        "http://localhost:bad",
+        "http://127.0.0.1:65536",
+        "http://[::1]:",
+        "http://localhost:0",
+        "http://127.0.0.1:3001/api",
+        "http://127.0.0.1:3001/?x=1",
+        "http://127.0.0.1:3001/#fragment",
+        "http://localhost",
+        "http://127.0.0.1",
+    ]
+    for bad_url in bad {
+        let created = try anvil.transport.Client.new(bad_url)
+        match created {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .InvalidRequest
+                assert !f.message.contains("secret")
+                assert !f.message.contains("user")
+                assert !f.message.contains("example.com")
+            }
+        }
+    }
+}
+
+test "01.05 health and catalog parse envelopes and null quota" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_health_catalog")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let health = anvil.transport.Client.health(c)?
+        assert health.ok
+        assert health.version == "0.1.0"
+        let catalog = anvil.transport.Client.catalog(c, false)?
+        assert catalog.default_model_id == "opencode-go/deepseek-v4.1-flash"
+        assert catalog.models.len() == 1
+        assert catalog.skills.len() == 1
+        assert catalog.quota.is_none()
+        let with_quota = anvil.transport.Client.catalog(c, true)?
+        assert with_quota.quota.is_none()
+        let recs = recorded(port)?
+        assert recs.len() == 3
+        assert recs[0].method == "GET"
+        assert recs[0].target == "/api/health"
+        assert opt_is(recs[0].accept, "application/json")
+        assert recs[0].origin.is_none()
+        assert recs[0].body_len == 0
+        assert header_count(recs[0], "origin") == 0
+        assert recs[1].method == "GET"
+        assert recs[1].target == "/api/models?includeQuota=false"
+        assert recs[2].target == "/api/models"
+    }
+}
+
+test "01.05 projects threads and snapshots unwrap server envelopes" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_listing")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let projects = anvil.transport.Client.list_projects(c)?
+        assert projects.len() == 1
+        assert projects[0].id == "proj_anvil"
+        assert projects[0].name == "Anvil"
+        let threads = anvil.transport.Client.list_threads(c)?
+        assert threads.len() == 1
+        assert threads[0].id == "thr_branch"
+        assert opt_is(threads[0].active_leaf_turn_id, "trn_leaf_b")
+        let fetched = anvil.transport.Client.get_thread_snapshot(c, "thr_branch")?
+        assert fetched.thread.id == "thr_branch"
+        assert fetched.turns.len() == 4
+        assert fetched.active_path_turn_ids.len() == 3
+        assert fetched.active_path_turn_ids[0] == "trn_root"
+        let minimal = anvil.transport.Client.get_thread_snapshot(c, "thr_minimal")?
+        assert minimal.turns[0].route.is_none()
+        assert minimal.turns[0].memory_citations.len() == 0
+        assert minimal.turns[0].attachments.len() == 0
+        let recs = recorded(port)?
+        assert recs.len() == 4
+        assert recs[0].target == "/api/projects"
+        assert recs[1].target == "/api/threads"
+        assert recs[2].target == "/api/threads/thr_branch"
+        assert recs[3].target == "/api/threads/thr_minimal"
+    }
+}
+
+test "01.05 thread writes send exact bodies and escaped path segments" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_thread_writes")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let create_request = anvil.contracts.CreateThreadRequest {
+            title: .Some("New chat")
+            memory_mode: .Some(.Full)
+            project_id: .Null
+        }
+        let created = anvil.transport.Client.create_thread(c, create_request)?
+        assert created.id == "thr_created"
+        let escaped = "thr/a b?c#d é%"
+        let update_request = anvil.contracts.UpdateThreadRequest {
+            title: .Some("Renamed")
+            memory_mode: .Some(.Incognito)
+            project_id: .Id("proj_anvil")
+        }
+        let updated = anvil.transport.Client.update_thread(c, escaped, update_request)?
+        assert updated.title == "Renamed"
+        assert updated.memory_mode == .Incognito
+        assert opt_is(updated.project_id, "proj_anvil")
+        let mode_updated = anvil.transport.Client.update_thread_memory_mode(c, "thr_01", .ReadOnly)?
+        assert mode_updated.id == "thr_branch"
+        anvil.transport.Client.delete_thread(c, escaped)?
+        let recs = recorded(port)?
+        assert recs.len() == 4
+        assert recs[0].method == "POST"
+        assert recs[0].target == "/api/threads"
+        assert recs[0].body_text == r#"{"title":"New chat","memoryMode":"full","projectId":null}"#
+        assert opt_is(recs[0].content_type, "application/json")
+        let encoded = "thr%2Fa%20b%3Fc%23d%20%C3%A9%25"
+        assert recs[1].method == "PATCH"
+        assert recs[1].target == "/api/threads/$encoded"
+        assert recs[1].body_text == r#"{"title":"Renamed","memoryMode":"incognito","projectId":"proj_anvil"}"#
+        assert recs[2].method == "PATCH"
+        assert recs[2].target == "/api/threads/thr_01/memory-mode"
+        assert recs[2].body_text == r#"{"memoryMode":"read_only"}"#
+        assert recs[3].method == "DELETE"
+        assert recs[3].target == "/api/threads/$encoded"
+        assert recs[3].body_len == 0
+    }
+}
+
+test "01.05 fork revert and project normalization match wire fixtures" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_thread_writes")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let fork_request = anvil.contracts.ForkThreadRequest {
+            from_turn_id: .None
+            title: .Some("Forked chat")
+        }
+        let forked = anvil.transport.Client.fork_thread(c, "thr/a b", fork_request)?
+        assert forked.thread.id == "thr_branch"
+        let revert_request = anvil.contracts.RevertThreadRequest { to_turn_id: .Some("trn_01") }
+        let reverted = anvil.transport.Client.revert_thread(c, "thr/a b", revert_request)?
+        assert reverted.turns.len() == 4
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert recs[0].target == "/api/threads/thr%2Fa%20b/fork"
+        assert recs[0].body_text == r#"{"fromTurnId":null,"title":"Forked chat"}"#
+        assert recs[1].target == "/api/threads/thr%2Fa%20b/revert"
+        assert recs[1].body_text == r#"{"toTurnId":"trn_01"}"#
+    }
+}
+
+test "01.05 project writes trim fields and escape ids" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_project_writes")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let create_request = anvil.contracts.CreateProjectRequest {
+            name: "  Anvil  "
+            description: .Some("  Desktop client  ")
+            custom_instructions: .Some("  Prefer concise answers.  ")
+        }
+        let created = anvil.transport.Client.create_project(c, create_request)?
+        assert created.id == "proj_anvil"
+        assert created.name == "Anvil"
+        let update_request = anvil.contracts.UpdateProjectRequest {
+            name: .Some("  Anvil Desktop  ")
+            description: .Some("  Updated  ")
+        }
+        let updated = anvil.transport.Client.update_project(c, "proj_a b/é", update_request)?
+        assert updated.name == "Anvil Desktop"
+        anvil.transport.Client.delete_project(c, "proj/a b?é")?
+        let recs = recorded(port)?
+        assert recs.len() == 3
+        assert recs[0].method == "POST"
+        assert recs[0].target == "/api/projects"
+        assert recs[0].body_text == r#"{"name":"Anvil","description":"Desktop client","customInstructions":"Prefer concise answers."}"#
+        assert recs[1].method == "PATCH"
+        assert recs[1].target == "/api/projects/proj_a%20b%2F%C3%A9"
+        assert recs[1].body_text == r#"{"name":"Anvil Desktop","description":"Updated"}"#
+        assert recs[2].method == "DELETE"
+        assert recs[2].target == "/api/projects/proj%2Fa%20b%3F%C3%A9"
+        let blank = try anvil.transport.Client.create_project(c, anvil.contracts.CreateProjectRequest { name: "   " })
+        match blank {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .InvalidRequest
+        }
+        let long_name: str = ""
+        for _i in 0..121 {
+            long_name.push("x")
+        }
+        let too_long = try anvil.transport.Client.create_project(c, anvil.contracts.CreateProjectRequest { name: long_name })
+        match too_long {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .InvalidRequest
+        }
+        let bad_title = try anvil.transport.Client.fork_thread(c, "thr_01", anvil.contracts.ForkThreadRequest { from_turn_id: .None, title: .Some("  ") })
+        match bad_title {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .InvalidRequest
+        }
+        let empty_to = try anvil.transport.Client.revert_thread(c, "thr_01", anvil.contracts.RevertThreadRequest { to_turn_id: .Some("") })
+        match empty_to {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .InvalidRequest
+        }
+        let empty_from = try anvil.transport.Client.fork_thread(c, "thr_01", anvil.contracts.ForkThreadRequest { from_turn_id: .Some(""), title: .None })
+        match empty_from {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .InvalidRequest
+        }
+        let after = recorded(port)?
+        assert after.len() == 3
+    }
+}
+
+test "01.05 empty identifiers fail before any network request" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_thread_writes")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let snap = try anvil.transport.Client.get_thread_snapshot(c, "")
+        match snap { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let upd = try anvil.transport.Client.update_thread(c, "", anvil.contracts.UpdateThreadRequest {})
+        match upd { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let del = try anvil.transport.Client.delete_thread(c, "")
+        match del { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let rev = try anvil.transport.Client.revert_thread(c, "", anvil.contracts.RevertThreadRequest { to_turn_id: .None })
+        match rev { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let frk = try anvil.transport.Client.fork_thread(c, "", anvil.contracts.ForkThreadRequest { from_turn_id: .None })
+        match frk { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let proj = try anvil.transport.Client.delete_project(c, "")
+        match proj { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let mode = try anvil.transport.Client.update_thread_memory_mode(c, "", .Full)
+        match mode { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let recs = recorded(port)?
+        assert recs.len() == 0
+    }
+}
+
+test "01.05 typed http errors preserve status and do not echo response bodies" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_error_404")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(404)
+                assert f.message.contains("NotFound")
+                assert !f.message.contains("private-value")
+            }
+            .None => assert false
+        }
+        let recs = recorded(port)?
+        assert recs.len() == 1
+        assert recs[0].target == "/api/health"
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_error_409")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.update_thread(c, "thr_busy", anvil.contracts.UpdateThreadRequest {})
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(409)
+                assert f.message.contains("SteerConflictError")
+                assert !f.message.contains("Another turn")
+            }
+        }
+        let recs = recorded(port)?
+        assert recs.len() == 1
+        assert recs[0].method == "PATCH"
+        assert recs[0].body_text == "{}"
+    }
+}
+
+test "01.05 non json errors and huge error previews stay bounded http faults" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_error_503")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(503)
+                assert f.message == "HTTP 503"
+                assert !f.message.contains("plain failure")
+            }
+            .None => assert false
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_error_502_huge")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.catalog(c, false)
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(502)
+                assert !f.message.contains("gateway failure")
+            }
+        }
+    }
+}
+
+test "01.05 schema failures are distinct from http and transport errors" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_schema_bad_json")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert_fault_kind(f, .Schema)
+            .None => assert false
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_bad_health_shape")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert_fault_kind(f, .Schema)
+            .None => assert false
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_schema_false_deleted")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.delete_thread(c, "thr_1")
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .Schema
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_schema_bad_threads")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.list_threads(c)
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .Schema
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_bad_utf8")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert f.kind == .Schema
+            .None => assert false
+        }
+    }
+}
+
+test "01.05 redirect is an http failure and failed writes are sent once" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_redirect")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.create_thread(c, anvil.contracts.CreateThreadRequest {})
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(302)
+                assert !f.message.contains("example.com")
+            }
+        }
+        let recs = recorded(port)?
+        assert recs.len() == 1
+        assert recs[0].method == "POST"
+        assert recs[0].body_text == "{}"
+    }
+}
+
+test "01.05 truncation and malformed framing recover and reject before allocation" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_truncated_then_ok")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert f.kind == .Truncated
+            .None => assert false
+        }
+        let recovered = anvil.transport.Client.health(c)?
+        assert recovered.ok
+        let recs = recorded(port)?
+        assert recs.len() == 2
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_malicious_length")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert f.kind == .Protocol
+            .None => assert false
+        }
+        let recs = recorded(port)?
+        assert recs.len() == 1
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_oversize_length")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert f.kind == .Protocol
+            .None => assert false
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_conflict_headers")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert f.kind == .Protocol
+            .None => assert false
+        }
+    }
+}
+
+test "01.05 chunked framing reframes bodies and reports truncation or bad sizes" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_chunked_ok")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let health = anvil.transport.Client.health(c)?
+        assert health.ok
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_chunked_truncated")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert f.kind == .Truncated
+            .None => assert false
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_chunked_bad_size")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert f.kind == .Protocol
+            .None => assert false
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_chunked_huge")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        match health_fault(c) {
+            .Some(f) => assert f.kind == .Protocol
+            .None => assert false
+        }
+    }
+}
+
+test "01.05 close delimited and delayed responses work without a short timeout" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_no_length_close")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let health = anvil.transport.Client.health(c)?
+        assert health.ok
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("rest_delayed")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let health = anvil.transport.Client.health(c)?
+        assert health.ok
+    }
+}
+
+test "01.05 connection refusal is a transport fault without echoing the endpoint" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch {
+            std.sys.IoError { kind: _, path: _ } => 0u16
+        }
+        std.sys.Net.close_quiet(move listener)
+        assert port > 0
+        let url = "http://127.0.0.1:$port"
+        let c = anvil.transport.Client.new(url)?
+        match health_fault(c) {
+            .Some(f) => {
+                assert f.kind == .Transport
+                assert !f.message.contains("127.0.0.1")
+                assert !f.message.contains("$port")
+            }
+            .None => assert false
+        }
+    }
+}

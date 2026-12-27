@@ -1,0 +1,346 @@
+namespace anvil.tests.transport
+
+// Behavior 01.04: pure incremental SSE framing and decoding.
+
+struct FeedOutcome {
+    events: Vec<anvil.contracts.TurnEvent>
+    fault: Option<anvil.contracts.Fault>
+    terminal: bool
+}
+
+priv fn cat(a: str, b: str) -> str {
+    let out: str = a.clone()
+    out.push(b)
+    out
+}
+
+priv fn is_turn_completed(ev: anvil.contracts.TurnEvent) -> bool {
+    match ev {
+        .TurnCompleted { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_turn_stage(ev: anvil.contracts.TurnEvent) -> bool {
+    match ev {
+        .TurnStage { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_item_completed(ev: anvil.contracts.TurnEvent) -> bool {
+    match ev {
+        .ItemCompleted { .. } => true
+        _ => false
+    }
+}
+
+priv fn append_events(mut dst: Vec<anvil.contracts.TurnEvent>, mut src: Vec<anvil.contracts.TurnEvent>) {
+    let reversed: Vec<anvil.contracts.TurnEvent> = []
+    while src.len() > 0 {
+        let popped = try src.pop()
+        match popped {
+            .Ok(ev) => reversed.push(ev)
+            .Err(_) => break
+        }
+    }
+    while reversed.len() > 0 {
+        let popped = try reversed.pop()
+        match popped {
+            .Ok(ev) => dst.push(ev)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn feed_chunks(move chunks: Vec<Vec<u8>>, finish: bool) -> FeedOutcome {
+    let parser = anvil.transport.SseParser.new()
+    let events: Vec<anvil.contracts.TurnEvent> = []
+    for chunk in move chunks {
+        let outcome = try anvil.transport.SseParser.feed(mut parser, chunk)
+        match outcome {
+            .Ok(produced) => append_events(mut events, mut produced)
+            .Err(fault) => {
+                return FeedOutcome {
+                    events: events
+                    fault: .Some(fault)
+                    terminal: anvil.transport.SseParser.terminal_seen(parser)
+                }
+            }
+        }
+    }
+    if finish {
+        let outcome = try anvil.transport.SseParser.finish(mut parser)
+        match outcome {
+            .Ok(produced) => append_events(mut events, mut produced)
+            .Err(fault) => {
+                return FeedOutcome {
+                    events: events
+                    fault: .Some(fault)
+                    terminal: anvil.transport.SseParser.terminal_seen(parser)
+                }
+            }
+        }
+    }
+    FeedOutcome { events: events, fault: .None, terminal: anvil.transport.SseParser.terminal_seen(parser) }
+}
+
+priv fn feed_text(text: str, finish: bool) -> FeedOutcome {
+    let chunks: Vec<Vec<u8>> = [std.bytes.of_str(text)]
+    feed_chunks(move chunks, finish)
+}
+
+priv fn feed_sized(bytes: [u8], size: u64, finish: bool) -> FeedOutcome {
+    let chunks: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = if at + size > bytes.len() { bytes.len() } else { at + size }
+        let piece: Vec<u8> = []
+        piece.push_bytes(bytes[at..end])
+        chunks.push(piece)
+        at = end
+    }
+    feed_chunks(move chunks, finish)
+}
+
+priv fn record(data: str, eol: str) -> str {
+    let out: str = "event: turn-event"
+    out.push(eol)
+    out.push("data: ")
+    out.push(data)
+    out.push(eol)
+    out.push(eol)
+    out
+}
+
+priv fn pretty_record(json_text: str, eol: str) -> str {
+    let out: str = "event: turn-event"
+    out.push(eol)
+    for line in json_text.split("\n") {
+        out.push("data: ")
+        out.push(line)
+        out.push(eol)
+    }
+    out.push(eol)
+    out
+}
+
+priv fn delta_json(text: str) -> str {
+    let out: str = r#"{"type":"item/agentMessage/delta","threadId":"thr_01","turnId":"trn_01","itemId":"itm_01","delta":""#
+    out.push(text)
+    out.push(r#""}"#)
+    out
+}
+
+priv fn completed_json() -> str {
+    r#"{"type":"turn/completed","threadId":"thr_01","turnId":"trn_01","status":"completed"}"#
+}
+
+priv fn count_deltas(events: Vec<anvil.contracts.TurnEvent>) -> u64 {
+    let n: u64 = 0
+    for ev in events {
+        match ev {
+            .AgentMessageDelta { .. } => n += 1
+            _ => {}
+        }
+    }
+    n
+}
+
+test "01.04 lf crlf and mixed endings emit ordered events and terminal flag" {
+    let text = cat(cat(record(delta_json("one"), "\r\n"), record(delta_json("two"), "\n")), record(completed_json(), "\r\n"))
+    let out = feed_text(text, true)
+    assert out.fault.is_none()
+    assert out.terminal
+    assert out.events.len() == 3
+    match out.events[0] {
+        .AgentMessageDelta { delta, .. } => assert delta == "one"
+        _ => assert false
+    }
+    match out.events[1] {
+        .AgentMessageDelta { delta, .. } => assert delta == "two"
+        _ => assert false
+    }
+    assert is_turn_completed(out.events[2])
+}
+
+test "01.04 one byte chunks split utf8 crlf and multiple events" {
+    let text = cat(
+        cat(": café 🚀 keep-alive\r\n\r\n", record(delta_json("café — 日本語 🚀 λ"), "\r\n")),
+        cat(record(delta_json("second"), "\n"), record(completed_json(), "\r\n")),
+    )
+    let bytes = std.bytes.of_str(text)
+    let out = feed_sized(bytes, 1, true)
+    assert out.fault.is_none()
+    assert out.terminal
+    assert out.events.len() == 3
+    match out.events[0] {
+        .AgentMessageDelta { delta, .. } => assert delta == "café — 日本語 🚀 λ"
+        _ => assert false
+    }
+    match out.events[1] {
+        .AgentMessageDelta { delta, .. } => assert delta == "second"
+        _ => assert false
+    }
+    assert is_turn_completed(out.events[2])
+}
+
+test "01.04 comments heartbeats and multiple events per chunk" {
+    let text = cat(
+        cat(": keep-alive\n\n: another\r\n\r\n", record(delta_json("a"), "\n")),
+        cat(": inside\n", cat(record(delta_json("b"), "\r\n"), cat(record(delta_json("c"), "\n"), record(completed_json(), "\n")))),
+    )
+    let out = feed_text(text, true)
+    assert out.fault.is_none()
+    assert out.terminal
+    assert out.events.len() == 4
+    match out.events[0] {
+        .AgentMessageDelta { delta, .. } => assert delta == "a"
+        _ => assert false
+    }
+    match out.events[1] {
+        .AgentMessageDelta { delta, .. } => assert delta == "b"
+        _ => assert false
+    }
+    match out.events[2] {
+        .AgentMessageDelta { delta, .. } => assert delta == "c"
+        _ => assert false
+    }
+    assert is_turn_completed(out.events[3])
+}
+
+test "01.04 multiline data joins newlines and comments inside a record are ignored" {
+    let text = cat(
+        "event: turn-event\ndata: {\"type\":\"item/agentMessage/delta\",\n: comment inside record\ndata: \"threadId\":\"thr_01\",\ndata: \"turnId\":\"trn_01\",\ndata: \"itemId\":\"itm_01\",\ndata: \"delta\":\"line one\\nline two\"}\n\n",
+        record(completed_json(), "\n"),
+    )
+    let out = feed_text(text, true)
+    assert out.fault.is_none()
+    assert out.terminal
+    assert out.events.len() == 2
+    match out.events[0] {
+        .AgentMessageDelta { delta, .. } => assert delta == "line one\nline two"
+        _ => assert false
+    }
+    let malformed = "data: first line\ndata: second line\n\n"
+    let bad = feed_text(malformed, false)
+    assert bad.events.len() == 0
+    assert bad.fault.is_some()
+    match bad.fault {
+        .Some(f) => assert f.kind == .Schema
+        .None => assert false
+    }
+}
+
+test "01.04 pretty fixture data decodes across multiline records" {
+    provide { std.sys.Host } {
+        let stage = read_fixture_text("../desktop/crates/anvil-client/tests/fixtures/events/success/turn-stage.json")?
+        let completed = read_fixture_text("../desktop/crates/anvil-client/tests/fixtures/events/success/turn-completed.json")?
+        let text = cat(pretty_record(stage, "\n"), pretty_record(completed, "\r\n"))
+        let out = feed_text(text, true)
+        assert out.fault.is_none()
+        assert out.terminal
+        assert out.events.len() == 2
+        assert is_turn_stage(out.events[0])
+        assert is_turn_completed(out.events[1])
+    }
+}
+
+test "01.04 unknown event tags are preserved between valid events" {
+    let unknown = r#"{"type":"tool/progress","threadId":"thr_01","turnId":"trn_01","percent":42}"#
+    let text = cat(
+        cat(record(delta_json("before"), "\n"), record(unknown, "\n")),
+        cat(record(delta_json("after"), "\n"), record(completed_json(), "\n")),
+    )
+    let out = feed_text(text, true)
+    assert out.fault.is_none()
+    assert out.terminal
+    assert out.events.len() == 4
+    match out.events[1] {
+        .Unknown { tag, raw } => {
+            assert tag == "tool/progress"
+            assert raw.contains("tool/progress")
+            assert raw.contains("42")
+        }
+        _ => assert false
+    }
+}
+
+test "01.04 invalid json malformed known event and invalid utf8 fail as schema faults" {
+    let chunks: Vec<Vec<u8>> = [std.bytes.of_str(record(delta_json("ok"), "\n")), std.bytes.of_str("event: turn-event\ndata: {not json}\n\n")]
+    let out = feed_chunks(move chunks, false)
+    assert out.events.len() == 1
+    match out.fault {
+        .Some(f) => {
+            assert f.kind == .Schema
+            assert !f.message.contains("not json")
+        }
+        .None => assert false
+    }
+    let secret = r#"{"type":"turn/stage","threadId":"thr_01","turnId":"trn_01","stage":"private-value"}"#
+    let bad_known = feed_text(record(secret, "\n"), true)
+    assert bad_known.events.len() == 0
+    match bad_known.fault {
+        .Some(f) => {
+            assert f.kind == .Schema
+            assert !f.message.contains("private-value")
+        }
+        .None => assert false
+    }
+    let bytes: Vec<u8> = [100, 97, 116, 97, 58, 32, 255, 254, 10, 10]
+    let chunks: Vec<Vec<u8>> = [bytes]
+    let bad_utf8 = feed_chunks(move chunks, true)
+    assert bad_utf8.events.len() == 0
+    match bad_utf8.fault {
+        .Some(f) => assert f.kind == .Schema
+        .None => assert false
+    }
+}
+
+test "01.04 final unterminated records flush at finish" {
+    for eol in ["", "\n", "\r\n"] {
+        let text = cat(cat(record(delta_json("last"), "\n"), "data: "), cat(completed_json(), eol))
+        let out = feed_text(text, true)
+        assert out.fault.is_none()
+        assert out.terminal
+        assert out.events.len() == 2
+        match out.events[0] {
+            .AgentMessageDelta { delta, .. } => assert delta == "last"
+            _ => assert false
+        }
+        assert is_turn_completed(out.events[1])
+    }
+    let unfinalized = cat("data: ", delta_json("still flushed"))
+    let out = feed_text(unfinalized, true)
+    assert out.fault.is_none()
+    assert out.events.len() == 1
+    assert !out.terminal
+    let comments = feed_text(": keep-alive\n\n: second\n\n", true)
+    assert comments.fault.is_none()
+    assert comments.events.len() == 0
+    assert !comments.terminal
+}
+
+test "01.04 item completion is not turn completion and empty replacement is emitted" {
+    let replace = r#"{"type":"item/agentMessage/replace","threadId":"thr_01","turnId":"trn_01","itemId":"itm_01","text":""}"#
+    let item_done = r#"{"type":"item/completed","threadId":"thr_01","turnId":"trn_01","itemId":"itm_01"}"#
+    let out = feed_text(cat(record(replace, "\n"), record(item_done, "\n")), true)
+    assert out.fault.is_none()
+    assert !out.terminal
+    assert out.events.len() == 2
+    match out.events[0] {
+        .AgentMessageReplace { text, .. } => assert text == ""
+        _ => assert false
+    }
+    assert is_item_completed(out.events[1])
+}
+
+test "01.04 small chunks keep event order across crlf records" {
+    let text = cat(cat(record(delta_json("first"), "\n"), record(delta_json("second"), "\r\n")), record(completed_json(), "\n"))
+    let bytes = std.bytes.of_str(text)
+    let out = feed_sized(bytes, 7, true)
+    assert out.fault.is_none()
+    assert out.terminal
+    assert out.events.len() == 3
+    assert count_deltas(out.events) == 2
+}

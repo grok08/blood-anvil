@@ -1,0 +1,473 @@
+namespace anvil.tests.transport
+
+// Behavior 01.06: turn streams, incremental SSE over HTTP, control calls,
+// refusals, cancellation and truncation.
+
+priv fn test_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Runtime, message: message.clone() }
+}
+
+priv fn minimal_start() -> anvil.contracts.StartTurnRequest {
+    anvil.contracts.StartTurnRequest { input: "Summarize the release notes." }
+}
+
+priv fn full_start() -> anvil.contracts.StartTurnRequest {
+    anvil.contracts.StartTurnRequest {
+        input: "Summarize the release notes."
+        parent_turn_id: .Turn("trn_01")
+        client_message_id: .Some("msg_01")
+        model_id: .Some(.Provider("opencode-go/deepseek-v4.1-flash"))
+        read_only_memory: .Some(true)
+        flags: .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+        attachment_ids: .Some(["att_01"])
+    }
+}
+
+priv fn steer_request() -> anvil.contracts.SteerTurnRequest {
+    anvil.contracts.SteerTurnRequest {
+        expected_turn_id: "trn_01"
+        input: "Focus on Windows."
+        client_message_id: .Some("msg_02")
+        model_id: .Some(.Auto)
+        flags: .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+        attachment_ids: .Some(["att_01"])
+    }
+}
+
+priv fn interrupt_request() -> anvil.contracts.InterruptTurnRequest {
+    anvil.contracts.InterruptTurnRequest { turn_id: .Some("trn_01") }
+}
+
+priv fn approval_request() -> anvil.contracts.ResolveToolApprovalRequest {
+    anvil.contracts.ResolveToolApprovalRequest { decision: .AlwaysAllowSession }
+}
+
+priv fn drain_stream(mut stream: anvil.transport.TurnStream) -> Vec<anvil.contracts.TurnEvent> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let events: Vec<anvil.contracts.TurnEvent> = []
+    loop {
+        let next = anvil.transport.TurnStream.next(mut stream)?
+        match next {
+            .None => break
+            .Some(ev) => events.push(ev)
+        }
+    }
+    events
+}
+
+priv fn next_fault(mut stream: anvil.transport.TurnStream) -> anvil.contracts.Fault needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let outcome = try anvil.transport.TurnStream.next(mut stream)
+    match outcome {
+        .Ok(_) => fail test_fault("expected turn stream failure")
+        .Err(f) => f
+    }
+}
+
+priv fn is_completed(ev: anvil.contracts.TurnEvent) -> bool {
+    match ev {
+        .TurnCompleted { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_delta(ev: anvil.contracts.TurnEvent, want: str) -> bool {
+    match ev {
+        .AgentMessageDelta { delta, .. } => delta == want
+        _ => false
+    }
+}
+
+test "01.06 open turn returns before body and streams after concurrent control" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_control_gate")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let health = anvil.transport.Client.health(c)?
+        assert health.ok
+        let events = drain_stream(mut stream)?
+        assert events.len() == 2
+        assert is_delta(events[0], "Hello")
+        assert is_completed(events[1])
+        match events[1] {
+            .TurnCompleted { thread_id, turn_id, .. } => {
+                assert thread_id == "thr_01"
+                assert turn_id == "trn_01"
+            }
+            _ => assert false
+        }
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert recs[0].method == "POST"
+        assert recs[0].target == "/api/threads/thr_01/turns"
+        assert opt_is(recs[0].accept, "text/event-stream")
+        assert opt_is(recs[0].content_type, "application/json")
+        assert recs[0].origin.is_none()
+        assert recs[0].body_text == r#"{"input":"Summarize the release notes."}"#
+        assert recs[1].method == "GET"
+        assert recs[1].target == "/api/health"
+    }
+}
+
+test "01.06 fragmented utf8 comments and tiny chunks decode in order" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_fragmented")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let events = drain_stream(mut stream)?
+        assert events.len() == 3
+        match events[0] {
+            .AgentMessageDelta { delta, .. } => assert delta == "café — 日本語 🚀 λ"
+            _ => assert false
+        }
+        assert is_delta(events[1], " tail")
+        assert is_completed(events[2])
+        let after = anvil.transport.TurnStream.next(mut stream)?
+        assert after.is_none()
+        anvil.transport.TurnStream.close(mut stream)
+        anvil.transport.TurnStream.close(mut stream)
+        let recs = recorded(port)?
+        assert recs.len() == 1
+        assert recs[0].body_text == r#"{"input":"Summarize the release notes."}"#
+    }
+}
+
+test "01.06 valid steer returns a new reader while first stream stays open" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_steer_valid")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let first = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let second = anvil.transport.Client.open_steer(c, "thr_01", steer_request())?
+        let second_events = drain_stream(mut second)?
+        assert second_events.len() == 2
+        match second_events[0] {
+            .AgentMessageDelta { delta, turn_id, .. } => {
+                assert delta == "Steered answer"
+                assert turn_id == "trn_02"
+            }
+            _ => assert false
+        }
+        assert is_completed(second_events[1])
+        let first_events = drain_stream(mut first)?
+        assert first_events.len() == 1
+        assert is_completed(first_events[0])
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert recs[0].target == "/api/threads/thr_01/turns"
+        assert recs[1].method == "POST"
+        assert recs[1].target == "/api/threads/thr_01/steer"
+        assert recs[1].body_text == r#"{"expectedTurnId":"trn_01","input":"Focus on Windows.","clientMessageId":"msg_02","modelId":"auto","flags":{"selectiveVerify":true},"attachmentIds":["att_01"]}"#
+    }
+}
+
+test "01.06 refused steer 409 keeps original reader live and sends one request" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_steer_refused")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let first = anvil.transport.TurnStream.next(mut stream)?
+        assert first is .Some(_)
+        match first {
+            .Some(ev) => assert is_delta(ev, "Hello")
+            .None => assert false
+        }
+        let outcome = try anvil.transport.Client.open_steer(c, "thr_01", steer_request())
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(409)
+                assert f.message.contains("SteerConflictError")
+                assert !f.message.contains("Another turn")
+            }
+        }
+        let rest = drain_stream(mut stream)?
+        assert rest.len() == 1
+        assert is_completed(rest[0])
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert recs[1].target == "/api/threads/thr_01/steer"
+        assert recs[1].body_text == r#"{"expectedTurnId":"trn_01","input":"Focus on Windows.","clientMessageId":"msg_02","modelId":"auto","flags":{"selectiveVerify":true},"attachmentIds":["att_01"]}"#
+    }
+}
+
+test "01.06 cut short 409 preview preserves typed status and original reader" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_steer_cut_short")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let outcome = try anvil.transport.Client.open_steer(c, "thr_01", steer_request())
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(409)
+            }
+        }
+        let events = drain_stream(mut stream)?
+        assert events.len() == 2
+        assert is_delta(events[0], "Hello")
+        assert is_completed(events[1])
+        let recs = recorded(port)?
+        assert recs.len() == 2
+    }
+}
+
+test "01.06 json success cannot supersede a live stream" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_steer_json")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let outcome = try anvil.transport.Client.open_steer(c, "thr_01", steer_request())
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .Protocol
+        }
+        let events = drain_stream(mut stream)?
+        assert events.len() == 1
+        assert is_completed(events[0])
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert opt_is(recs[1].accept, "text/event-stream")
+    }
+}
+
+test "01.06 interrupt and approval controls run while stream is open" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_controls")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let first = anvil.transport.TurnStream.next(mut stream)?
+        match first {
+            .Some(ev) => match ev {
+                .ApprovalRequired { approval_id, turn_id, .. } => {
+                    assert approval_id == "apr_01"
+                    assert turn_id == "trn_01"
+                }
+                _ => assert false
+            }
+            .None => assert false
+        }
+        let approval_outcome = try anvil.transport.Client.resolve_tool_approval(c, "thr_01", "apr_01", approval_request())
+        match approval_outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(404)
+                assert f.message.contains("NotFound")
+            }
+        }
+        let interrupted = anvil.transport.Client.interrupt_turn(c, "thr_01", interrupt_request())?
+        assert !interrupted
+        let rest = drain_stream(mut stream)?
+        assert rest.len() == 1
+        assert is_completed(rest[0])
+        let recs = recorded(port)?
+        assert recs.len() == 3
+        assert recs[1].method == "POST"
+        assert recs[1].target == "/api/threads/thr_01/approvals/apr_01"
+        assert recs[1].body_text == r#"{"decision":"always_allow_session"}"#
+        assert recs[2].method == "POST"
+        assert recs[2].target == "/api/threads/thr_01/interrupt"
+        assert recs[2].body_text == r#"{"turnId":"trn_01"}"#
+    }
+}
+
+test "01.06 turn control paths encode hostile identifiers and match fixtures" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("id_encoding")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let thread_id = "thr/a b?c#d é%"
+        let encoded_thread = "thr%2Fa%20b%3Fc%23d%20%C3%A9%25"
+        let approval_id = "apr/1 a?b#c é%"
+        let encoded_approval = "apr%2F1%20a%3Fb%23c%20%C3%A9%25"
+        let turn_stream = anvil.transport.Client.open_turn(c, thread_id, full_start())?
+        let events1 = drain_stream(mut turn_stream)?
+        assert events1.len() == 1
+        let steer_stream = anvil.transport.Client.open_steer(c, thread_id, steer_request())?
+        let events2 = drain_stream(mut steer_stream)?
+        assert events2.len() == 1
+        assert anvil.transport.Client.interrupt_turn(c, thread_id, interrupt_request())?
+        assert anvil.transport.Client.resolve_tool_approval(c, thread_id, approval_id, approval_request())?
+        let recs = recorded(port)?
+        assert recs.len() == 4
+        assert recs[0].target == "/api/threads/$encoded_thread/turns"
+        assert opt_is(recs[0].accept, "text/event-stream")
+        assert opt_is(recs[0].content_type, "application/json")
+        assert recs[0].origin.is_none()
+        assert recs[0].body_text == r#"{"input":"Summarize the release notes.","parentTurnId":"trn_01","clientMessageId":"msg_01","modelId":"opencode-go/deepseek-v4.1-flash","readOnlyMemory":true,"flags":{"selectiveVerify":true},"attachmentIds":["att_01"]}"#
+        assert recs[1].target == "/api/threads/$encoded_thread/steer"
+        assert recs[1].body_text == r#"{"expectedTurnId":"trn_01","input":"Focus on Windows.","clientMessageId":"msg_02","modelId":"auto","flags":{"selectiveVerify":true},"attachmentIds":["att_01"]}"#
+        assert recs[2].target == "/api/threads/$encoded_thread/interrupt"
+        assert recs[2].body_text == r#"{"turnId":"trn_01"}"#
+        assert recs[3].target == "/api/threads/$encoded_thread/approvals/$encoded_approval"
+        assert recs[3].body_text == r#"{"decision":"always_allow_session"}"#
+    }
+}
+
+test "01.06 invalid turn inputs are rejected before any request" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("id_encoding")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let empty_thread = try anvil.transport.Client.open_turn(c, "", minimal_start())
+        match empty_thread { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let mut_ids: Vec<str> = []
+        for i in 0..11 {
+            mut_ids.push("att_$i")
+        }
+        let too_many = anvil.contracts.StartTurnRequest {
+            input: "many"
+            attachment_ids: .Some(mut_ids)
+        }
+        let capped = try anvil.transport.Client.open_turn(c, "thr_01", too_many)
+        match capped { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let empty_steer = try anvil.transport.Client.open_steer(c, "", steer_request())
+        match empty_steer { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let bad_steer = anvil.contracts.SteerTurnRequest { expected_turn_id: "", input: "x" }
+        let bad_expected = try anvil.transport.Client.open_steer(c, "thr_01", bad_steer)
+        match bad_expected { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let over_steer_ids: Vec<str> = []
+        for i in 0..11 { over_steer_ids.push("att_$i") }
+        let too_many_steer = anvil.contracts.SteerTurnRequest {
+            expected_turn_id: "trn_01"
+            input: "many"
+            attachment_ids: .Some(over_steer_ids)
+        }
+        let capped_steer = try anvil.transport.Client.open_steer(c, "thr_01", too_many_steer)
+        match capped_steer { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let empty_interrupt_thread = try anvil.transport.Client.interrupt_turn(c, "", interrupt_request())
+        match empty_interrupt_thread { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let missing_turn = try anvil.transport.Client.interrupt_turn(c, "thr_01", anvil.contracts.InterruptTurnRequest {})
+        match missing_turn { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let blank_turn = try anvil.transport.Client.interrupt_turn(c, "thr_01", anvil.contracts.InterruptTurnRequest { turn_id: .Some("") })
+        match blank_turn { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let empty_approval_thread = try anvil.transport.Client.resolve_tool_approval(c, "", "apr_01", approval_request())
+        match empty_approval_thread { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let empty_approval = try anvil.transport.Client.resolve_tool_approval(c, "thr_01", "", approval_request())
+        match empty_approval { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let recs = recorded(port)?
+        assert recs.len() == 0
+    }
+}
+
+test "01.06 truncated stream emits prior events then reports truncation" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_truncated")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let first = anvil.transport.TurnStream.next(mut stream)?
+        match first {
+            .Some(ev) => assert is_delta(ev, "Hello")
+            .None => assert false
+        }
+        let fault = next_fault(mut stream)?
+        assert fault.kind == .Truncated
+        let recs = recorded(port)?
+        assert recs.len() == 1
+    }
+}
+
+test "01.06 final unterminated stream record flushes then truncates" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_no_final_blank")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let first = anvil.transport.TurnStream.next(mut stream)?
+        match first {
+            .Some(ev) => assert is_delta(ev, "flushed")
+            .None => assert false
+        }
+        let fault = next_fault(mut stream)?
+        assert fault.kind == .Truncated
+    }
+}
+
+test "01.06 reset during a block surfaces a fault without fake completion" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_reset")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let first = anvil.transport.TurnStream.next(mut stream)?
+        match first {
+            .Some(ev) => assert is_delta(ev, "before reset")
+            .None => assert false
+        }
+        let fault = next_fault(mut stream)?
+        assert fault.kind != .Cancelled
+    }
+}
+
+test "01.06 unknown tags survive and malformed records fault at that record" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_unknown")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let events = drain_stream(mut stream)?
+        assert events.len() == 4
+        assert is_delta(events[0], "before")
+        match events[1] {
+            .Unknown { tag, raw } => {
+                assert tag == "tool/progress"
+                assert raw.contains("42")
+            }
+            _ => assert false
+        }
+        assert is_delta(events[2], "after")
+        assert is_completed(events[3])
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_malformed")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let first = anvil.transport.TurnStream.next(mut stream)?
+        match first {
+            .Some(ev) => assert is_delta(ev, "ok")
+            .None => assert false
+        }
+        let fault = next_fault(mut stream)?
+        assert fault.kind == .Schema
+        assert !fault.message.contains("not json")
+    }
+}
+
+test "01.06 heartbeat only intervals keep waiting and then complete" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_heartbeat")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        let first = anvil.transport.TurnStream.next(mut stream)?
+        match first {
+            .Some(ev) => assert is_completed(ev)
+            .None => assert false
+        }
+        assert anvil.transport.TurnStream.next(mut stream)?.is_none()
+    }
+}
+
+test "01.06 close cancels an open reader idempotently" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("stream_control_gate")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let stream = anvil.transport.Client.open_turn(c, "thr_01", minimal_start())?
+        anvil.transport.TurnStream.close(mut stream)
+        anvil.transport.TurnStream.close(mut stream)
+        let fault = next_fault(mut stream)?
+        assert fault.kind == .Cancelled
+        let recs = recorded(port)?
+        assert recs.len() == 1
+    }
+}

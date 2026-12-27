@@ -23,9 +23,9 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 01.01 | schema | review | 25 isolated passes across lane, integrated replay pending |
 | 01.02 | schema | review | 25 isolated passes across lane, integrated replay pending |
 | 01.03 | schema | review | 25 isolated passes across lane, integrated replay pending |
-| 01.04 | transport | pending | — |
-| 01.05 | transport | pending | — |
-| 01.06 | transport | pending | — |
+| 01.04 | transport | review | 49 passes with schema, integrated replay pending |
+| 01.05 | transport | review | 49 passes with schema, integrated replay pending |
+| 01.06 | transport | review | 49 passes with schema, integrated replay pending |
 | 02.01 | runtime | pending | — |
 | 02.02 | shell | pending | — |
 | 02.03 | shell | pending | — |
@@ -52,7 +52,7 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 06.03 | memory | pending | — |
 | 06.04 | memory | pending | — |
 | 06.05 | memory | pending | — |
-| 07.01 | transport | pending | — |
+| 07.01 | transport | review | 49 passes with schema, integrated replay pending |
 | 07.02 | files | review | 29 isolated passes across lane, integrated replay pending |
 | 07.03 | files | review | 29 isolated passes across lane, integrated replay pending |
 | 07.04 | files | review | 29 isolated passes across lane, integrated replay pending |
@@ -91,7 +91,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 |---|---|---|---|---|---|---|---|
 | 1 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Adf23e764-23f4-46f0-83b6-c3049e26f52b | host | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 2 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A67cfce80-5ec0-4da8-b1e5-12fd7a23f00d | schema | Under review | codecs submitted | 25 isolated passes, 72 fixtures | pending | transport replay |
-| 3 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A72dee8e5-53c5-47ad-a068-c39eb5091af6 | transport | Repairing | source submitted | check exit 1 | pending | stale retry |
+| 3 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A72dee8e5-53c5-47ad-a068-c39eb5091af6 | transport | Under review | source submitted | 49 isolated passes | pending | real backend replay |
 | 4 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A7d272c2e-4f36-40b2-baba-c2af275a2a0a | runtime | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 5 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A843b329a-743d-4e3b-9982-bed64c4b1087 | shell | Awaiting build | pending review | pending | pending | results outstanding |
 | 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Under review | source submitted | 28 isolated passes | pending | native host replay |
@@ -249,3 +249,9 @@ Composer 184368185c6049c68c38f9df89ba6f70 passed 28/28 and files
 a1197580a75b4d78b48808f939fb5238 passed 29/29. Hashes matched. Draft
 persistence, picker, drop, save and send require native integration.
 Quality and preferences standalone checks passed in 53d867c2 and 76daecdf.
+
+### Transport source checkpoint
+
+Snapshot efe83ca18d1f49da90d6a9c827b2dd1f passed 49/49 with schema.
+Lead verified matching source, contracts, fixtures and test content.
+Native application and real backend replay remain open.

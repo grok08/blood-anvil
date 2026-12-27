@@ -1,0 +1,322 @@
+namespace anvil.tests.transport
+
+// Behavior 07.01: multipart upload, binary download, bounded reads and
+// staged-file deletion.
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn multipart_boundary(content_type: str) -> str {
+    let marker = "boundary="
+    let at = content_type.find(marker) ?? content_type.len()
+    if at == content_type.len() {
+        return ""
+    }
+    let start = at + marker.len()
+    content_type[start..content_type.len()].clone()
+}
+
+test "07.01 binary fixture uploads with thread and downloads byte for byte" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_binary")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let fixture = read_fixture_bytes("fixtures/transport/binary.bin")?
+        let record = anvil.transport.Client.upload_attachment(c, .Some("thr_1"), "binary.bin", "application/octet-stream", fixture)?
+        assert record.id == "att_binary01"
+        assert opt_is(record.thread_id, "thr_1")
+        assert record.turn_id.is_none()
+        assert record.filename == "binary.bin"
+        assert record.mime_type == "application/octet-stream"
+        assert record.size_bytes == fixture.len()
+        assert record.kind == .Binary
+        let downloaded = anvil.transport.Client.download_attachment(c, "att_binary01")?
+        assert bytes_eq(downloaded.data, fixture)
+        assert downloaded.content_type == "application/octet-stream"
+        assert opt_is(downloaded.filename, "binary.bin")
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert recs[0].method == "POST"
+        assert recs[0].target == "/api/attachments"
+        assert opt_is(recs[0].accept, "application/json")
+        let ct = recs[0].content_type ?? ""
+        assert ct.starts_with("multipart/form-data; boundary=")
+        let boundary = multipart_boundary(ct)
+        assert boundary.len() > 0
+        assert recs[0].parts.len() == 2
+        let file = recs[0].parts[0]
+        assert file.name == "file"
+        assert opt_is(file.filename, "binary.bin")
+        assert opt_is(file.content_type, "application/octet-stream")
+        assert file.size == fixture.len()
+        assert file.hex == bytes_hex(fixture)
+        assert file.disposition_raw == "form-data; name=\"file\"; filename=\"binary.bin\""
+        let thread = recs[0].parts[1]
+        assert thread.name == "threadId"
+        assert opt_is(thread.text, "thr_1")
+        assert recs[1].method == "GET"
+        assert recs[1].target == "/api/attachments/att_binary01"
+        assert opt_is(recs[1].accept, "*/*")
+        assert recs[1].body_len == 0
+    }
+}
+
+test "07.01 non ascii filename is raw utf8 and omitted thread part is absent" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_unicode")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let payload: Vec<u8> = [0, 255, 65]
+        let name = "café-日本語 résumé.bin"
+        let record = anvil.transport.Client.upload_attachment(c, .None, name, "application/octet-stream", payload)?
+        assert record.filename == name
+        assert record.thread_id.is_none()
+        let downloaded = anvil.transport.Client.download_attachment(c, "att_unicode1")?
+        assert bytes_eq(downloaded.data, payload)
+        assert downloaded.content_type == "application/octet-stream"
+        assert opt_is(downloaded.filename, name)
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert recs[0].parts.len() == 1
+        let file = recs[0].parts[0]
+        assert file.name == "file"
+        assert opt_is(file.filename, name)
+        assert file.hex == "00ff41"
+        assert !file.disposition_raw.contains("filename*=")
+        assert !contains_part_name(recs[0].parts, "threadId")
+        assert recs[1].target == "/api/attachments/att_unicode1"
+    }
+}
+
+priv fn contains_part_name(parts: [RecordedPart], want: str) -> bool {
+    let found = false
+    for part in parts {
+        if part.name == want {
+            found = true
+        }
+    }
+    found
+}
+
+test "07.01 unsafe filename characters cannot inject part headers" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_unsafe")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let unsafe_name = "bad\"\r\nX-Injected: yes\\\n.bin"
+        let record = anvil.transport.Client.upload_attachment(c, .None, unsafe_name, "application/octet-stream", b"*")?
+        assert record.filename == "bad___X-Injected: yes__.bin"
+        let recs = recorded(port)?
+        assert recs.len() == 1
+        assert header_count(recs[0], "x-injected") == 0
+        assert header_count(recs[0], "content-type") == 1
+        assert recs[0].parts.len() == 1
+        let file = recs[0].parts[0]
+        assert opt_is(file.filename, "bad___X-Injected: yes__.bin")
+        assert !file.disposition_raw.contains("\r")
+        assert !file.disposition_raw.contains("\n")
+        assert file.hex == "2a"
+    }
+}
+
+test "07.01 invalid attachment inputs are rejected before any request" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_unsafe")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let no_bytes: Vec<u8> = []
+        let blank_name = try anvil.transport.Client.upload_attachment(c, .None, "   ", "text/plain", no_bytes)
+        match blank_name { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let bad_mime = try anvil.transport.Client.upload_attachment(c, .None, "x.bin", "text/plain\r\nX-Evil: 1", no_bytes)
+        match bad_mime { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let blank_thread = try anvil.transport.Client.upload_attachment(c, .Some("  "), "x.bin", "text/plain", b"\x01")
+        match blank_thread { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let control_thread = try anvil.transport.Client.upload_attachment(c, .Some("thr\nx"), "x.bin", "text/plain", b"\x01")
+        match control_thread { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let blank_download = try anvil.transport.Client.download_attachment(c, "")
+        match blank_download { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let blank_delete = try anvil.transport.Client.delete_attachment(c, "")
+        match blank_delete { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let over: Vec<u8> = Vec.filled(20_971_521, 0)
+        let oversized = try anvil.transport.Client.upload_attachment(c, .None, "over.bin", "application/octet-stream", over)
+        match oversized { .Ok(_) => assert false, .Err(f) => assert f.kind == .InvalidRequest }
+        let recs = recorded(port)?
+        assert recs.len() == 0
+    }
+}
+
+test "07.01 exactly 20 mib upload succeeds and oversized download is rejected before reading" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_20mib")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let exact: Vec<u8> = Vec.filled(20_971_520, 171)
+        let record = anvil.transport.Client.upload_attachment(c, .None, "exact.bin", "application/octet-stream", exact)?
+        assert record.size_bytes == 20_971_520
+        let recs = recorded(port)?
+        assert recs.len() == 1
+        assert recs[0].body_len > 20_971_520
+        assert recs[0].parts.len() == 1
+        let file = recs[0].parts[0]
+        assert file.size == 20_971_520
+        assert file.all_byte == .Some(171)
+        assert opt_is(file.filename, "exact.bin")
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_download_oversize")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.download_attachment(c, "att_huge0001")
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .Protocol
+        }
+        let recs = recorded(port)?
+        assert recs.len() == 1
+    }
+}
+
+test "07.01 server 413 404 and 409 map to typed http faults" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_413")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.upload_attachment(c, .None, "huge.bin", "application/octet-stream", b"\x01\x02\x03")
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(413)
+                assert f.message.contains("PayloadTooLarge")
+                assert !f.message.contains("20 MB limit")
+            }
+        }
+        let recs = recorded(port)?
+        assert recs.len() == 1
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_404")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let get_outcome = try anvil.transport.Client.download_attachment(c, "att_missing")
+        match get_outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(404)
+                assert f.message.contains("NotFound")
+            }
+        }
+        let del_outcome = try anvil.transport.Client.delete_attachment(c, "att_missing")
+        match del_outcome {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(404)
+            }
+        }
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert recs[0].method == "GET"
+        assert recs[1].method == "DELETE"
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_409_then_ok")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let linked = try anvil.transport.Client.delete_attachment(c, "att_linked01")
+        match linked {
+            .Ok(_) => assert false
+            .Err(f) => {
+                assert f.kind == .Http
+                assert f.http_status == .Some(409)
+                assert f.message.contains("Conflict")
+            }
+        }
+        anvil.transport.Client.delete_attachment(c, "att_unlinked")?
+        let recs = recorded(port)?
+        assert recs.len() == 2
+        assert recs[0].target == "/api/attachments/att_linked01"
+        assert recs[1].target == "/api/attachments/att_unlinked"
+    }
+}
+
+test "07.01 download metadata parses escaped utf8 and rfc5987 filenames" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_download_escape")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let downloaded = anvil.transport.Client.download_attachment(c, "att/a b?")?
+        assert bytes_eq(downloaded.data, b"hi")
+        assert downloaded.content_type == "text/plain; charset=utf-8"
+        assert opt_is(downloaded.filename, "café.txt")
+        let recs = recorded(port)?
+        assert recs.len() == 1
+        assert recs[0].target == "/api/attachments/att%2Fa%20b%3F"
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_download_disposition")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let ids: Vec<str> = ["xfilename", "quoted", "note", "star", "starfallback", "unicode", "escaped"]
+        let names: Vec<str> = ["right.bin", "café.bin", "right.bin", "right.bin", "café.bin", "日本語.bin", "a\"b\\c.bin"]
+        for i in 0..ids.len() {
+            let downloaded = anvil.transport.Client.download_attachment(c, ids[i])?
+            assert opt_is(downloaded.filename, names[i])
+            assert bytes_eq(downloaded.data, b"\x01\x02\x03")
+        }
+    }
+}
+
+test "07.01 truncated download and false deletion are typed faults" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_download_truncated")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.download_attachment(c, "att_short")
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .Truncated
+        }
+    }
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_delete_false")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let outcome = try anvil.transport.Client.delete_attachment(c, "att_unlinked")
+        match outcome {
+            .Ok(_) => assert false
+            .Err(f) => assert f.kind == .Schema
+        }
+    }
+}
+
+test "07.01 multipart boundary avoids payload collision and preserves bytes" {
+    provide { std.sys.Host } {
+        let (child, port) = start_server("attach_boundary_collision")?
+        defer std.sys.IoChild.abort(move child)
+        let c = anvil.transport.Client.new(base_url(port))?
+        let payload = std.bytes.of_str("prefix ----anvil-blood-boundary\r\n--suffix")
+        let record = anvil.transport.Client.upload_attachment(c, .None, "collide.bin", "application/octet-stream", payload)?
+        assert record.size_bytes == payload.len()
+        let recs = recorded(port)?
+        assert recs.len() == 1
+        let ct = recs[0].content_type ?? ""
+        let boundary = multipart_boundary(ct)
+        assert boundary == "----anvil-blood-boundaryx"
+        assert recs[0].parts.len() == 1
+        let file = recs[0].parts[0]
+        assert file.size == payload.len()
+        assert file.hex == bytes_hex(payload)
+        assert opt_is(file.filename, "collide.bin")
+    }
+}

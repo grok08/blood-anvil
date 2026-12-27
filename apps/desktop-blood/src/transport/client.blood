@@ -1,0 +1,1993 @@
+namespace anvil.transport
+
+// Loopback HTTP/1.1 transport, REST client, turn streams and attachment
+// transfer for Blood Anvil (behaviors 01.05, 01.06 and 07.01).
+// Every request opens its own short-lived loopback connection. Responses are
+// framed and bounded before decoding; streams stay incremental with no whole
+// turn timeout.
+
+// ---------------------------------------------------------------------------
+// Public client and value types
+// ---------------------------------------------------------------------------
+
+pub struct Client {
+    base_url: str
+    authority: str
+    port: u16
+    v6: bool
+}
+
+pub struct DownloadedAttachment {
+    pub content_type: str
+    pub data: Vec<u8>
+    pub filename: Option<str>
+}
+
+pub struct TurnStream {
+    raw: i32
+    parser: SseParser
+    pending: Vec<anvil.contracts.TurnEvent>
+    raw_pending: std.bytes.Bytes
+    decoded_pending: std.bytes.Bytes
+    mode: u8
+    remaining: u64
+    chunk_state: u8
+    body_done: bool
+    eof: bool
+    finished: bool
+    done: bool
+    closed: bool
+}
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+priv const MAX_RESPONSE_BODY_BYTES: u64 = 8_388_608
+priv const MAX_ERROR_PREVIEW_BYTES: u64 = 4_096
+priv const MAX_HEADER_BYTES: u64 = 65_536
+priv const READ_CHUNK_BYTES: u64 = 8_192
+priv const CONNECT_TIMEOUT_SECS: i64 = 5
+priv const HEX_DIGITS: str = "0123456789ABCDEF"
+
+// ---------------------------------------------------------------------------
+// Faults and small pure helpers
+// ---------------------------------------------------------------------------
+
+priv fn invalid_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .InvalidRequest, message: message.clone() }
+}
+
+priv fn schema_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Schema, message: message.clone() }
+}
+
+priv fn codec_fault(path: str) -> anvil.contracts.Fault {
+    let schema_path: Option<str> = if path.len() == 0 { .None } else { .Some(path.clone()) }
+    anvil.contracts.Fault {
+        kind: .Schema
+        message: "invalid server response"
+        schema_path: schema_path
+    }
+}
+
+priv fn transport_fault(method: str, path: str) -> anvil.contracts.Fault {
+    let message: str = "$method $path transport failure"
+    anvil.contracts.Fault { kind: .Transport, message: message }
+}
+
+priv fn timeout_fault(method: str, path: str) -> anvil.contracts.Fault {
+    let message: str = "$method $path timed out"
+    anvil.contracts.Fault { kind: .Transport, message: message }
+}
+
+priv fn cancelled_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Cancelled, message: message.clone() }
+}
+
+priv fn truncated_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Truncated, message: message.clone() }
+}
+
+priv fn protocol_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Protocol, message: message.clone() }
+}
+
+priv fn io_kind_fault(kind: std.sys.IoKind, method: str, path: str) -> anvil.contracts.Fault {
+    match kind {
+        .TimedOut => timeout_fault(method, path)
+        .Other { code } => if code == std.os.ECANCELED {
+            cancelled_fault("$method $path was cancelled")
+        } else {
+            transport_fault(method, path)
+        }
+        _ => transport_fault(method, path)
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_range_eq_ci(s: str, from: u64, lit: str) -> bool {
+    if from + lit.len() > s.len() {
+        return false
+    }
+    for i in 0..lit.len() {
+        if ascii_lower_byte(s.byte(from + i)) != ascii_lower_byte(lit.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_contains_ci(haystack: str, needle: str) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let last = haystack.len() - needle.len()
+    for i in 0..=last {
+        if ascii_range_eq_ci(haystack, i, needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let _ = c
+        n += 1
+    }
+    n
+}
+
+priv fn has_control_chars(s: str) -> bool {
+    for c in s.chars() {
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn encode_rfc3986(value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 8)
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_DIGITS.byte((b >> 4).to_u64()))
+            out.push_byte(HEX_DIGITS.byte((b & 15).to_u64()))
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+// ---------------------------------------------------------------------------
+// Endpoint validation
+// ---------------------------------------------------------------------------
+
+pub fn Client.new(base_url: str) -> Client fails { anvil.contracts.Fault } {
+    parse_endpoint(base_url)?
+}
+
+pub fn Client.base_url(c: Client) -> str {
+    c.base_url.clone()
+}
+
+priv fn invalid_endpoint() -> anvil.contracts.Fault {
+    invalid_fault("endpoint must be an http:// loopback origin with an explicit port")
+}
+
+priv fn parse_endpoint(base_url: str) -> Client fails { anvil.contracts.Fault } {
+    let n = base_url.len()
+    if n < 9 {
+        fail invalid_endpoint()
+    }
+    for i in 0..n {
+        let b = base_url.byte(i)
+        if b <= 0x20 || b >= 0x7F {
+            fail invalid_endpoint()
+        }
+    }
+    if base_url.contains("#") || base_url.contains("?") || base_url.contains("@") {
+        fail invalid_endpoint()
+    }
+    if !ascii_range_eq_ci(base_url, 0, "http://") {
+        fail invalid_endpoint()
+    }
+    let start: u64 = 7
+    let slash = std.text.find_byte_in(base_url, start, n, '/')
+    if slash < n && slash != n - 1 {
+        fail invalid_endpoint()
+    }
+    let end = if slash < n { slash } else { n }
+    if end <= start {
+        fail invalid_endpoint()
+    }
+    let authority: str = base_url[start..end].clone()
+    if authority.len() == 0 {
+        fail invalid_endpoint()
+    }
+    if authority.byte(0) == '[' {
+        let close = std.text.find_byte_in(authority, 1, authority.len(), ']')
+        if close == authority.len() {
+            fail invalid_endpoint()
+        }
+        let host: str = authority[1..close]
+        if host != "::1" {
+            fail invalid_endpoint()
+        }
+        if close + 2 >= authority.len() || authority.byte(close + 1) != ':' {
+            fail invalid_endpoint()
+        }
+        let port_text: str = authority[(close + 2)..authority.len()]
+        let port = parse_port(port_text)?
+        Client {
+            base_url: normalized_origin(authority)
+            authority: authority
+            port: port
+            v6: true
+        }
+    } else {
+        let colon = std.text.find_byte_in(authority, 0, authority.len(), ':')
+        if colon == authority.len() {
+            fail invalid_endpoint()
+        }
+        if std.text.find_byte_in(authority, colon + 1, authority.len(), ':') != authority.len() {
+            fail invalid_endpoint()
+        }
+        let host: str = authority[0..colon]
+        if !(host == "127.0.0.1" || ascii_eq_ci(host, "localhost")) {
+            fail invalid_endpoint()
+        }
+        let port_text: str = authority[(colon + 1)..authority.len()]
+        let port = parse_port(port_text)?
+        Client {
+            base_url: normalized_origin(authority)
+            authority: authority
+            port: port
+            v6: false
+        }
+    }
+}
+
+priv fn normalized_origin(authority: str) -> str {
+    let origin: str = "http://"
+    origin.push(authority)
+    origin
+}
+
+priv fn parse_port(text: str) -> u16 fails { anvil.contracts.Fault } {
+    if text.len() == 0 || text.len() > 5 {
+        fail invalid_endpoint()
+    }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail invalid_endpoint()
+        }
+    }
+    let value = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => fail invalid_endpoint()
+        std.Overflow { .. } => fail invalid_endpoint()
+    }
+    if value < 1 || value > 65_535 {
+        fail invalid_endpoint()
+    }
+    value.to_u16()
+}
+
+// ---------------------------------------------------------------------------
+// Socket primitives and HTTP framing
+// ---------------------------------------------------------------------------
+
+priv fn close_socket(raw: i32) needs { std.sys.Net } {
+    if raw >= 0 {
+        let fd = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn connect_client(c: Client, method: str, path: str) -> i32 needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let addr = if c.v6 {
+        std.sys.SocketAddr.localhost_v6(c.port)
+    } else {
+        std.sys.SocketAddr.localhost(c.port)
+    }
+    let timeout = std.os.Timespec { sec: CONNECT_TIMEOUT_SECS, nsec: 0 }
+    let fd = try {
+        std.sys.Net.connect(addr, .Some(timeout))?
+    } catch {
+        std.sys.IoError { kind, path: _ } => fail io_kind_fault(kind, method, path)
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn send_all(raw: i32, method: str, path: str, data: std.bytes.Bytes) needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let fd = std.os.from_raw(raw)
+    let at: u64 = 0
+    let failed: Option<std.sys.IoKind> = loop {
+        if at == data.len() {
+            break .None
+        }
+        let res = try std.sys.Net.send_from(fd, data, at)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    break .Some(std.sys.IoKind.BrokenPipe)
+                }
+                at += n
+                continue
+            }
+            .Err(e) => {
+                if e.kind.is_interrupted() {
+                    continue
+                }
+                break .Some(e.kind)
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    match failed {
+        .Some(kind) => fail io_kind_fault(kind, method, path)
+        .None => {}
+    }
+}
+
+priv fn recv_once(raw: i32, mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let fd = std.os.from_raw(raw)
+    let outcome: Result<u64, std.sys.IoKind> = loop {
+        let res = try std.sys.Net.recv_upto(fd, mut buf, max_bytes)
+        match res {
+            .Ok(n) => break .Ok(n),
+            .Err(e) => {
+                if e.kind.is_interrupted() {
+                    continue
+                }
+                break .Err(e.kind)
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    match outcome {
+        .Ok(n) => n
+        .Err(kind) => fail io_kind_fault(kind, "stream", "read")
+    }
+}
+
+priv fn recv_append(raw: i32, mut buf: std.bytes.Bytes, max_bytes: u64) -> u64 needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    recv_once(raw, mut buf, max_bytes)?
+}
+
+priv fn send_request(
+    raw: i32,
+    method: str,
+    path: str,
+    authority: str,
+    accept: str,
+    content_type: str,
+    body: [u8],
+    has_body: bool,
+) needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let tx = std.bytes.Bytes.with_capacity(body.len() + path.len() + 256)
+    tx.push_str(method)
+    tx.push_byte(' ')
+    tx.push_str(path)
+    tx.push_str(" HTTP/1.1\r\nHost: ")
+    tx.push_str(authority)
+    tx.push_str("\r\nConnection: close\r\nAccept: ")
+    tx.push_str(accept)
+    tx.push_str("\r\nUser-Agent: anvil-blood/0.1.0\r\n")
+    if content_type.len() > 0 {
+        tx.push_str("Content-Type: ")
+        tx.push_str(content_type)
+        tx.push_str("\r\n")
+    }
+    if has_body {
+        tx.push_str("Content-Length: ")
+        tx.push_u64(body.len())
+        tx.push_str("\r\n")
+    }
+    tx.push_str("\r\n")
+    if has_body {
+        tx.push_bytes(body)
+    }
+    send_all(raw, method, path, tx)?
+}
+
+priv struct Head {
+    status: u16
+    content_type: str
+    content_disposition: str
+    content_length: Option<u64>
+    chunked: bool
+}
+
+priv fn header_terminator(buf: std.bytes.Bytes) -> (u64, u64) {
+    let len = buf.len()
+    let crlf = std.bytes.find(buf, 0, len, b"\r\n\r\n")
+    let lflf = std.bytes.find(buf, 0, len, b"\n\n")
+    if crlf < len && (crlf <= lflf) {
+        return (crlf, 4)
+    }
+    if lflf < len {
+        return (lflf, 2)
+    }
+    (len, 0)
+}
+
+priv fn read_head(raw: i32, method: str, path: str) -> (Head, Vec<u8>) needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let term: (u64, u64) = loop {
+        let (at, sep_len) = header_terminator(buf)
+        if sep_len > 0 {
+            break (at, sep_len)
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            fail protocol_fault("response headers exceed limit")
+        }
+        let n = recv_append(raw, mut buf, READ_CHUNK_BYTES)?
+        if n == 0 {
+            fail truncated_fault("connection closed before response headers")
+        }
+    }
+    let end = term.0
+    let sep_len = term.1
+    let head_text = std.text.from_utf8_lossy(buf.view_range(0, end))
+    let leftover_start = end + sep_len
+    let leftover_len = buf.len()
+    let leftover: Vec<u8> = []
+    if leftover_start < leftover_len {
+        leftover.push_bytes(buf.view_range(leftover_start, leftover_len))
+    }
+    let head = parse_head_text(head_text, method, path)?
+    (head, leftover)
+}
+
+priv fn parse_head_text(text: str, method: str, path: str) -> Head fails { anvil.contracts.Fault } {
+    let lines = text.split("\n")
+    if lines.len() == 0 {
+        fail protocol_fault("missing HTTP status line")
+    }
+    let first = lines[0].trim()
+    let space = std.text.find_byte_in(first, 0, first.len(), ' ')
+    if space == first.len() {
+        fail protocol_fault("malformed HTTP status line")
+    }
+    let version: str = first[0..space]
+    if !(version.starts_with("HTTP/1.") || version == "HTTP/1") {
+        fail protocol_fault("unsupported HTTP version")
+    }
+    let rest = first[(space + 1)..first.len()].trim()
+    if rest.len() < 3 {
+        fail protocol_fault("malformed HTTP status code")
+    }
+    let code_text: str = rest[0..3]
+    for i in 0..code_text.len() {
+        let b = code_text.byte(i)
+        if b < '0' || b > '9' {
+            fail protocol_fault("malformed HTTP status code")
+        }
+    }
+    let code = try {
+        std.num.parse_u64(code_text)?
+    } catch {
+        std.Malformed { .. } => fail protocol_fault("malformed HTTP status code")
+        std.Overflow { .. } => fail protocol_fault("malformed HTTP status code")
+    }
+    if code < 100 || code > 999 {
+        fail protocol_fault("malformed HTTP status code")
+    }
+    let status = code.to_u16()
+
+    let content_type: str = ""
+    let content_disposition: str = ""
+    let content_length: Option<u64> = .None
+    let chunked = false
+
+    for i in 1..lines.len() {
+        let raw_line = lines[i]
+        let line = raw_line.trim()
+        if line.len() == 0 {
+            continue
+        }
+        let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+        if colon == line.len() || colon == 0 {
+            fail protocol_fault("malformed HTTP header")
+        }
+        let name = line[0..colon].trim()
+        let value: str = line[(colon + 1)..line.len()].trim().clone()
+        if ascii_eq_ci(name, "content-length") {
+            let parsed = parse_decimal_u64(value)?
+            let conflict = match content_length {
+                .Some(existing) => existing != parsed
+                .None => false
+            }
+            if conflict {
+                fail protocol_fault("conflicting content-length headers")
+            }
+            if content_length.is_none() {
+                content_length = .Some(parsed)
+            }
+        } else if ascii_eq_ci(name, "transfer-encoding") {
+            if ascii_contains_ci(value, "chunked") {
+                chunked = true
+            } else if !ascii_eq_ci(value, "identity") && value.len() > 0 {
+                fail protocol_fault("unsupported transfer encoding")
+            }
+        } else if ascii_eq_ci(name, "content-type") {
+            content_type = value
+        } else if ascii_eq_ci(name, "content-disposition") {
+            content_disposition = value
+        }
+    }
+
+    Head {
+        status: status
+        content_type: content_type
+        content_disposition: content_disposition
+        content_length: content_length
+        chunked: chunked
+    }
+}
+
+priv fn parse_decimal_u64(text: str) -> u64 fails { anvil.contracts.Fault } {
+    if text.len() == 0 {
+        fail protocol_fault("invalid numeric header")
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' {
+            fail protocol_fault("invalid numeric header")
+        }
+        if value > (std.u64.MAX - (b - '0').to_u64()) / 10 {
+            fail protocol_fault("numeric header overflow")
+        }
+        value = value * 10 + (b - '0').to_u64()
+    }
+    value
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_chunk_size(line: str) -> u64 fails { anvil.contracts.Fault } {
+    let semi = std.text.find_byte_in(line, 0, line.len(), ';')
+    let token: view str = line[0..semi].trim()
+    if token.len() == 0 || token.len() > 16 {
+        fail protocol_fault("malformed chunk size")
+    }
+    let size: u64 = 0
+    for i in 0..token.len() {
+        let nib = match hex_nibble(token.byte(i)) {
+            .Some(v) => v
+            .None => fail protocol_fault("malformed chunk size")
+        }
+        if size > (std.u64.MAX >> 4) {
+            fail protocol_fault("chunk size overflow")
+        }
+        size = (size << 4) | nib.to_u64()
+    }
+    size
+}
+
+priv fn ensure_buffered(raw: i32, mut buf: std.bytes.Bytes, need: u64) needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    while buf.len() < need {
+        let n = recv_append(raw, mut buf, READ_CHUNK_BYTES)?
+        if n == 0 {
+            fail truncated_fault("connection closed during response body")
+        }
+    }
+}
+
+priv fn read_chunk_line(raw: i32, mut buf: std.bytes.Bytes) -> str needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    loop {
+        let len = buf.len()
+        let nl = std.bytes.find_byte(buf, 0, len, '\n')
+        if nl < len {
+            let raw_end = if nl > 0 && buf.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+            let line = try {
+                std.text.from_utf8_slice(buf.view_range(0, raw_end))?
+            } catch {
+                std.Malformed { .. } => fail protocol_fault("malformed chunk line")
+            }
+            buf.consume(nl + 1)
+            return line
+        }
+        if buf.len() > 4096 {
+            fail protocol_fault("chunk line exceeds limit")
+        }
+        let n = recv_append(raw, mut buf, READ_CHUNK_BYTES)?
+        if n == 0 {
+            fail truncated_fault("connection closed during chunked body")
+        }
+    }
+}
+
+priv fn read_chunked_body(raw: i32, initial: Vec<u8>, limit: u64) -> Vec<u8> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let buf = std.bytes.Bytes.with_capacity(initial.len() + 64)
+    buf.push_bytes(initial)
+    let body: Vec<u8> = []
+    let total: u64 = 0
+    loop {
+        let line = read_chunk_line(raw, mut buf)?
+        let size = parse_chunk_size(line)?
+        if size == 0 {
+            loop {
+                let trailer = read_chunk_line(raw, mut buf)?
+                if trailer.len() == 0 {
+                    break
+                }
+            }
+            break
+        }
+        if size > limit - total {
+            fail protocol_fault("response body exceeds limit")
+        }
+        let remaining: u64 = size
+        while remaining > 0 {
+            if buf.len() == 0 {
+                let n = recv_append(raw, mut buf, READ_CHUNK_BYTES)?
+                if n == 0 {
+                    fail truncated_fault("connection closed during chunk data")
+                }
+            }
+            let take = if buf.len() < remaining { buf.len() } else { remaining }
+            body.push_bytes(buf.view_range(0, take))
+            buf.consume(take)
+            remaining -= take
+        }
+        ensure_buffered(raw, mut buf, 2)?
+        let c0 = buf.byte(0)
+        let c1 = buf.byte(1)
+        if c0 != '\r' || c1 != '\n' {
+            fail protocol_fault("malformed chunk terminator")
+        }
+        buf.consume(2)
+        total += size
+    }
+    body
+}
+
+priv fn read_fixed_body(raw: i32, initial: Vec<u8>, length: u64, limit: u64) -> Vec<u8> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    if length > limit {
+        fail protocol_fault("response body exceeds limit")
+    }
+    let body: Vec<u8> = []
+    let have = if initial.len() > length { length } else { initial.len() }
+    if have > 0 {
+        body.push_bytes(initial[0..have])
+    }
+    let remaining = length - have
+    let temp = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    let left = remaining
+    while left > 0 {
+        temp.clear()
+        let want = if left < READ_CHUNK_BYTES { left } else { READ_CHUNK_BYTES }
+        let n = recv_once(raw, mut temp, want)?
+        if n == 0 {
+            fail truncated_fault("connection closed during response body")
+        }
+        body.push_bytes(temp.view_of())
+        left -= n
+    }
+    let _ = temp
+    body
+}
+
+priv fn read_to_eof(raw: i32, initial: Vec<u8>, limit: u64) -> Vec<u8> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    if initial.len() > limit {
+        fail protocol_fault("response body exceeds limit")
+    }
+    let body: Vec<u8> = []
+    if initial.len() > 0 {
+        body.push_bytes(initial)
+    }
+    let temp = std.bytes.Bytes.with_capacity(READ_CHUNK_BYTES)
+    loop {
+        if body.len() > limit {
+            fail protocol_fault("response body exceeds limit")
+        }
+        temp.clear()
+        let n = recv_once(raw, mut temp, READ_CHUNK_BYTES)?
+        if n == 0 {
+            break
+        }
+        let projected = body.len() + temp.len()
+        if projected > limit {
+            fail protocol_fault("response body exceeds limit")
+        }
+        body.push_bytes(temp.view_of())
+    }
+    let _ = temp
+    body
+}
+
+priv fn read_success_body(raw: i32, method: str, path: str, head: Head, initial: Vec<u8>, limit: u64) -> Vec<u8> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let _ = method
+    let _ = path
+    if head.chunked {
+        read_chunked_body(raw, initial, limit)?
+    } else {
+        match head.content_length {
+            .Some(length) => read_fixed_body(raw, initial, length, limit)?
+            .None => read_to_eof(raw, initial, limit)?
+        }
+    }
+}
+
+// Tolerant pure decoder for an error preview that may be chunked.
+priv fn decode_chunked_preview(raw: [u8], limit: u64) -> (Vec<u8>, bool) {
+    let body: Vec<u8> = []
+    let pos: u64 = 0
+    let complete = false
+    let failed = false
+    let len = raw.len()
+    loop {
+        if pos >= len || failed || complete {
+            break
+        }
+        let nl = std.bytes.find_byte(raw, pos, len, '\n')
+        if nl == len {
+            break
+        }
+        let end = if nl > pos && raw[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = try {
+            std.text.from_utf8_slice(raw[pos..end])?
+        } catch {
+            std.Malformed { .. } => ""
+        }
+        pos = nl + 1
+        if line.len() == 0 {
+            break
+        }
+        let size = try {
+            parse_chunk_size(line)?
+        } catch {
+            anvil.contracts.Fault { kind: _, message: _, http_status: _, schema_path: _ } => {
+                failed = true
+                break
+            }
+        }
+        if size == 0 {
+            loop {
+                let tnl = std.bytes.find_byte(raw, pos, len, '\n')
+                if tnl == len {
+                    break
+                }
+                let tend = if tnl > pos && raw[tnl - 1] == '\r' { tnl - 1 } else { tnl }
+                let tline = try {
+                    std.text.from_utf8_slice(raw[pos..tend])?
+                } catch {
+                    std.Malformed { .. } => ""
+                }
+                pos = tnl + 1
+                if tline.len() == 0 {
+                    complete = true
+                    break
+                }
+            }
+            break
+        }
+        if size > limit - body.len() {
+            failed = true
+            break
+        }
+        if pos + size > len {
+            let avail = len - pos
+            let take = if avail < size { avail } else { size }
+            if take > 0 {
+                body.push_bytes(raw[pos..(pos + take)])
+            }
+            failed = true
+            break
+        }
+        body.push_bytes(raw[pos..(pos + size)])
+        pos += size
+        if pos + 2 > len || raw[pos] != '\r' || raw[pos + 1] != '\n' {
+            failed = true
+            break
+        }
+        pos += 2
+    }
+    let ok = complete && !failed && body.len() <= limit
+    (body, ok)
+}
+
+priv fn read_error_preview(raw: i32, head: Head, initial: Vec<u8>) -> (Vec<u8>, bool) needs { std.sys.Net } {
+    let limit = MAX_ERROR_PREVIEW_BYTES
+    let collected = std.bytes.Bytes.with_capacity(initial.len() + 64)
+    collected.push_bytes(initial)
+    if head.chunked {
+        let raw_cap: u64 = 32_768
+        let exceeded = false
+        let read_failed = false
+        let complete = false
+        let (_, first_done) = decode_chunked_preview(collected.view_of(), limit)
+        if first_done {
+            complete = true
+        } else {
+            loop {
+                if collected.len() >= raw_cap {
+                    exceeded = true
+                    break
+                }
+                let n = try {
+                    recv_once(raw, mut collected, READ_CHUNK_BYTES)?
+                } catch {
+                    anvil.contracts.Fault { kind: _, message: _, http_status: _, schema_path: _ } => {
+                        read_failed = true
+                        break
+                    }
+                }
+                if n == 0 {
+                    break
+                }
+                let (_, done) = decode_chunked_preview(collected.view_of(), limit)
+                if done {
+                    complete = true
+                    break
+                }
+            }
+        }
+        let (decoded, decoded_ok) = decode_chunked_preview(collected.view_of(), limit)
+        let ok = (complete || decoded_ok) && !read_failed && !exceeded && decoded_ok && decoded.len() <= limit
+        let preview: Vec<u8> = []
+        let take = if decoded.len() > limit { limit } else { decoded.len() }
+        if take > 0 {
+            preview.push_bytes(decoded[0..take])
+        }
+        (preview, ok)
+    } else {
+        let cap = limit + 1
+        let buf = std.bytes.Bytes.with_capacity(collected.len() + 64)
+        buf.push_bytes(collected)
+        let eof = false
+        let read_failed = false
+        let exceeded = false
+        if buf.len() > cap {
+            buf.truncate(cap)
+        }
+        let declared_target: Option<u64> = match head.content_length {
+            .Some(n) => if n <= cap { .Some(n) } else { .Some(cap) }
+            .None => .None
+        }
+        match declared_target {
+            .Some(target) => {
+                while buf.len() < target {
+                    let n = try {
+                        recv_once(raw, mut buf, READ_CHUNK_BYTES)?
+                    } catch {
+                        anvil.contracts.Fault { kind: _, message: _, http_status: _, schema_path: _ } => {
+                            read_failed = true
+                            break
+                        }
+                    }
+                    if n == 0 {
+                        eof = true
+                        break
+                    }
+                }
+            }
+            .None => {
+                loop {
+                    if buf.len() >= cap {
+                        exceeded = true
+                        break
+                    }
+                    let n = try {
+                        recv_once(raw, mut buf, READ_CHUNK_BYTES)?
+                    } catch {
+                        anvil.contracts.Fault { kind: _, message: _, http_status: _, schema_path: _ } => {
+                            read_failed = true
+                            break
+                        }
+                    }
+                    if n == 0 {
+                        eof = true
+                        break
+                    }
+                }
+            }
+        }
+        let preview: Vec<u8> = []
+        let take = if buf.len() > limit { limit } else { buf.len() }
+        if take > 0 {
+            preview.push_bytes(buf.view_range(0, take))
+        }
+        let complete = match head.content_length {
+            .Some(declared) => !read_failed && !exceeded && declared <= limit && buf.len() >= declared
+            .None => eof && !read_failed && !exceeded && buf.len() <= limit
+        }
+        (preview, complete)
+    }
+}
+
+priv fn decode_error_code(preview: Vec<u8>, complete: bool) -> str {
+    if !complete || preview.len() == 0 {
+        return ""
+    }
+    let text = try {
+        std.text.from_utf8(preview)?
+    } catch {
+        std.Malformed { .. } => return ""
+    }
+    let decoded = try {
+        anvil.schema.decode_error_body(text)?
+    } catch {
+        anvil.schema.CodecError { path: _, message: _ } => return ""
+    }
+    let error = decoded.error.clone()
+    if error.len() == 0 || error.len() > 80 {
+        return ""
+    }
+    for i in 0..error.len() {
+        let b = error.byte(i)
+        if b < 0x20 || b >= 0x7F {
+            return ""
+        }
+    }
+    error
+}
+
+priv fn http_fault(status: u16, preview: Vec<u8>, complete: bool) -> anvil.contracts.Fault {
+    let code = decode_error_code(preview, complete)
+    let message: str = "HTTP "
+    std.text.push_u64(mut message, status.to_u64())
+    if code.len() > 0 {
+        message.push(": ")
+        message.push(code)
+    }
+    anvil.contracts.Fault {
+        kind: .Http
+        message: message
+        http_status: .Some(status)
+    }
+}
+
+priv fn request_full(
+    c: Client,
+    method: str,
+    path: str,
+    accept: str,
+    content_type: str,
+    body: Vec<u8>,
+    has_body: bool,
+    limit: u64,
+) -> (Head, Vec<u8>) needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let raw = connect_client(c, method, path)?
+    defer close_socket(raw)
+    send_request(raw, method, path, c.authority, accept, content_type, body, has_body)?
+    let (head, leftover) = read_head(raw, method, path)?
+    if head.status < 200 || head.status >= 300 {
+        let (preview, complete) = read_error_preview(raw, head, leftover)
+        fail http_fault(head.status, preview, complete)
+    }
+    let data = read_success_body(raw, method, path, head, leftover, limit)?
+    (head, data)
+}
+
+priv fn json_exchange(c: Client, method: str, path: str, body: Vec<u8>, has_body: bool) -> Vec<u8> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let content_type = if has_body { "application/json" } else { "" }
+    let (_, data) = request_full(c, method, path, "application/json", content_type, body, has_body, MAX_RESPONSE_BODY_BYTES)?
+    data
+}
+
+priv fn body_text(body: Vec<u8>) -> str fails { anvil.contracts.Fault } {
+    try {
+        std.text.from_utf8(body)?
+    } catch {
+        std.Malformed { .. } => fail schema_fault("response body is not valid UTF-8")
+    }
+}
+
+priv fn text_to_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn empty_bytes() -> Vec<u8> {
+    []
+}
+
+priv fn require_nonempty(value: str, message: str) -> () fails { anvil.contracts.Fault } {
+    if value.is_empty() {
+        fail invalid_fault(message)
+    }
+}
+
+priv fn thread_path(thread_id: str, suffix: str) -> str fails { anvil.contracts.Fault } {
+    require_nonempty(thread_id, "threadId must not be empty")?
+    let path: str = "/api/threads/"
+    path.push(encode_rfc3986(thread_id))
+    path.push(suffix)
+    path
+}
+
+priv fn project_path(project_id: str) -> str fails { anvil.contracts.Fault } {
+    require_nonempty(project_id, "projectId must not be empty")?
+    let path: str = "/api/projects/"
+    path.push(encode_rfc3986(project_id))
+    path
+}
+
+priv fn approval_path(thread_id: str, approval_id: str) -> str fails { anvil.contracts.Fault } {
+    let base = thread_path(thread_id, "")?
+    require_nonempty(approval_id, "approvalId must not be empty")?
+    base.push("/approvals/")
+    base.push(encode_rfc3986(approval_id))
+    base
+}
+
+priv fn attachment_path(attachment_id: str) -> str fails { anvil.contracts.Fault } {
+    require_nonempty(attachment_id, "attachmentId must not be empty")?
+    let path: str = "/api/attachments/"
+    path.push(encode_rfc3986(attachment_id))
+    path
+}
+
+// ---------------------------------------------------------------------------
+// REST operations (01.05)
+// ---------------------------------------------------------------------------
+
+pub fn Client.health(c: Client) -> anvil.contracts.Health needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let body = json_exchange(c, "GET", "/api/health", empty_bytes(), false)?
+    let text = body_text(body)?
+    let health = try {
+        anvil.schema.decode_health(text)?
+    } catch {
+        anvil.schema.CodecError { path, message: _ } => fail codec_fault(path)
+    }
+    health
+}
+
+pub fn Client.catalog(c: Client, include_quota: bool) -> anvil.contracts.ModelCatalog needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path: str = if include_quota { "/api/models" } else { "/api/models?includeQuota=false" }
+    let body = json_exchange(c, "GET", path, empty_bytes(), false)?
+    let text = body_text(body)?
+    let catalog = try {
+        anvil.schema.decode_catalog(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    catalog
+}
+
+pub fn Client.list_projects(c: Client) -> Vec<anvil.contracts.Project> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let body = json_exchange(c, "GET", "/api/projects", empty_bytes(), false)?
+    let text = body_text(body)?
+    let projects = try {
+        anvil.schema.decode_projects(text)?
+    } catch {
+        anvil.schema.CodecError { path, message: _ } => fail codec_fault(path)
+    }
+    projects
+}
+
+priv fn normalize_project_name(raw: str) -> str fails { anvil.contracts.Fault } {
+    let trimmed = raw.trim()
+    let length = char_count(trimmed)
+    if length == 0 {
+        fail invalid_fault("project name must not be blank")
+    }
+    if length > 120 {
+        fail invalid_fault("project name must not exceed 120 characters")
+    }
+    trimmed.clone()
+}
+
+priv fn normalize_project_description(raw: str) -> str fails { anvil.contracts.Fault } {
+    let trimmed = raw.trim()
+    if char_count(trimmed) > 1_000 {
+        fail invalid_fault("project description must not exceed 1000 characters")
+    }
+    trimmed.clone()
+}
+
+priv fn normalize_project_instructions(raw: str) -> str fails { anvil.contracts.Fault } {
+    let trimmed = raw.trim()
+    if char_count(trimmed) > 4_000 {
+        fail invalid_fault("custom instructions must not exceed 4000 characters")
+    }
+    trimmed.clone()
+}
+
+pub fn Client.create_project(c: Client, request: anvil.contracts.CreateProjectRequest) -> anvil.contracts.Project needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let name = normalize_project_name(request.name)?
+    let description: Option<str> = match request.description.clone() {
+        .Some(raw) => .Some(normalize_project_description(raw)?)
+        .None => .None
+    }
+    let instructions: Option<str> = match request.custom_instructions.clone() {
+        .Some(raw) => .Some(normalize_project_instructions(raw)?)
+        .None => .None
+    }
+    let normalized = anvil.contracts.CreateProjectRequest {
+        name: name
+        description: description
+        custom_instructions: instructions
+    }
+    let payload = anvil.schema.encode_create_project(normalized)
+    let body = json_exchange(c, "POST", "/api/projects", text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let project = try {
+        anvil.schema.decode_project(text)?
+    } catch {
+        anvil.schema.CodecError { path, message: _ } => fail codec_fault(path)
+    }
+    project
+}
+
+pub fn Client.update_project(c: Client, project_id: str, request: anvil.contracts.UpdateProjectRequest) -> anvil.contracts.Project needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = project_path(project_id)?
+    let name: Option<str> = match request.name.clone() {
+        .Some(raw) => .Some(normalize_project_name(raw)?)
+        .None => .None
+    }
+    let description: Option<str> = match request.description.clone() {
+        .Some(raw) => .Some(normalize_project_description(raw)?)
+        .None => .None
+    }
+    let instructions: Option<str> = match request.custom_instructions.clone() {
+        .Some(raw) => .Some(normalize_project_instructions(raw)?)
+        .None => .None
+    }
+    let normalized = anvil.contracts.UpdateProjectRequest {
+        name: name
+        description: description
+        custom_instructions: instructions
+    }
+    let payload = anvil.schema.encode_update_project(normalized)
+    let body = json_exchange(c, "PATCH", path, text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let project = try {
+        anvil.schema.decode_project(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    project
+}
+
+priv fn require_deleted(body: Vec<u8>) -> () fails { anvil.contracts.Fault } {
+    let text = body_text(body)?
+    let deleted = try {
+        anvil.schema.decode_deleted(text)?
+    } catch {
+        anvil.schema.CodecError { path, message: _ } => fail codec_fault(path)
+    }
+    if !deleted {
+        fail schema_fault("server did not confirm deletion")
+    }
+}
+
+pub fn Client.delete_project(c: Client, project_id: str) -> () needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = project_path(project_id)?
+    let body = json_exchange(c, "DELETE", path, empty_bytes(), false)?
+    require_deleted(body)?
+}
+
+pub fn Client.list_threads(c: Client) -> Vec<anvil.contracts.ThreadSummary> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let body = json_exchange(c, "GET", "/api/threads", empty_bytes(), false)?
+    let text = body_text(body)?
+    let threads = try {
+        anvil.schema.decode_threads(text)?
+    } catch {
+        anvil.schema.CodecError { path, message: _ } => fail codec_fault(path)
+    }
+    threads
+}
+
+pub fn Client.get_thread_snapshot(c: Client, thread_id: str) -> anvil.contracts.ThreadSnapshot needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = thread_path(thread_id, "")?
+    let body = json_exchange(c, "GET", path, empty_bytes(), false)?
+    let text = body_text(body)?
+    let snapshot = try {
+        anvil.schema.decode_thread_snapshot(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    snapshot
+}
+
+pub fn Client.create_thread(c: Client, request: anvil.contracts.CreateThreadRequest) -> anvil.contracts.ThreadSummary needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let payload = anvil.schema.encode_create_thread(request)
+    let body = json_exchange(c, "POST", "/api/threads", text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let thread = try {
+        anvil.schema.decode_thread_summary(text)?
+    } catch {
+        anvil.schema.CodecError { path, message: _ } => fail codec_fault(path)
+    }
+    thread
+}
+
+pub fn Client.update_thread(c: Client, thread_id: str, request: anvil.contracts.UpdateThreadRequest) -> anvil.contracts.ThreadSummary needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = thread_path(thread_id, "")?
+    let payload = anvil.schema.encode_update_thread(request)
+    let body = json_exchange(c, "PATCH", path, text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let thread = try {
+        anvil.schema.decode_thread_summary(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    thread
+}
+
+pub fn Client.update_thread_memory_mode(c: Client, thread_id: str, mode: anvil.contracts.ThreadMemoryMode) -> anvil.contracts.ThreadSummary needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = thread_path(thread_id, "/memory-mode")?
+    let request = anvil.contracts.UpdateThreadMemoryModeRequest { memory_mode: mode }
+    let payload = anvil.schema.encode_update_thread_memory_mode(request)
+    let body = json_exchange(c, "PATCH", path, text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let thread = try {
+        anvil.schema.decode_thread_summary(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    thread
+}
+
+pub fn Client.delete_thread(c: Client, thread_id: str) -> () needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = thread_path(thread_id, "")?
+    let body = json_exchange(c, "DELETE", path, empty_bytes(), false)?
+    require_deleted(body)?
+}
+
+pub fn Client.revert_thread(c: Client, thread_id: str, request: anvil.contracts.RevertThreadRequest) -> anvil.contracts.ThreadSnapshot needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = thread_path(thread_id, "/revert")?
+    match request.to_turn_id.clone() {
+        .Some(value) => if value.is_empty() {
+            fail invalid_fault("toTurnId must not be empty")
+        }
+        .None => {}
+    }
+    let payload = anvil.schema.encode_revert_thread(request)
+    let body = json_exchange(c, "POST", path, text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let snapshot = try {
+        anvil.schema.decode_thread_snapshot(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    snapshot
+}
+
+pub fn Client.fork_thread(c: Client, thread_id: str, request: anvil.contracts.ForkThreadRequest) -> anvil.contracts.ThreadSnapshot needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = thread_path(thread_id, "/fork")?
+    match request.from_turn_id.clone() {
+        .Some(value) => if value.is_empty() {
+            fail invalid_fault("fromTurnId must not be empty")
+        }
+        .None => {}
+    }
+    let title: Option<str> = match request.title.clone() {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let length = char_count(trimmed)
+            if length == 0 {
+                fail invalid_fault("title must not be blank")
+            }
+            if length > 160 {
+                fail invalid_fault("title must not exceed 160 characters")
+            }
+            .Some(trimmed.clone())
+        }
+        .None => .None
+    }
+    let normalized = anvil.contracts.ForkThreadRequest {
+        from_turn_id: request.from_turn_id.clone()
+        title: title
+    }
+    let payload = anvil.schema.encode_fork_thread(normalized)
+    let body = json_exchange(c, "POST", path, text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let snapshot = try {
+        anvil.schema.decode_thread_snapshot(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    snapshot
+}
+
+// ---------------------------------------------------------------------------
+// Turn control and streaming transport (01.06)
+// ---------------------------------------------------------------------------
+
+priv fn validate_attachment_ids(ids: Option<Vec<str>>) -> () fails { anvil.contracts.Fault } {
+    match ids.clone() {
+        .Some(list) => if list.len() > anvil.contracts.MAX_ATTACHMENTS_PER_TURN {
+            fail invalid_fault("attachmentIds must not exceed 10")
+        }
+        .None => {}
+    }
+}
+
+priv fn media_type(value: str) -> str {
+    let n = value.len()
+    let semi = std.text.find_byte_in(value, 0, n, ';')
+    let end = if semi < n { semi } else { n }
+    value[0..end].trim().clone()
+}
+
+pub fn Client.open_turn(c: Client, thread_id: str, request: anvil.contracts.StartTurnRequest) -> TurnStream needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = thread_path(thread_id, "/turns")?
+    validate_attachment_ids(request.attachment_ids.clone())?
+    let payload = anvil.schema.encode_start_turn(request)
+    open_stream_connection(c, "POST", path, payload)?
+}
+
+pub fn Client.open_steer(c: Client, thread_id: str, request: anvil.contracts.SteerTurnRequest) -> TurnStream needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    if request.expected_turn_id.is_empty() {
+        fail invalid_fault("expectedTurnId must not be empty")
+    }
+    let path = thread_path(thread_id, "/steer")?
+    validate_attachment_ids(request.attachment_ids.clone())?
+    let payload = anvil.schema.encode_steer_turn(request)
+    open_stream_connection(c, "POST", path, payload)?
+}
+
+pub fn Client.interrupt_turn(c: Client, thread_id: str, request: anvil.contracts.InterruptTurnRequest) -> bool needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = thread_path(thread_id, "/interrupt")?
+    match request.turn_id.clone() {
+        .Some(value) => if value.is_empty() {
+            fail invalid_fault("turnId must identify the turn to interrupt")
+        }
+        .None => fail invalid_fault("turnId must identify the turn to interrupt")
+    }
+    let payload = anvil.schema.encode_interrupt_turn(request)
+    let body = json_exchange(c, "POST", path, text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let interrupted = try {
+        anvil.schema.decode_interrupted(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    interrupted
+}
+
+pub fn Client.resolve_tool_approval(c: Client, thread_id: str, approval_id: str, request: anvil.contracts.ResolveToolApprovalRequest) -> bool needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = approval_path(thread_id, approval_id)?
+    let payload = anvil.schema.encode_resolve_tool_approval(request)
+    let body = json_exchange(c, "POST", path, text_to_bytes(payload), true)?
+    let text = body_text(body)?
+    let resolved = try {
+        anvil.schema.decode_resolved(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+    resolved
+}
+
+priv fn open_stream_connection(c: Client, method: str, path: str, payload: str) -> TurnStream needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let raw = connect_client(c, method, path)?
+    errdefer close_socket(raw)
+    let body = text_to_bytes(payload)
+    send_request(raw, method, path, c.authority, "text/event-stream", "application/json", body, true)?
+    let (head, leftover) = read_head(raw, method, path)?
+    if head.status < 200 || head.status >= 300 {
+        let (preview, complete) = read_error_preview(raw, head, leftover)
+        fail http_fault(head.status, preview, complete)
+    }
+    let media = media_type(head.content_type)
+    if !ascii_eq_ci(media, "text/event-stream") {
+        fail protocol_fault("expected text/event-stream response")
+    }
+    let remaining: u64 = match head.content_length {
+        .Some(length) => if head.chunked { 0 } else { length }
+        .None => 0
+    }
+    let body_done = if head.chunked { false } else {
+        match head.content_length {
+            .Some(0) => true
+            _ => false
+        }
+    }
+    let mode: u8 = if head.chunked { 2 } else {
+        match head.content_length {
+            .Some(_) => 1
+            .None => 0
+        }
+    }
+    TurnStream {
+        raw: raw
+        parser: SseParser.new()
+        pending: []
+        raw_pending: std.bytes.Bytes.from_vec(move leftover)
+        decoded_pending: std.bytes.Bytes.with_capacity(1024)
+        mode: mode
+        remaining: remaining
+        chunk_state: 0
+        body_done: body_done
+        eof: false
+        finished: false
+        done: false
+        closed: false
+    }
+}
+
+priv fn close_stream_socket(mut s: TurnStream) needs { std.sys.Net } {
+    if s.raw >= 0 {
+        close_socket(s.raw)
+        s.raw = -1
+    }
+    s.closed = true
+}
+
+// Extract decoded HTTP body bytes from whatever raw bytes are buffered,
+// handling fixed-length and chunked framing incrementally.
+priv fn pump_stream_body(mut s: TurnStream) -> Vec<u8> fails { anvil.contracts.Fault } {
+    let out: Vec<u8> = []
+    if s.mode == 2 {
+        loop {
+            if s.chunk_state == 4 {
+                s.body_done = true
+                break
+            }
+            if s.chunk_state == 0 {
+                let len = s.raw_pending.len()
+                let nl = std.bytes.find_byte(s.raw_pending, 0, len, '\n')
+                if nl == len {
+                    if len > 4096 {
+                        fail protocol_fault("chunk line exceeds limit")
+                    }
+                    break
+                }
+                let raw_end = if nl > 0 && s.raw_pending.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+                let line = try {
+                    std.text.from_utf8_slice(s.raw_pending.view_range(0, raw_end))?
+                } catch {
+                    std.Malformed { .. } => fail protocol_fault("malformed chunk line")
+                }
+                s.raw_pending.consume(nl + 1)
+                let size = parse_chunk_size(line)?
+                if size == 0 {
+                    s.chunk_state = 3
+                } else {
+                    s.remaining = size
+                    s.chunk_state = 1
+                }
+                continue
+            }
+            if s.chunk_state == 1 {
+                if s.raw_pending.len() == 0 {
+                    break
+                }
+                let take = if s.raw_pending.len() < s.remaining { s.raw_pending.len() } else { s.remaining }
+                out.push_bytes(s.raw_pending.view_range(0, take))
+                s.raw_pending.consume(take)
+                s.remaining -= take
+                if s.remaining == 0 {
+                    s.chunk_state = 2
+                }
+                continue
+            }
+            if s.chunk_state == 2 {
+                if s.raw_pending.len() < 2 {
+                    break
+                }
+                if s.raw_pending.byte(0) != '\r' || s.raw_pending.byte(1) != '\n' {
+                    fail protocol_fault("malformed chunk terminator")
+                }
+                s.raw_pending.consume(2)
+                s.chunk_state = 0
+                continue
+            }
+            if s.chunk_state == 3 {
+                let len = s.raw_pending.len()
+                let nl = std.bytes.find_byte(s.raw_pending, 0, len, '\n')
+                if nl == len {
+                    if len > 4096 {
+                        fail protocol_fault("chunk trailer line exceeds limit")
+                    }
+                    break
+                }
+                let raw_end = if nl > 0 && s.raw_pending.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+                let line = try {
+                    std.text.from_utf8_slice(s.raw_pending.view_range(0, raw_end))?
+                } catch {
+                    std.Malformed { .. } => fail protocol_fault("malformed chunk trailer")
+                }
+                s.raw_pending.consume(nl + 1)
+                if line.len() == 0 {
+                    s.chunk_state = 4
+                    s.body_done = true
+                    break
+                }
+                continue
+            }
+            break
+        }
+    } else if s.mode == 1 {
+        if s.remaining > 0 && s.raw_pending.len() > 0 {
+            let take = if s.raw_pending.len() < s.remaining { s.raw_pending.len() } else { s.remaining }
+            out.push_bytes(s.raw_pending.view_range(0, take))
+            s.raw_pending.consume(take)
+            s.remaining -= take
+        }
+        if s.remaining == 0 {
+            s.body_done = true
+        }
+    } else {
+        if s.raw_pending.len() > 0 {
+            out.push_bytes(s.raw_pending.view_of())
+            s.raw_pending.clear()
+        }
+    }
+    out
+}
+
+priv fn queue_events(mut s: TurnStream, mut events: Vec<anvil.contracts.TurnEvent>) {
+    while events.len() > 0 {
+        let outcome = try events.pop()
+        match outcome {
+            .Ok(ev) => s.pending.push(ev)
+            .Err(_) => break
+        }
+    }
+}
+
+// Feed decoded body bytes to the parser one complete line at a time so a
+// malformed record in the same TCP read cannot swallow earlier valid events.
+priv fn feed_stream_lines(mut s: TurnStream) -> Vec<anvil.contracts.TurnEvent> fails { anvil.contracts.Fault } {
+    let produced: Vec<anvil.contracts.TurnEvent> = []
+    loop {
+        let len = s.decoded_pending.len()
+        if len == 0 {
+            break
+        }
+        let nl = std.bytes.find_byte(s.decoded_pending, 0, len, '\n')
+        let end = if nl < len { nl + 1 } else { len }
+        let piece: Vec<u8> = []
+        piece.push_bytes(s.decoded_pending.view_range(0, end))
+        s.decoded_pending.consume(end)
+        let events = s.parser.feed(piece)?
+        if events.len() > 0 {
+            return events
+        }
+        if nl == len {
+            break
+        }
+    }
+    produced
+}
+
+pub fn TurnStream.next(mut s: TurnStream) -> Option<anvil.contracts.TurnEvent> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    if s.done {
+        return .None
+    }
+    if s.closed {
+        fail cancelled_fault("turn stream is closed")
+    }
+    loop {
+        if s.pending.len() > 0 {
+            let outcome = try s.pending.pop()
+            let ev = match outcome {
+                .Ok(value) => value
+                .Err(_) => fail cancelled_fault("turn stream is closed")
+            }
+            match ev {
+                .TurnCompleted { .. } => {
+                    s.done = true
+                    close_stream_socket(mut s)
+                }
+                _ => {}
+            }
+            return .Some(ev)
+        }
+        let decoded = try {
+            pump_stream_body(mut s)?
+        } catch {
+            e => {
+                close_stream_socket(mut s)
+                fail e
+            }
+        }
+        if decoded.len() > 0 {
+            s.decoded_pending.push_bytes(decoded)
+        }
+        if s.decoded_pending.len() > 0 {
+            let events = try {
+                feed_stream_lines(mut s)?
+            } catch {
+                e => {
+                    close_stream_socket(mut s)
+                    fail e
+                }
+            }
+            if events.len() > 0 {
+                queue_events(mut s, mut events)
+                continue
+            }
+        }
+        if s.eof || s.body_done {
+            if s.finished {
+                if s.parser.terminal_seen() {
+                    s.done = true
+                    return .None
+                }
+                close_stream_socket(mut s)
+                fail truncated_fault("turn stream ended before turn/completed")
+            }
+            s.finished = true
+            let events = try {
+                s.parser.finish()?
+            } catch {
+                e => {
+                    close_stream_socket(mut s)
+                    fail e
+                }
+            }
+            queue_events(mut s, mut events)
+            if s.pending.len() > 0 {
+                continue
+            }
+            if s.parser.terminal_seen() {
+                s.done = true
+                return .None
+            }
+            close_stream_socket(mut s)
+            fail truncated_fault("turn stream ended before turn/completed")
+        }
+        let buf = std.bytes.Bytes.with_capacity(4096)
+        let n = try {
+            recv_once(s.raw, mut buf, READ_CHUNK_BYTES)?
+        } catch {
+            e => {
+                close_stream_socket(mut s)
+                fail e
+            }
+        }
+        if n == 0 {
+            s.eof = true
+            continue
+        }
+        s.raw_pending.push_bytes(buf.view_of())
+    }
+}
+
+pub fn TurnStream.close(mut s: TurnStream) needs { std.sys.Net } {
+    close_stream_socket(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// Attachments (07.01)
+// ---------------------------------------------------------------------------
+
+priv fn bytes_to_string(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn normalize_mime(raw: str) -> str fails { anvil.contracts.Fault } {
+    if raw.trim().len() == 0 {
+        return "application/octet-stream"
+    }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let safe = b == ' ' || (b >= '!' && b <= '~' && b != '"')
+        if !safe {
+            fail invalid_fault("mimeType must be printable ASCII without quotes")
+        }
+    }
+    raw.trim().clone()
+}
+
+priv fn escape_filename_for_header(filename: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(filename.len() + 4)
+    for c in filename.chars() {
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) || c == '"' || c == '\\' {
+            out.push_byte('_')
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    bytes_to_string(out)
+}
+
+priv fn slice_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    std.bytes.find(haystack, 0, haystack.len(), needle) < haystack.len()
+}
+
+priv fn choose_boundary(data: [u8], filename: str, mime: str, thread_id: Option<str>) -> str {
+    let boundary: str = "----anvil-blood-boundary"
+    loop {
+        let needle = std.bytes.of_str(boundary)
+        let conflict = slice_contains(data, needle) || filename.contains(boundary) || mime.contains(boundary)
+        match thread_id.clone() {
+            .Some(tid) => if tid.contains(boundary) {
+                conflict = true
+            }
+            .None => {}
+        }
+        if !conflict {
+            break boundary
+        }
+        boundary.push("x")
+    }
+}
+
+priv fn build_multipart(filename: str, mime: str, data: [u8], thread_id: Option<str>) -> (str, Vec<u8>) {
+    let boundary = choose_boundary(data, filename, mime, thread_id)
+    let body = std.bytes.Bytes.with_capacity(data.len() + 512)
+    body.push_str("--")
+    body.push_str(boundary)
+    body.push_str("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"")
+    body.push_str(escape_filename_for_header(filename))
+    body.push_str("\"\r\nContent-Type: ")
+    body.push_str(mime)
+    body.push_str("\r\n\r\n")
+    body.push_bytes(data)
+    body.push_str("\r\n")
+    match thread_id.clone() {
+        .Some(tid) => {
+            body.push_str("--")
+            body.push_str(boundary)
+            body.push_str("\r\nContent-Disposition: form-data; name=\"threadId\"\r\n\r\n")
+            body.push_str(tid)
+            body.push_str("\r\n")
+        }
+        .None => {}
+    }
+    body.push_str("--")
+    body.push_str(boundary)
+    body.push_str("--\r\n")
+    (boundary, std.bytes.Bytes.into_vec(move body))
+}
+
+pub fn Client.upload_attachment(
+    c: Client,
+    thread_id: Option<str>,
+    filename: str,
+    mime_type: str,
+    data: [u8],
+) -> anvil.contracts.AttachmentRecord needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    if filename.trim().len() == 0 {
+        fail invalid_fault("filename must not be empty")
+    }
+    let mime = normalize_mime(mime_type)?
+    let tid: Option<str> = match thread_id.clone() {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.len() == 0 || has_control_chars(trimmed) {
+                fail invalid_fault("threadId must not be empty or contain control characters")
+            }
+            .Some(trimmed.clone())
+        }
+        .None => .None
+    }
+    if data.len() > anvil.contracts.MAX_ATTACHMENT_BYTES {
+        fail invalid_fault("attachment exceeds 20 MiB limit")
+    }
+    let (boundary, body) = build_multipart(filename, mime, data, tid)
+    let content_type: str = "multipart/form-data; boundary="
+    content_type.push(boundary)
+    let (_, response) = request_full(c, "POST", "/api/attachments", "application/json", content_type, body, true, MAX_RESPONSE_BODY_BYTES)?
+    let text = body_text(response)?
+    let record = try {
+        anvil.schema.decode_attachment(text)?
+    } catch {
+        anvil.schema.CodecError { path, message: _ } => fail codec_fault(path)
+    }
+    record
+}
+
+pub fn Client.download_attachment(c: Client, attachment_id: str) -> DownloadedAttachment needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = attachment_path(attachment_id)?
+    let (head, data) = request_full(c, "GET", path, "*/*", "", empty_bytes(), false, anvil.contracts.MAX_ATTACHMENT_BYTES)?
+    let filename = parse_content_disposition_filename(head.content_disposition.clone())
+    DownloadedAttachment {
+        content_type: head.content_type.clone()
+        data: data
+        filename: filename
+    }
+}
+
+pub fn Client.delete_attachment(c: Client, attachment_id: str) -> () needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = attachment_path(attachment_id)?
+    let body = json_exchange(c, "DELETE", path, empty_bytes(), false)?
+    require_deleted(body)?
+}
+
+priv fn scalar_len_at(s: str, i: u64) -> u64 {
+    if i >= s.len() {
+        return 0
+    }
+    let b = s.byte(i)
+    if b < 0x80 {
+        1
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn ascii_lower_text(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    bytes_to_string(out)
+}
+
+priv fn parse_rfc5987(rest: str) -> Option<str> {
+    let n = rest.len()
+    let first = std.text.find_byte_in(rest, 0, n, '\'')
+    if first == n {
+        return .None
+    }
+    let second = std.text.find_byte_in(rest, first + 1, n, '\'')
+    if second == n {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(n - second)
+    let at: u64 = second + 1
+    while at < n {
+        let b = rest.byte(at)
+        if b == '%' {
+            if at + 2 >= n {
+                return .None
+            }
+            let hi = match hex_nibble(rest.byte(at + 1)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            let lo = match hex_nibble(rest.byte(at + 2)) {
+                .Some(v) => v
+                .None => return .None
+            }
+            out.push_byte((hi << 4) | lo)
+            at += 3
+        } else {
+            let step = scalar_len_at(rest, at)
+            for j in at..(at + step) {
+                out.push_byte(rest.byte(j))
+            }
+            at += step
+        }
+    }
+    let decoded = try out.to_str()
+    match decoded {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_content_disposition_filename(header_value: str) -> Option<str> {
+    let n = header_value.len()
+    if n == 0 {
+        return .None
+    }
+    let semi0 = std.text.find_byte_in(header_value, 0, n, ';')
+    let contains_eq = std.text.find_byte_in(header_value, 0, semi0, '=') < semi0
+    let idx: u64 = if contains_eq { 0 } else { semi0 }
+    let filename: Option<str> = .None
+    let filename_star: Option<str> = .None
+    let first_param = true
+    loop {
+        if idx >= n {
+            break
+        }
+        if !(first_param && contains_eq) {
+            if header_value.byte(idx) != ';' {
+                break
+            }
+            idx += 1
+        }
+        first_param = false
+        while idx < n && (header_value.byte(idx) == ' ' || header_value.byte(idx) == '\t') {
+            idx += 1
+        }
+        if idx >= n {
+            break
+        }
+        let name_start = idx
+        while idx < n {
+            let b = header_value.byte(idx)
+            if b == '=' || b == ';' {
+                break
+            }
+            idx += scalar_len_at(header_value, idx)
+        }
+        let name_raw = header_value[name_start..idx].trim()
+        let name = ascii_lower_text(name_raw)
+        if idx >= n || header_value.byte(idx) != '=' {
+            continue
+        }
+        idx += 1
+        while idx < n && (header_value.byte(idx) == ' ' || header_value.byte(idx) == '\t') {
+            idx += 1
+        }
+        let value: str = if idx < n && header_value.byte(idx) == '"' {
+            idx += 1
+            let out = std.bytes.Bytes.with_capacity(64)
+            while idx < n {
+                let b = header_value.byte(idx)
+                if b == '\\' {
+                    idx += 1
+                    if idx < n {
+                        let step = scalar_len_at(header_value, idx)
+                        for j in idx..(idx + step) {
+                            out.push_byte(header_value.byte(j))
+                        }
+                        idx += step
+                    }
+                } else if b == '"' {
+                    idx += 1
+                    break
+                } else {
+                    let step = scalar_len_at(header_value, idx)
+                    for j in idx..(idx + step) {
+                        out.push_byte(header_value.byte(j))
+                    }
+                    idx += step
+                }
+            }
+            bytes_to_string(out)
+        } else {
+            let start = idx
+            while idx < n && header_value.byte(idx) != ';' {
+                idx += scalar_len_at(header_value, idx)
+            }
+            header_value[start..idx].trim().clone()
+        }
+        let want_filename = name == "filename" && filename.is_none()
+        let want_filename_star = name == "filename*" && filename_star.is_none()
+        if want_filename {
+            filename = .Some(value)
+        } else if want_filename_star {
+            filename_star = .Some(value)
+        }
+        while idx < n && header_value.byte(idx) != ';' {
+            idx += scalar_len_at(header_value, idx)
+        }
+    }
+    match filename {
+        .Some(value) => return .Some(value)
+        .None => {}
+    }
+    match filename_star {
+        .Some(rest) => parse_rfc5987(rest)
+        .None => .None
+    }
+}

@@ -1,0 +1,357 @@
+namespace anvil.tests.transport
+
+// Test-only support: spawn the loopback Bun fixture server, read its control
+// endpoint, and decode the recorded request summary with std.json.Cursor.
+
+pub struct RecordedPart {
+    pub name: str
+    pub filename: Option<str>
+    pub content_type: Option<str>
+    pub size: u64
+    pub hex: str
+    pub text: Option<str>
+    pub all_byte: Option<u64>
+    pub disposition_raw: str
+}
+
+pub struct RecordedRequest {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub accept: Option<str>
+    pub content_type: Option<str>
+    pub origin: Option<str>
+    pub body_len: u64
+    pub body_text: str
+    pub body_hex: str
+    pub header_names: Vec<str>
+    pub parts: Vec<RecordedPart>
+}
+
+priv fn support_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Unavailable, message: message.clone() }
+}
+
+pub fn start_server(scenario: str) -> (std.sys.IoChild, u16) needs { std.sys.Process } fails { anvil.contracts.Fault } {
+    let cmd = std.sys.command("bun")
+    std.sys.arg(mut cmd, "tests/transport/support/server.ts")
+    std.sys.arg(mut cmd, scenario)
+    cmd.timeout_ns = 60_000_000_000
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail support_fault("could not start loopback test server")
+    }
+    let out = std.bytes.Bytes.with_capacity(128)
+    let got_port: Option<u16> = loop {
+        let res = try {
+            std.sys.IoChild.read_stdout_within(mut child, mut out, 8_000_000_000)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => break .None
+        }
+        if res == 0 {
+            break .None
+        }
+        let text = try {
+            out.to_str()?
+        } catch {
+            std.Malformed { .. } => ""
+        }
+        let nl = std.text.find_byte_in(text, 0, text.len(), '\n')
+        if nl < text.len() {
+            let line = text[0..nl].trim()
+            let eq = std.text.find_byte_in(line, 0, line.len(), '=')
+            if eq < line.len() {
+                let port_text = line[(eq + 1)..line.len()].trim()
+                let parsed = try {
+                    std.num.parse_u64(port_text)?
+                } catch {
+                    std.Malformed { .. } => 0
+                    std.Overflow { .. } => 0
+                }
+                if parsed >= 1 && parsed <= 65_535 {
+                    break .Some(parsed.to_u16())
+                }
+            }
+            break .None
+        }
+    }
+    match got_port {
+        .Some(port) => (child, port)
+        .None => {
+            std.sys.IoChild.abort(move child)
+            fail support_fault("loopback test server did not report a port")
+        }
+    }
+}
+
+pub fn base_url(port: u16) -> str {
+    "http://127.0.0.1:$port"
+}
+
+pub fn read_fixture_text(relative: str) -> str needs { std.sys.Fs } fails { anvil.contracts.Fault } {
+    try {
+        std.sys.Fs.read_text(relative)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail support_fault("fixture missing")
+        std.Malformed { .. } => fail support_fault("fixture not UTF-8")
+    }
+}
+
+pub fn read_fixture_bytes(relative: str) -> Vec<u8> needs { std.sys.Fs } fails { anvil.contracts.Fault } {
+    try {
+        std.sys.Fs.read(relative)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail support_fault("fixture missing")
+    }
+}
+
+pub fn bytes_hex(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    let digits = "0123456789abcdef"
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => ""
+    }
+}
+
+priv fn recorded_text(port: u16) -> str needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let fd = try {
+        std.sys.Net.connect(addr, .None)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => fail support_fault("control connection failed")
+    }
+    let raw = std.os.into_raw(move fd)
+    let request = std.bytes.Bytes.with_capacity(128)
+    request.push_str("GET /__recorded HTTP/1.1\r\nHost: 127.0.0.1:")
+    request.push_u64(port.to_u64())
+    request.push_str("\r\nConnection: close\r\n\r\n")
+    let f1 = std.os.from_raw(raw)
+    let send_res = try std.sys.Net.send(f1, request.view_of())
+    let _ = std.os.into_raw(move f1)
+    match send_res {
+        .Ok(_) => {}
+        .Err(_) => {
+            let f = std.os.from_raw(raw)
+            std.sys.Net.close_quiet(move f)
+            fail support_fault("control send failed")
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let failed = false
+    loop {
+        let f = std.os.from_raw(raw)
+        let res = try std.sys.Net.recv(f, mut buf)
+        let _ = std.os.into_raw(move f)
+        match res {
+            .Ok(0) => break
+            .Ok(_) => continue
+            .Err(_) => {
+                failed = true
+                break
+            }
+        }
+    }
+    let f2 = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move f2)
+    if failed {
+        fail support_fault("control receive failed")
+    }
+    let len = buf.len()
+    let sep = std.bytes.find(buf, 0, len, b"\r\n\r\n")
+    if sep >= len {
+        fail support_fault("control response missing headers")
+    }
+    let start = sep + 4
+    if start >= len {
+        return ""
+    }
+    try {
+        std.text.from_utf8_slice(buf.view_range(start, len))?
+    } catch {
+        std.Malformed { .. } => fail support_fault("control response not UTF-8")
+    }
+}
+
+priv fn j_bad() -> anvil.contracts.Fault {
+    support_fault("invalid test control JSON")
+}
+
+priv fn j_field(c: std.json.Cursor, key: str) -> std.json.Cursor fails { anvil.contracts.Fault } {
+    try {
+        c.field(key)?
+    } catch {
+        std.json.Bad { .. } => fail j_bad()
+    }
+}
+
+priv fn j_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { anvil.contracts.Fault } {
+    try {
+        c.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail j_bad()
+    }
+}
+
+priv fn j_kind(c: std.json.Cursor) -> std.json.Kind fails { anvil.contracts.Fault } {
+    try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail j_bad()
+    }
+}
+
+priv fn j_str(c: std.json.Cursor) -> str fails { anvil.contracts.Fault } {
+    if j_kind(c)? != std.json.Kind.Str {
+        fail j_bad()
+    }
+    try {
+        c.as_str()?
+    } catch {
+        std.json.Bad { .. } => fail j_bad()
+    }
+}
+
+priv fn j_u64(c: std.json.Cursor) -> u64 fails { anvil.contracts.Fault } {
+    if j_kind(c)? != std.json.Kind.Number {
+        fail j_bad()
+    }
+    try {
+        c.as_u64()?
+    } catch {
+        std.json.Bad { .. } => fail j_bad()
+    }
+}
+
+priv fn j_nullable_str(c: std.json.Cursor, key: str) -> Option<str> fails { anvil.contracts.Fault } {
+    match j_opt_field(c, key)? {
+        .None => .None
+        .Some(v) => if j_kind(v)? == std.json.Kind.Null {
+            .None
+        } else {
+            .Some(j_str(v)?)
+        }
+    }
+}
+
+priv fn j_str_or_empty(c: std.json.Cursor, key: str) -> str fails { anvil.contracts.Fault } {
+    match j_nullable_str(c, key)? {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+priv fn j_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { anvil.contracts.Fault } {
+    try {
+        c.next_elem()?
+    } catch {
+        std.json.Bad { .. } => fail j_bad()
+    }
+}
+
+priv fn parse_part(c: std.json.Cursor) -> RecordedPart fails { anvil.contracts.Fault } {
+    let name = j_str_or_empty(c, "name")?
+    let filename = j_nullable_str(c, "filename")?
+    let content_type = j_nullable_str(c, "contentType")?
+    let size = j_u64(j_field(c, "size")?)?
+    let hex = j_str_or_empty(c, "hex")?
+    let text = j_nullable_str(c, "text")?
+    let all_byte: Option<u64> = match j_opt_field(c, "allByte")? {
+        .None => .None
+        .Some(v) => if j_kind(v)? == std.json.Kind.Null { .None } else { .Some(j_u64(v)?) }
+    }
+    let disposition_raw = j_str_or_empty(c, "dispositionRaw")?
+    RecordedPart {
+        name: name
+        filename: filename
+        content_type: content_type
+        size: size
+        hex: hex
+        text: text
+        all_byte: all_byte
+        disposition_raw: disposition_raw
+    }
+}
+
+priv fn parse_recorded(c: std.json.Cursor) -> RecordedRequest fails { anvil.contracts.Fault } {
+    let method = j_str_field_required(c, "method")?
+    let target = j_str_field_required(c, "target")?
+    let path = j_str_field_required(c, "path")?
+    let accept = j_nullable_str(c, "accept")?
+    let content_type = j_nullable_str(c, "contentType")?
+    let origin = j_nullable_str(c, "origin")?
+    let body_len = j_u64(j_field(c, "bodyLen")?)?
+    let body_text = j_str_or_empty(c, "bodyText")?
+    let body_hex = j_str_or_empty(c, "bodyHex")?
+    let header_names: Vec<str> = []
+    let hc = j_field(c, "headerNames")?
+    while j_next_elem(mut hc)? is .Some(e) {
+        header_names.push(j_str(e)?)
+    }
+    let parts: Vec<RecordedPart> = []
+    match j_opt_field(c, "parts")? {
+        .Some(pvalue) => {
+            let pc = pvalue
+            while j_next_elem(mut pc)? is .Some(e) {
+                parts.push(parse_part(e)?)
+            }
+        }
+        .None => {}
+    }
+    RecordedRequest {
+        method: method
+        target: target
+        path: path
+        accept: accept
+        content_type: content_type
+        origin: origin
+        body_len: body_len
+        body_text: body_text
+        body_hex: body_hex
+        header_names: header_names
+        parts: parts
+    }
+}
+
+priv fn j_str_field_required(c: std.json.Cursor, key: str) -> str fails { anvil.contracts.Fault } {
+    j_str(j_field(c, key)?)?
+}
+
+pub fn recorded(port: u16) -> Vec<RecordedRequest> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let text = recorded_text(port)?
+    let root = std.json.Cursor.new(text)
+    let arr = j_field(root, "requests")?
+    let out: Vec<RecordedRequest> = []
+    while j_next_elem(mut arr)? is .Some(e) {
+        out.push(parse_recorded(e)?)
+    }
+    out
+}
+
+pub fn header_count(req: RecordedRequest, name: str) -> u64 {
+    let n: u64 = 0
+    for h in req.header_names {
+        if h == name {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn opt_is(opt: Option<str>, want: str) -> bool {
+    match opt {
+        .Some(v) => v == want
+        .None => false
+    }
+}
+
+pub fn fault_kind(f: anvil.contracts.Fault) -> anvil.contracts.FaultKind {
+    f.kind
+}

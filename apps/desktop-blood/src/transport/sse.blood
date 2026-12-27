@@ -1,0 +1,150 @@
+namespace anvil.transport
+
+// Pure incremental SSE framing for Anvil turn streams (behavior 01.04).
+// The parser owns byte-level line assembly so UTF-8 scalars and CRLF pairs
+// may split across arbitrary chunks; complete records decode through the
+// frozen schema codec and are emitted in stream order.
+
+pub struct SseParser {
+    line: std.bytes.Bytes
+    data: Vec<str>
+    terminal: bool
+}
+
+pub fn SseParser.new() -> SseParser {
+    SseParser {
+        line: std.bytes.Bytes.with_capacity(4096)
+        data: []
+        terminal: false
+    }
+}
+
+pub fn SseParser.terminal_seen(p: SseParser) -> bool {
+    p.terminal
+}
+
+pub fn SseParser.feed(mut p: SseParser, chunk: [u8]) -> Vec<anvil.contracts.TurnEvent> fails { anvil.contracts.Fault } {
+    p.line.push_bytes(chunk)
+    let out: Vec<anvil.contracts.TurnEvent> = []
+    loop {
+        let len = p.line.len()
+        let nl = std.bytes.find_byte(p.line, 0, len, '\n')
+        if nl == len {
+            break
+        }
+        let raw_end = if nl > 0 && p.line.byte(nl - 1) == '\r' { nl - 1 } else { nl }
+        let line = try {
+            std.text.from_utf8_slice(p.line.view_range(0, raw_end))?
+        } catch {
+            std.Malformed { .. } => {
+                p.line.consume(nl + 1)
+                fail sse_schema_fault("invalid UTF-8 in SSE record")
+            }
+        }
+        p.line.consume(nl + 1)
+        let event = process_line(mut p, line)?
+        match event {
+            .Some(ev) => out.push(ev),
+            .None => {}
+        }
+    }
+    out
+}
+
+pub fn SseParser.finish(mut p: SseParser) -> Vec<anvil.contracts.TurnEvent> fails { anvil.contracts.Fault } {
+    let out: Vec<anvil.contracts.TurnEvent> = []
+    if p.line.len() > 0 {
+        let len = p.line.len()
+        let raw_end = if len > 0 && p.line.byte(len - 1) == '\r' { len - 1 } else { len }
+        let line = try {
+            std.text.from_utf8_slice(p.line.view_range(0, raw_end))?
+        } catch {
+            std.Malformed { .. } => {
+                p.line.clear()
+                fail sse_schema_fault("invalid UTF-8 in SSE record")
+            }
+        }
+        p.line.clear()
+        if line.len() > 0 {
+            let event = process_line(mut p, line)?
+            match event {
+                .Some(ev) => out.push(ev),
+                .None => {}
+            }
+        }
+    }
+    if p.data.len() > 0 {
+        let event = flush_record(mut p)?
+        match event {
+            .Some(ev) => out.push(ev),
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn process_line(mut p: SseParser, line: str) -> Option<anvil.contracts.TurnEvent> fails { anvil.contracts.Fault } {
+    if line.len() == 0 {
+        return flush_record(mut p)?
+    }
+    if line.byte(0) == ':' {
+        return .None
+    }
+    let colon = std.text.find_byte_in(line, 0, line.len(), ':')
+    let field: str = if colon == line.len() {
+        line[0..line.len()].clone()
+    } else {
+        line[0..colon].clone()
+    }
+    if field == "data" {
+        let value: str = if colon == line.len() {
+            ""
+        } else {
+            let start = colon + 1
+            if start < line.len() && line.byte(start) == ' ' {
+                line[(start + 1)..line.len()].clone()
+            } else {
+                line[start..line.len()].clone()
+            }
+        }
+        p.data.push(value)
+    }
+    .None
+}
+
+priv fn flush_record(mut p: SseParser) -> Option<anvil.contracts.TurnEvent> fails { anvil.contracts.Fault } {
+    if p.data.len() == 0 {
+        return .None
+    }
+    let payload: str = if p.data.len() == 1 {
+        p.data[0].clone()
+    } else {
+        std.text.join(p.data, "\n")
+    }
+    p.data.clear()
+    let event = try {
+        anvil.schema.decode_turn_event(payload)?
+    } catch {
+        anvil.schema.CodecError { path, message: _ } => {
+            fail sse_codec_fault(path)
+        }
+    }
+    match event {
+        .TurnCompleted { .. } => p.terminal = true
+        _ => {}
+    }
+    .Some(event)
+}
+
+priv fn sse_schema_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Schema, message: message.clone() }
+}
+
+priv fn sse_codec_fault(path: str) -> anvil.contracts.Fault {
+    let schema_path: Option<str> = if path.len() == 0 { .None } else { .Some(path.clone()) }
+    anvil.contracts.Fault {
+        kind: .Schema
+        message: "invalid turn event payload"
+        schema_path: schema_path
+    }
+}
