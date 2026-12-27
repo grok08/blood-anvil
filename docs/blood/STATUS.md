@@ -87,12 +87,13 @@ the real server with the scripted model: typed message, partial answer on screen
 while the turn ran, completed answer, sidebar entry and clean exit. Captures are
 in `target/blood-check/runs/e2e/`. `tests/lead/app.blood` passed 2/2.
 
-Not confirmed at this checkpoint: full `verify.ps1`, `bun test` and typecheck
-were started on the composed source and had not reported.
+Checked on the composed source: `bun test` 166 passed, 1 skipped, 0 failed, and
+typecheck passed. Not confirmed at this checkpoint: full `verify.ps1` and the
+repeat harness run had not reported.
 
 ### Next steps
 
-1. Rerun `verify.ps1`, the native harness, `bun test` and `bun run typecheck`.
+1. Rerun `verify.ps1` and the native harness.
 2. Exercise stop, steer, approval, a second turn and reopening a saved thread
    in the live window.
 3. Wire answers, history, memory, files, artifacts, services, preferences and
