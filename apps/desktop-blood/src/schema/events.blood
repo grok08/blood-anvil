@@ -1,0 +1,227 @@
+namespace anvil.schema
+
+// Complete turn event union decoder. Known tags validate their exact Zod
+// payload; an unknown string tag is preserved as TurnEvent.Unknown with the
+// original JSON source text.
+
+priv fn memory_citations_array(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.MemoryCitation> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.MemoryCitation> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(memory_citation_val(e, ep)?)
+    }
+    out
+}
+
+pub fn decode_turn_event(text: str) -> anvil.contracts.TurnEvent fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let tag = req_str(c, "type", "type")?
+    if tag == "turn/started" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let client_message_id = req_nonempty_str(c, "clientMessageId", "clientMessageId")?
+        let resolved_model_id = opt_nonempty_str(c, "resolvedModelId", "resolvedModelId")?
+        let escalated_from_model_id = opt_nonempty_str(c, "escalatedFromModelId", "escalatedFromModelId")?
+        let route = route_decision_val(req_nonnull_field(c, "route", "route")?, "route")?
+        anvil.contracts.TurnEvent.TurnStarted {
+            thread_id: thread_id
+            turn_id: turn_id
+            client_message_id: client_message_id
+            resolved_model_id: resolved_model_id
+            escalated_from_model_id: escalated_from_model_id
+            route: route
+        }
+    } else if tag == "turn/stage" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let stage = turn_stage_val(req_nonnull_field(c, "stage", "stage")?, "stage")?
+        let detail = opt_str(c, "detail", "detail")?
+        anvil.contracts.TurnEvent.TurnStage {
+            thread_id: thread_id
+            turn_id: turn_id
+            stage: stage
+            detail: detail
+        }
+    } else if tag == "item/started" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        let role = item_display_role_val(req_nonnull_field(c, "role", "role")?, "role")?
+        let item_kind = turn_item_kind_val(req_nonnull_field(c, "itemKind", "itemKind")?, "itemKind")?
+        anvil.contracts.TurnEvent.ItemStarted {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+            role: role
+            item_kind: item_kind
+        }
+    } else if tag == "item/agentMessage/delta" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        let delta = req_str(c, "delta", "delta")?
+        anvil.contracts.TurnEvent.AgentMessageDelta {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+            delta: delta
+        }
+    } else if tag == "item/agentMessage/replace" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        let replacement = req_str(c, "text", "text")?
+        anvil.contracts.TurnEvent.AgentMessageReplace {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+            text: replacement
+        }
+    } else if tag == "item/reasoningSummary/delta" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        let summary_index = req_u64(c, "summaryIndex", "summaryIndex")?
+        let delta = req_str(c, "delta", "delta")?
+        anvil.contracts.TurnEvent.ReasoningSummaryDelta {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+            summary_index: summary_index
+            delta: delta
+        }
+    } else if tag == "item/toolOutput/delta" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        let delta = req_str(c, "delta", "delta")?
+        anvil.contracts.TurnEvent.ToolOutputDelta {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+            delta: delta
+        }
+    } else if tag == "item/artifact/delta" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        let artifact_id = req_nonempty_str(c, "artifactId", "artifactId")?
+        let mime_type = req_nonempty_str(c, "mimeType", "mimeType")?
+        let title = req_nonempty_str(c, "title", "title")?
+        let delta = req_str(c, "delta", "delta")?
+        anvil.contracts.TurnEvent.ArtifactDelta {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+            artifact_id: artifact_id
+            mime_type: mime_type
+            title: title
+            delta: delta
+        }
+    } else if tag == "item/completed" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        anvil.contracts.TurnEvent.ItemCompleted {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+        }
+    } else if tag == "source/registered" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let source = source_record_val(req_nonnull_field(c, "source", "source")?, "source")?
+        anvil.contracts.TurnEvent.SourceRegistered {
+            thread_id: thread_id
+            turn_id: turn_id
+            source: source
+        }
+    } else if tag == "memory/applied" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let citations = memory_citations_array(req_nonnull_field(c, "citations", "citations")?, "citations")?
+        anvil.contracts.TurnEvent.MemoryApplied {
+            thread_id: thread_id
+            turn_id: turn_id
+            citations: citations
+        }
+    } else if tag == "attempt/recorded" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let attempt = attempt_record_val(req_nonnull_field(c, "attempt", "attempt")?, "attempt")?
+        anvil.contracts.TurnEvent.AttemptRecorded {
+            thread_id: thread_id
+            turn_id: turn_id
+            attempt: attempt
+        }
+    } else if tag == "turn/followups" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let suggestions = nonempty_str_items(req_nonnull_field(c, "suggestions", "suggestions")?, "suggestions")?
+        anvil.contracts.TurnEvent.Followups {
+            thread_id: thread_id
+            turn_id: turn_id
+            suggestions: suggestions
+        }
+    } else if tag == "tool/approvalRequired" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        let approval_id = req_nonempty_str(c, "approvalId", "approvalId")?
+        let server = req_nonempty_str(c, "server", "server")?
+        let tool_name = req_nonempty_str(c, "toolName", "toolName")?
+        let args_preview = req_str(c, "argsPreview", "argsPreview")?
+        let reason = req_nonempty_str(c, "reason", "reason")?
+        anvil.contracts.TurnEvent.ApprovalRequired {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+            approval_id: approval_id
+            server: server
+            tool_name: tool_name
+            args_preview: args_preview
+            reason: reason
+        }
+    } else if tag == "tool/approvalResolved" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let item_id = req_nonempty_str(c, "itemId", "itemId")?
+        let approval_id = req_nonempty_str(c, "approvalId", "approvalId")?
+        let decision = tool_approval_decision_val(req_nonnull_field(c, "decision", "decision")?, "decision")?
+        anvil.contracts.TurnEvent.ApprovalResolved {
+            thread_id: thread_id
+            turn_id: turn_id
+            item_id: item_id
+            approval_id: approval_id
+            decision: decision
+        }
+    } else if tag == "turn/completed" {
+        let thread_id = req_nonempty_str(c, "threadId", "threadId")?
+        let turn_id = req_nonempty_str(c, "turnId", "turnId")?
+        let status = turn_completion_status_val(req_nonnull_field(c, "status", "status")?, "status")?
+        let usage: Option<anvil.contracts.TokenUsage> = match opt_nonnull_field(c, "usage", "usage")? {
+            .None => .None
+            .Some(v) => .Some(token_usage_val(v, "usage")?)
+        }
+        let error: Option<anvil.contracts.TurnError> = match opt_nonnull_field(c, "error", "error")? {
+            .None => .None
+            .Some(v) => .Some(turn_error_val(v, "error")?)
+        }
+        anvil.contracts.TurnEvent.TurnCompleted {
+            thread_id: thread_id
+            turn_id: turn_id
+            status: status
+            usage: usage
+            error: error
+        }
+    } else {
+        anvil.contracts.TurnEvent.Unknown {
+            tag: tag
+            raw: text.clone()
+        }
+    }
+}

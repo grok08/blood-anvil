@@ -1,0 +1,219 @@
+namespace anvil.schema
+
+// Chart artifact spec decoder, matching packets/protocol artifacts.ts and the
+// reference Rust validation (trimmed text lengths, row value unions, at least
+// one row in data or rows).
+
+priv fn chart_type_val(c: std.json.Cursor, path: str) -> anvil.contracts.ChartType fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "bar" { anvil.contracts.ChartType.Bar }
+    else if s == "line" { anvil.contracts.ChartType.Line }
+    else if s == "area" { anvil.contracts.ChartType.Area }
+    else if s == "pie" { anvil.contracts.ChartType.Pie }
+    else if s == "table" { anvil.contracts.ChartType.Table }
+    else { fail CodecError { path: path.clone(), message: "invalid chart type" } }
+}
+
+priv fn chart_column_type_val(c: std.json.Cursor, path: str) -> anvil.contracts.ChartColumnType fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "string" { anvil.contracts.ChartColumnType.Text }
+    else if s == "number" { anvil.contracts.ChartColumnType.Number }
+    else if s == "currency" { anvil.contracts.ChartColumnType.Currency }
+    else if s == "percent" { anvil.contracts.ChartColumnType.Percent }
+    else if s == "date" { anvil.contracts.ChartColumnType.Date }
+    else { fail CodecError { path: path.clone(), message: "invalid chart column type" } }
+}
+
+priv fn trimmed_char_count(s: str) -> u64 {
+    let t = s.trim()
+    let count: u64 = 0
+    for _c in t.chars() {
+        count += 1
+    }
+    count
+}
+
+priv fn opt_chart_text(c: std.json.Cursor, key: str, path: str, min_len: u64, max_len: u64) -> Option<str> fails { CodecError } {
+    match opt_nonnull_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => {
+            let s = str_val(v, path)?
+            let n = trimmed_char_count(s)
+            if n < min_len {
+                fail CodecError { path: path.clone(), message: "must not be blank" }
+            }
+            if n > max_len {
+                fail CodecError { path: path.clone(), message: "exceeds maximum length" }
+            }
+            .Some(s)
+        }
+    }
+}
+
+priv fn chart_column_val(c: std.json.Cursor, path: str) -> anvil.contracts.ChartColumn fails { CodecError } {
+    expect_object_start(c, path)?
+    let key = req_nonempty_str(c, "key", "$path.key")?
+    let label = opt_str(c, "label", "$path.label")?
+    let column_type: Option<anvil.contracts.ChartColumnType> = match opt_nonnull_field(c, "type", "$path.type")? {
+        .None => .None
+        .Some(v) => .Some(chart_column_type_val(v, "$path.type")?)
+    }
+    anvil.contracts.ChartColumn {
+        key: key
+        label: label
+        column_type: column_type
+    }
+}
+
+priv fn chart_series_val(c: std.json.Cursor, path: str) -> anvil.contracts.ChartSeries fails { CodecError } {
+    expect_object_start(c, path)?
+    let key = req_nonempty_str(c, "key", "$path.key")?
+    let label = opt_str(c, "label", "$path.label")?
+    let color = opt_str(c, "color", "$path.color")?
+    anvil.contracts.ChartSeries {
+        key: key
+        label: label
+        color: color
+    }
+}
+
+priv fn chart_column_specs(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.ChartColumnSpec> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.ChartColumnSpec> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        let k = kind_of(e, ep)?
+        if k == std.json.Kind.Str {
+            let name = nonempty_str_val(e, ep)?
+            out.push(anvil.contracts.ChartColumnSpec.Name(name))
+        } else if k == std.json.Kind.Object {
+            let col = chart_column_val(e, ep)?
+            out.push(anvil.contracts.ChartColumnSpec.Column(col))
+        } else {
+            fail CodecError { path: ep, message: "invalid chart column" }
+        }
+    }
+    out
+}
+
+priv fn chart_series_specs(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.ChartSeriesSpec> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.ChartSeriesSpec> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        let k = kind_of(e, ep)?
+        if k == std.json.Kind.Str {
+            let name = nonempty_str_val(e, ep)?
+            out.push(anvil.contracts.ChartSeriesSpec.Name(name))
+        } else if k == std.json.Kind.Object {
+            let series = chart_series_val(e, ep)?
+            out.push(anvil.contracts.ChartSeriesSpec.Series(series))
+        } else {
+            fail CodecError { path: ep, message: "invalid chart series" }
+        }
+    }
+    out
+}
+
+priv fn chart_row_value(c: std.json.Cursor, path: str) -> anvil.contracts.ChartRowValue fails { CodecError } {
+    let k = kind_of(c, path)?
+    if k == std.json.Kind.Str {
+        anvil.contracts.ChartRowValue.Text(str_val(c, path)?)
+    } else if k == std.json.Kind.Number {
+        anvil.contracts.ChartRowValue.Number(f64_val(c, path)?)
+    } else if k == std.json.Kind.Bool {
+        anvil.contracts.ChartRowValue.Bool(bool_val(c, path)?)
+    } else if k == std.json.Kind.Null {
+        anvil.contracts.ChartRowValue.Null
+    } else {
+        fail CodecError { path: path.clone(), message: "chart row value must be a string, number, boolean or null" }
+    }
+}
+
+priv fn chart_rows_array(c: std.json.Cursor, path: str) -> Vec<Map<str, anvil.contracts.ChartRowValue>> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<Map<str, anvil.contracts.ChartRowValue>> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(row_c) {
+        let idx = out.len()
+        let rp = "$path[$idx]"
+        expect_object_start(row_c, rp)?
+        let row: Map<str, anvil.contracts.ChartRowValue> = Map.new()
+        let fields = row_c
+        while next_field_c(mut fields, rp)? is .Some(f) {
+            let key = field_key(f, rp)?
+            let vp = "$rp.$key"
+            let value = chart_row_value(f.value, vp)?
+            row.insert(key, value)
+        }
+        out.push(row)
+    }
+    out
+}
+
+pub fn decode_chart_spec(text: str) -> anvil.contracts.ChartArtifactSpec fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let chart_type: anvil.contracts.ChartType = match opt_nonnull_field(c, "type", "type")? {
+        .None => anvil.contracts.ChartType.Bar
+        .Some(v) => chart_type_val(v, "type")?
+    }
+    let title = opt_chart_text(c, "title", "title", 1, 160)?
+    let subtitle = opt_chart_text(c, "subtitle", "subtitle", 0, 320)?
+    let x_label = opt_chart_text(c, "xLabel", "xLabel", 0, 120)?
+    let y_label = opt_chart_text(c, "yLabel", "yLabel", 0, 120)?
+    let x_key = opt_nonempty_str(c, "xKey", "xKey")?
+    let columns: Option<Vec<anvil.contracts.ChartColumnSpec>> = match opt_nonnull_field(c, "columns", "columns")? {
+        .None => .None
+        .Some(v) => .Some(chart_column_specs(v, "columns")?)
+    }
+    let series: Option<Vec<anvil.contracts.ChartSeriesSpec>> = match opt_nonnull_field(c, "series", "series")? {
+        .None => .None
+        .Some(v) => .Some(chart_series_specs(v, "series")?)
+    }
+    let data: Option<Vec<Map<str, anvil.contracts.ChartRowValue>>> = match opt_nonnull_field(c, "data", "data")? {
+        .None => .None
+        .Some(v) => {
+            let rows = chart_rows_array(v, "data")?
+            if rows.len() == 0 {
+                fail CodecError { path: "data", message: "expected at least one chart row" }
+            }
+            .Some(rows)
+        }
+    }
+    let rows: Option<Vec<Map<str, anvil.contracts.ChartRowValue>>> = match opt_nonnull_field(c, "rows", "rows")? {
+        .None => .None
+        .Some(v) => {
+            let parsed = chart_rows_array(v, "rows")?
+            if parsed.len() == 0 {
+                fail CodecError { path: "rows", message: "expected at least one chart row" }
+            }
+            .Some(parsed)
+        }
+    }
+    if data.is_none() && rows.is_none() {
+        fail CodecError { path: "$", message: "chart artifact must contain at least one row in data or rows" }
+    }
+    let sortable = opt_bool(c, "sortable", "sortable")?
+    let show_table = opt_bool(c, "showTable", "showTable")?
+    let export_csv = opt_bool(c, "exportCsv", "exportCsv")?
+    anvil.contracts.ChartArtifactSpec {
+        chart_type: chart_type
+        title: title
+        subtitle: subtitle
+        x_label: x_label
+        y_label: y_label
+        x_key: x_key
+        columns: columns
+        series: series
+        data: data
+        rows: rows
+        sortable: sortable
+        show_table: show_table
+        export_csv: export_csv
+    }
+}

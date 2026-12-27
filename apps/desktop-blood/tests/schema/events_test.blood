@@ -1,0 +1,442 @@
+namespace anvil.tests.schema
+
+// 01.02 complete turn event union: positive fixtures, typed values, unknown
+// fallback, malformed known payloads and Zod value constraints.
+
+test "blood event success fixtures cover all sixteen known tags" {
+    provide { std.sys.Host } {
+        let names = list_json_names("fixtures/schema/events/success")?
+        assert names.len() == 16
+        let tags: Vec<str> = []
+        for name in names {
+            let raw = std.sys.Fs.read_text("fixtures/schema/events/success/$name")?
+            let ev = anvil.schema.decode_turn_event(raw)?
+            let tag = turn_event_tag(ev)
+            assert tag.len() > 0
+            if !tags.contains(tag) {
+                tags.push(tag)
+            }
+        }
+        assert tags.len() == 16
+        let expected: Vec<str> = [
+            "attempt/recorded",
+            "memory/applied",
+            "item/agentMessage/delta",
+            "item/agentMessage/replace",
+            "item/artifact/delta",
+            "item/completed",
+            "item/reasoningSummary/delta",
+            "item/started",
+            "item/toolOutput/delta",
+            "source/registered",
+            "tool/approvalRequired",
+            "tool/approvalResolved",
+            "turn/completed",
+            "turn/followups",
+            "turn/stage",
+            "turn/started",
+        ]
+        for tag in expected {
+            assert tags.contains(tag)
+        }
+    }
+}
+
+test "original reference event success fixtures decode and round trip tags" {
+    provide { std.sys.Host } {
+        let names = list_json_names("../desktop/crates/anvil-client/tests/fixtures/events/success")?
+        assert names.len() == 16
+        let tags: Vec<str> = []
+        for name in names {
+            let raw = std.sys.Fs.read_text("../desktop/crates/anvil-client/tests/fixtures/events/success/$name")?
+            let ev = anvil.schema.decode_turn_event(raw)?
+            let tag = turn_event_tag(ev)
+            let expected_name = tag.replace("/", "-")
+            expected_name.push(".json")
+            assert expected_name == name
+            if !tags.contains(tag) {
+                tags.push(tag)
+            }
+        }
+        assert tags.len() == 16
+    }
+}
+
+test "turn started, stage and item events decode typed fields" {
+    provide { std.sys.Host } {
+        let base = "../desktop/crates/anvil-client/tests/fixtures/events/success"
+        let started = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/turn-started.json")?)?
+        match started {
+            .TurnStarted { thread_id, turn_id, client_message_id, resolved_model_id, escalated_from_model_id, route, .. } => {
+                assert thread_id == "thr_01"
+                assert turn_id == "trn_01"
+                assert client_message_id == "msg_01"
+                match resolved_model_id {
+                    .Some(v) => assert v == "opencode-go/deepseek-v4.1-flash"
+                    .None => assert false
+                }
+                match escalated_from_model_id {
+                    .Some(v) => assert v == "opencode-go/glm-5.3"
+                    .None => assert false
+                }
+                assert route.task_type == .QuickFact
+                assert route.effort == .Instant
+                assert route.answer_shape == .ConciseDirect
+                assert !route.needs_web_search
+                assert route.search_queries.len() == 0
+                assert route.memory_depth == .NoMemory
+                assert !route.should_clarify
+            }
+            _ => assert false
+        }
+
+        let stage = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/turn-stage.json")?)?
+        match stage {
+            .TurnStage { thread_id, turn_id, stage, detail, .. } => {
+                assert thread_id == "thr_01"
+                assert turn_id == "trn_01"
+                assert stage == .Routing
+                match detail {
+                    .Some(v) => assert v == "Intent routed"
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+
+        let item_started = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/item-started.json")?)?
+        match item_started {
+            .ItemStarted { item_id, role, item_kind, .. } => {
+                assert item_id == "itm_01"
+                assert role == .Bubble
+                assert item_kind == .AgentMessage
+            }
+            _ => assert false
+        }
+
+        let delta = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/item-agentMessage-delta.json")?)?
+        match delta {
+            .AgentMessageDelta { item_id, delta, .. } => {
+                assert item_id == "itm_01"
+                assert delta == "Hello"
+            }
+            _ => assert false
+        }
+
+        let replaced = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/item-agentMessage-replace.json")?)?
+        match replaced {
+            .AgentMessageReplace { item_id, text, .. } => {
+                assert item_id == "itm_01"
+                assert text == "Replaced answer"
+            }
+            _ => assert false
+        }
+
+        let reasoning = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/item-reasoningSummary-delta.json")?)?
+        match reasoning {
+            .ReasoningSummaryDelta { item_id, summary_index, delta, .. } => {
+                assert item_id == "itm_reasoning"
+                assert summary_index == 0
+                assert delta == "Checking sources"
+            }
+            _ => assert false
+        }
+
+        let tool = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/item-toolOutput-delta.json")?)?
+        match tool {
+            .ToolOutputDelta { item_id, delta, .. } => {
+                assert item_id == "itm_tool"
+                assert delta == "stdout: ok"
+            }
+            _ => assert false
+        }
+
+        let artifact = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/item-artifact-delta.json")?)?
+        match artifact {
+            .ArtifactDelta { item_id, artifact_id, mime_type, title, delta, .. } => {
+                assert item_id == "itm_artifact"
+                assert artifact_id == "art_01"
+                assert mime_type == "text/html"
+                assert title == "Report"
+                assert delta == "<!doctype html>"
+            }
+            _ => assert false
+        }
+
+        let completed = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/item-completed.json")?)?
+        match completed {
+            .ItemCompleted { thread_id, turn_id, item_id, .. } => {
+                assert thread_id == "thr_01"
+                assert turn_id == "trn_01"
+                assert item_id == "itm_01"
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "source, memory, attempt, followup and approval events decode typed fields" {
+    provide { std.sys.Host } {
+        let base = "../desktop/crates/anvil-client/tests/fixtures/events/success"
+        let source = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/source-registered.json")?)?
+        match source {
+            .SourceRegistered { source, .. } => {
+                assert source.id == 1
+                assert source.url == "https://example.com/report"
+                assert source.title == "Example Report"
+                assert source.domain == "example.com"
+                match source.published_at {
+                    .Some(v) => assert v == "2026-12-15"
+                    .None => assert false
+                }
+                assert source.snippet == "A short snippet."
+                assert source.extracted_chars == 4200
+                assert source.kind == .Web
+            }
+            _ => assert false
+        }
+
+        let memory = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/memory-applied.json")?)?
+        match memory {
+            .MemoryApplied { citations, .. } => {
+                assert citations.len() == 1
+                assert citations[0].memory_id == "fact_01"
+                assert citations[0].bucket == .SavedMemory
+                assert citations[0].summary == "Prefers concise answers."
+                assert citations[0].confidence == 0.92
+            }
+            _ => assert false
+        }
+
+        let attempt = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/attempt-recorded.json")?)?
+        match attempt {
+            .AttemptRecorded { attempt, .. } => {
+                assert attempt.subsystem == .Memory
+                assert attempt.target == "memory:curator"
+                assert attempt.outcome == .Succeeded
+                match attempt.reason {
+                    .Some(v) => assert v == "Matched saved preference"
+                    .None => assert false
+                }
+                assert attempt.duration_ms == 12.25
+            }
+            _ => assert false
+        }
+
+        let followups = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/turn-followups.json")?)?
+        match followups {
+            .Followups { suggestions, .. } => {
+                assert suggestions.len() == 2
+                assert suggestions[0] == "Compare with SQLite"
+                assert suggestions[1] == "Show the sources"
+            }
+            _ => assert false
+        }
+
+        let required = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/tool-approvalRequired.json")?)?
+        match required {
+            .ApprovalRequired { item_id, approval_id, server, tool_name, args_preview, reason, .. } => {
+                assert item_id == "itm_tool_01"
+                assert approval_id == "apr_01"
+                assert server == "filesystem"
+                assert tool_name == "write_file"
+                assert args_preview == "{\"path\":\"notes.md\"}"
+                assert reason == "Writes outside the workspace"
+            }
+            _ => assert false
+        }
+
+        let resolved = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/tool-approvalResolved.json")?)?
+        match resolved {
+            .ApprovalResolved { approval_id, decision, .. } => {
+                assert approval_id == "apr_01"
+                assert decision == .AlwaysAllowSession
+            }
+            _ => assert false
+        }
+
+        let completed = anvil.schema.decode_turn_event(std.sys.Fs.read_text("$base/turn-completed.json")?)?
+        match completed {
+            .TurnCompleted { thread_id, turn_id, status, usage, error, .. } => {
+                assert thread_id == "thr_01"
+                assert turn_id == "trn_01"
+                assert status == .Completed
+                match usage {
+                    .Some(u) => {
+                        assert u.input_tokens == 120
+                        assert u.output_tokens == 340
+                        assert u.total_tokens == 460
+                        assert u.reasoning_tokens == .None
+                        assert u.cached_input_tokens == .None
+                        assert u.cost_usd == .None
+                    }
+                    .None => assert false
+                }
+                assert error is .None
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "unknown event is preserved between valid deltas" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/schema/events/unknown/future-event.json")?
+        let trimmed = raw.trim()
+        let unknown = anvil.schema.decode_turn_event(trimmed)?
+        match unknown {
+            .Unknown { tag, raw: preserved } => {
+                assert tag == "tool/progress"
+                assert preserved == trimmed
+            }
+            _ => assert false
+        }
+
+        let left = r#"{"type":"item/agentMessage/delta","threadId":"thr_01","turnId":"trn_01","itemId":"itm_01","delta":"Hello"}"#
+        let right = r#"{"type":"item/agentMessage/delta","threadId":"thr_01","turnId":"trn_01","itemId":"itm_01","delta":" world"}"#
+        let events = [
+            anvil.schema.decode_turn_event(left)?,
+            anvil.schema.decode_turn_event(trimmed)?,
+            anvil.schema.decode_turn_event(right)?,
+        ]
+        assert events.len() == 3
+        let text = ""
+        for event in events {
+            match event {
+                .AgentMessageDelta { delta, .. } => text.push(delta)
+                .Unknown { tag, .. } => assert tag == "tool/progress"
+                _ => assert false
+            }
+        }
+        assert text == "Hello world"
+
+        let empty_tag = anvil.schema.decode_turn_event(r#"{"type":""}"#)?
+        match empty_tag {
+            .Unknown { tag, raw } => {
+                assert tag == ""
+                assert raw == r#"{"type":""}"#
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "known events enforce Zod value constraints" {
+    let bad: Vec<str> = [
+        r#"[]"#,
+        r#"{"threadId":"thr_01"}"#,
+        r#"{"type":7,"threadId":"thr_01"}"#,
+        r#"{"type":"turn/stage","threadId":"thr_01","turnId":"","stage":"routing"}"#,
+        r#"{"type":"turn/stage","threadId":"thr_01","turnId":"trn_01","stage":"teleporting"}"#,
+        r#"{"type":"item/completed","threadId":"thr_01","turnId":"trn_01","itemId":""}"#,
+        r#"{"type":"turn/started","threadId":"thr_01","turnId":"trn_01","clientMessageId":"msg_01","resolvedModelId":"","route":{"taskType":"general","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}"#,
+        r#"{"type":"turn/started","threadId":"thr_01","turnId":"trn_01","clientMessageId":"msg_01","route":{"taskType":"general","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[""],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}"#,
+        r#"{"type":"turn/started","threadId":"thr_01","turnId":"trn_01","clientMessageId":"msg_01","route":{"taskType":"general","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":["a","b","c","d","e"],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}"#,
+        r#"{"type":"source/registered","threadId":"thr_01","turnId":"trn_01","source":{"id":0,"url":"https://example.com","title":"T","domain":"example.com","snippet":"","extractedChars":0,"kind":"web"}}"#,
+        r#"{"type":"attempt/recorded","threadId":"thr_01","turnId":"trn_01","attempt":{"subsystem":"search","target":"search:web","outcome":"succeeded","durationMs":-0.1}}"#,
+        r#"{"type":"memory/applied","threadId":"thr_01","turnId":"trn_01","citations":[{"memoryId":"fact_01","bucket":"SAVED_MEMORY","summary":"x","confidence":1.01}]}"#,
+        r#"{"type":"turn/followups","threadId":"thr_01","turnId":"trn_01","suggestions":[""]}"#,
+        r#"{"type":"turn/completed","threadId":"thr_01","turnId":"trn_01","status":"completed","usage":{"inputTokens":0,"outputTokens":0,"totalTokens":0,"costUsd":-1}}"#,
+        r#"{"type":"turn/started","threadId":"thr_01","turnId":"trn_01","clientMessageId":"msg_01","resolvedModelId":null,"route":{"taskType":"general","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false}}"#,
+        r#"{"type":"turn/stage","threadId":"thr_01","turnId":"trn_01","stage":"routing","detail":null}"#,
+        r#"{"type":"source/registered","threadId":"thr_01","turnId":"trn_01","source":{"id":1,"url":"https://example.com","title":"T","domain":"example.com","publishedAt":null,"snippet":"","extractedChars":0,"kind":"web"}}"#,
+        r#"{"type":"attempt/recorded","threadId":"thr_01","turnId":"trn_01","attempt":{"subsystem":"search","target":"search:web","outcome":"succeeded","reason":null,"durationMs":0}}"#,
+        r#"{"type":"turn/completed","threadId":"thr_01","turnId":"trn_01","status":"failed","error":null}"#,
+        r#"{"type":"turn/completed","threadId":"thr_01","turnId":"trn_01","status":"completed","usage":{"inputTokens":1,"outputTokens":2,"totalTokens":3,"costUsd":null}}"#,
+        r#"{"type":"item/agentMessage/replace","threadId":"thr_01","turnId":"trn_01","itemId":"itm_01"}"#,
+        r#"{"type":"tool/approvalResolved","threadId":"thr_01","turnId":"trn_01","itemId":"itm_01","approvalId":"apr_01","decision":"maybe"}"#,
+    ]
+    for raw in bad {
+        assert rejects_event(raw)
+    }
+}
+
+test "empty replacement text, absent optionals and extra fields are accepted" {
+    let open = anvil.schema.decode_turn_event(r#"{"type":"item/agentMessage/replace","threadId":"thr_01","turnId":"trn_01","itemId":"itm_01","text":"","futureKey":1}"#)?
+    match open {
+        .AgentMessageReplace { text, .. } => assert text == ""
+        _ => assert false
+    }
+    let started = anvil.schema.decode_turn_event(r#"{"type":"turn/started","threadId":"thr_01","turnId":"trn_01","clientMessageId":"msg_01","futureTopLevel":{"ignored":true},"route":{"taskType":"general","effort":"instant","answerShape":"concise_direct","needsWebSearch":false,"searchQueries":[],"needsCodeSandbox":false,"memoryDepth":"none","candidateSkillNames":[],"shouldClarify":false,"futureRouteKey":1}}"#)?
+    match started {
+        .TurnStarted { resolved_model_id, escalated_from_model_id, .. } => {
+            assert resolved_model_id == .None
+            assert escalated_from_model_id == .None
+        }
+        _ => assert false
+    }
+    let completed = anvil.schema.decode_turn_event(r#"{"type":"turn/completed","threadId":"thr_01","turnId":"trn_01","status":"interrupted","futureCompletionKey":"ignored"}"#)?
+    match completed {
+        .TurnCompleted { usage, error, .. } => {
+            assert usage is .None
+            assert error is .None
+        }
+        _ => assert false
+    }
+    let failed = anvil.schema.decode_turn_event(r#"{"type":"turn/completed","threadId":"thr_01","turnId":"trn_01","status":"failed","error":{"code":"provider_error","message":"Upstream unavailable","retryable":true}}"#)?
+    match failed {
+        .TurnCompleted { error, .. } => match error {
+            .Some(e) => {
+                assert e.code == "provider_error"
+                assert e.message == "Upstream unavailable"
+                assert e.retryable
+            }
+            .None => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "codec errors carry a path and message" {
+    let path = try {
+        let _e = anvil.schema.decode_turn_event(r#"{"type":"turn/stage","threadId":"thr_01","turnId":"","stage":"routing"}"#)?
+        ""
+    } catch {
+        anvil.schema.CodecError { path, message } => {
+            assert message.len() > 0
+            path.clone()
+        }
+    }
+    assert path == "turnId"
+}
+
+test "invalid event fixtures fail as known-tag payload errors" {
+    provide { std.sys.Host } {
+        let dirs: Vec<str> = [
+            "fixtures/schema/events/invalid",
+            "../desktop/crates/anvil-client/tests/fixtures/events/invalid",
+        ]
+        let count: u64 = 0
+        for dir in dirs {
+            let names = list_json_names(dir)?
+            assert names.len() >= 6
+            for name in names {
+                let raw = std.sys.Fs.read_text("$dir/$name")?
+                assert rejects_event(raw)
+                count += 1
+            }
+        }
+        assert count >= 12
+    }
+}
+
+test "all stages, decisions, subsystems and outcomes decode" {
+    let stages: Vec<str> = ["routing", "curating_memory", "searching", "reading_sources", "running_code", "drafting", "verifying"]
+    for wire in stages {
+        let raw = "{\"type\":\"turn/stage\",\"threadId\":\"thr_01\",\"turnId\":\"trn_01\",\"stage\":\"$wire\"}"
+        let ev = anvil.schema.decode_turn_event(raw)?
+        assert turn_event_tag(ev) == "turn/stage"
+    }
+    let decisions: Vec<str> = ["approve", "deny", "always_allow_session"]
+    for wire in decisions {
+        let raw = "{\"type\":\"tool/approvalResolved\",\"threadId\":\"thr_01\",\"turnId\":\"trn_01\",\"itemId\":\"itm_01\",\"approvalId\":\"apr_01\",\"decision\":\"$wire\"}"
+        let ev = anvil.schema.decode_turn_event(raw)?
+        assert turn_event_tag(ev) == "tool/approvalResolved"
+    }
+    let subsystems: Vec<str> = ["search", "fetch", "sandbox", "skill", "model", "memory", "mcp"]
+    for wire in subsystems {
+        let raw = "{\"type\":\"attempt/recorded\",\"threadId\":\"thr_01\",\"turnId\":\"trn_01\",\"attempt\":{\"subsystem\":\"$wire\",\"target\":\"$wire:target\",\"outcome\":\"succeeded\",\"durationMs\":0.125}}"
+        let ev = anvil.schema.decode_turn_event(raw)?
+        assert turn_event_tag(ev) == "attempt/recorded"
+    }
+}

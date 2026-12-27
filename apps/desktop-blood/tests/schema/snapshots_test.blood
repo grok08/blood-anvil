@@ -1,0 +1,528 @@
+namespace anvil.tests.schema
+
+// 01.03 snapshots, entity fixtures, chart decoding and fixture parity.
+
+test "multi-branch snapshot decodes and preserves ordered items" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../desktop/crates/anvil-client/tests/fixtures/snapshots/success/multi-branch-thread.json")?
+        let snapshot = anvil.schema.decode_thread_snapshot(raw)?
+        assert snapshot.thread.id == "thr_branch"
+        assert snapshot.thread.project_id == .Some("proj_anvil")
+        assert snapshot.thread.memory_mode == .Full
+        assert snapshot.thread.active_leaf_turn_id == .Some("trn_leaf_b")
+        assert snapshot.turns.len() == 4
+        assert snapshot.active_path_turn_ids.len() == 3
+        assert snapshot.active_path_turn_ids[0] == "trn_root"
+        assert snapshot.active_path_turn_ids[1] == "trn_branch_b"
+        assert snapshot.active_path_turn_ids[2] == "trn_leaf_b"
+
+        let root = snapshot.turns[0]
+        assert root.id == "trn_root"
+        assert root.parent_turn_id == .None
+        assert root.status == .Completed
+        match root.route {
+            .Some(route) => {
+                assert route.task_type == .DeepResearch
+                assert route.effort == .Deep
+                assert route.answer_shape == .StructuredGuide
+                assert route.needs_web_search
+                assert route.search_queries.len() == 1
+                assert route.search_queries[0] == "anvil chart artifacts"
+                assert route.memory_depth == .FullCurated
+                assert route.candidate_skill_names.len() == 1
+            }
+            .None => assert false
+        }
+        match root.usage {
+            .Some(usage) => {
+                assert usage.input_tokens == 120
+                assert usage.output_tokens == 340
+                assert usage.reasoning_tokens == .Some(40)
+                assert usage.cached_input_tokens == .Some(20)
+                assert usage.total_tokens == 460
+                match usage.cost_usd {
+                    .Some(cost) => assert cost == 0.0012
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+        assert root.error is .None
+        match root.completed_at {
+            .Some(v) => assert v == "2026-12-16T08:05:00.000Z"
+            .None => assert false
+        }
+        assert root.items.len() == 3
+        assert root.items[0].seq == 0
+        assert root.items[1].seq == 1
+        assert root.items[2].seq == 2
+        assert root.items[0].id == "itm_root_user"
+        assert root.items[1].id == "itm_root_agent"
+        assert root.items[2].id == "itm_root_artifact"
+        assert root.items[0].kind == .UserMessage
+        assert root.items[1].kind == .AgentMessage
+        assert root.items[2].kind == .Artifact
+        assert root.items[0].role == .Bubble
+        assert root.items[2].role == .Keep
+        assert root.items[0].content.text == "Research chart artifacts"
+        assert root.items[2].content.text == ""
+        assert root.items[2].content.artifact_id == .Some("art_01")
+        assert root.items[2].content.mime_type == .Some("application/vnd.anvil.chart+json")
+        assert root.items[2].content.title == .Some("Quarterly Spend")
+        assert root.items[2].content.summary_index == .None
+        assert root.sources.len() == 1
+        assert root.sources[0].id == 1
+        assert root.memory_citations.len() == 1
+        assert root.memory_citations[0].memory_id == "fact_01"
+        assert root.attachments.len() == 1
+        assert root.attachments[0].kind == .Csv
+
+        let branch_a = snapshot.turns[1]
+        assert branch_a.id == "trn_branch_a"
+        assert branch_a.parent_turn_id == .Some("trn_root")
+        assert branch_a.route is .None
+        assert branch_a.status == .Interrupted
+        assert !snapshot.active_path_turn_ids.contains(branch_a.id)
+
+        let branch_b = snapshot.turns[2]
+        assert branch_b.parent_turn_id == .Some("trn_root")
+        assert branch_b.status == .Completed
+        assert branch_b.usage is .None
+        match branch_b.error {
+            .Some(err) => {
+                assert err.code == "provider_error"
+                assert err.message == "Earlier retry failed"
+                assert err.retryable
+            }
+            .None => assert false
+        }
+
+        let leaf = snapshot.turns[3]
+        assert leaf.id == "trn_leaf_b"
+        assert leaf.parent_turn_id == .Some("trn_branch_b")
+        assert leaf.route is .None
+        assert leaf.usage is .None
+        assert leaf.error is .None
+        assert leaf.completed_at == .None
+        assert leaf.status == .Running
+        assert leaf.items.len() == 2
+        assert leaf.items[0].seq == 0
+        assert leaf.items[1].seq == 1
+        assert leaf.items[0].content.summary_index == .Some(0)
+    }
+}
+
+test "snapshot accepts null route and default arrays but requires nullable keys" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../desktop/crates/anvil-client/tests/fixtures/snapshots/success/null-route-default-arrays.json")?
+        let snapshot = anvil.schema.decode_thread_snapshot(raw)?
+        assert snapshot.thread.id == "thr_minimal"
+        assert snapshot.thread.project_id == .None
+        assert snapshot.thread.active_leaf_turn_id == .None
+        assert snapshot.thread.memory_mode == .ReadOnly
+        let turn = snapshot.turns[0]
+        assert turn.parent_turn_id == .None
+        assert turn.route is .None
+        assert turn.usage is .None
+        assert turn.error is .None
+        assert turn.completed_at == .None
+        assert turn.memory_citations.len() == 0
+        assert turn.attachments.len() == 0
+        assert turn.items.len() == 0
+        assert turn.sources.len() == 0
+
+        let missing_route = r#"{"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","activeLeafTurnId":null,"createdAt":"a","updatedAt":"b"},"turns":[{"id":"trn_1","threadId":"thr_1","parentTurnId":null,"clientMessageId":"m","userText":"x","status":"running","modelId":"auto","usage":null,"error":null,"createdAt":"a","completedAt":null,"items":[],"sources":[]}],"activePathTurnIds":[]}"#
+        assert rejects_snapshot(missing_route)
+        let missing_active_leaf = r#"{"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","createdAt":"a","updatedAt":"b"},"turns":[],"activePathTurnIds":[]}"#
+        assert rejects_snapshot(missing_active_leaf)
+        let missing_parent = r#"{"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","activeLeafTurnId":null,"createdAt":"a","updatedAt":"b"},"turns":[{"id":"trn_1","threadId":"thr_1","clientMessageId":"m","userText":"x","status":"running","route":null,"modelId":"auto","usage":null,"error":null,"createdAt":"a","completedAt":null,"items":[],"sources":[]}],"activePathTurnIds":[]}"#
+        assert rejects_snapshot(missing_parent)
+        let missing_usage = r#"{"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","activeLeafTurnId":null,"createdAt":"a","updatedAt":"b"},"turns":[{"id":"trn_1","threadId":"thr_1","parentTurnId":null,"clientMessageId":"m","userText":"x","status":"running","route":null,"modelId":"auto","error":null,"createdAt":"a","completedAt":null,"items":[],"sources":[]}],"activePathTurnIds":[]}"#
+        assert rejects_snapshot(missing_usage)
+        let missing_error = r#"{"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","activeLeafTurnId":null,"createdAt":"a","updatedAt":"b"},"turns":[{"id":"trn_1","threadId":"thr_1","parentTurnId":null,"clientMessageId":"m","userText":"x","status":"running","route":null,"modelId":"auto","usage":null,"createdAt":"a","completedAt":null,"items":[],"sources":[]}],"activePathTurnIds":[]}"#
+        assert rejects_snapshot(missing_error)
+        let missing_completed = r#"{"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","activeLeafTurnId":null,"createdAt":"a","updatedAt":"b"},"turns":[{"id":"trn_1","threadId":"thr_1","parentTurnId":null,"clientMessageId":"m","userText":"x","status":"running","route":null,"modelId":"auto","usage":null,"error":null,"createdAt":"a","items":[],"sources":[]}],"activePathTurnIds":[]}"#
+        assert rejects_snapshot(missing_completed)
+        let null_citations = r#"{"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","activeLeafTurnId":null,"createdAt":"a","updatedAt":"b"},"turns":[{"id":"trn_1","threadId":"thr_1","parentTurnId":null,"clientMessageId":"m","userText":"x","status":"running","route":null,"modelId":"auto","usage":null,"error":null,"createdAt":"a","completedAt":null,"items":[],"sources":[],"memoryCitations":null}],"activePathTurnIds":[]}"#
+        assert rejects_snapshot(null_citations)
+        let null_attachments = r#"{"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","activeLeafTurnId":null,"createdAt":"a","updatedAt":"b"},"turns":[{"id":"trn_1","threadId":"thr_1","parentTurnId":null,"clientMessageId":"m","userText":"x","status":"running","route":null,"modelId":"auto","usage":null,"error":null,"createdAt":"a","completedAt":null,"items":[],"sources":[],"attachments":null}],"activePathTurnIds":[]}"#
+        assert rejects_snapshot(null_attachments)
+
+        let extra_ok = r#"{"future":1,"thread":{"id":"thr_1","userId":"u","title":"T","memoryMode":"full","activeLeafTurnId":null,"createdAt":"a","updatedAt":"b","futureThreadKey":"ignored"},"turns":[{"id":"trn_1","threadId":"thr_1","parentTurnId":null,"clientMessageId":"m","userText":"x","status":"running","route":null,"modelId":"auto","usage":null,"error":null,"createdAt":"a","completedAt":null,"items":[],"sources":[],"futureTurnKey":true}],"activePathTurnIds":[],"futureTopKey":[]}"#
+        let accepted = anvil.schema.decode_thread_snapshot(extra_ok)?
+        assert accepted.turns.len() == 1
+    }
+}
+
+test "all snapshot fixtures decode or fail as expected" {
+    provide { std.sys.Host } {
+        let success_dir = "../desktop/crates/anvil-client/tests/fixtures/snapshots/success"
+        let names = list_json_names(success_dir)?
+        assert names.len() >= 2
+        for name in names {
+            let raw = std.sys.Fs.read_text("$success_dir/$name")?
+            let snapshot = anvil.schema.decode_thread_snapshot(raw)?
+            assert snapshot.thread.id.len() > 0
+            assert snapshot.active_path_turn_ids.len() <= snapshot.turns.len()
+        }
+        let invalid_dir = "../desktop/crates/anvil-client/tests/fixtures/snapshots/invalid"
+        let bad_names = list_json_names(invalid_dir)?
+        assert bad_names.len() >= 3
+        for name in bad_names {
+            let raw = std.sys.Fs.read_text("$invalid_dir/$name")?
+            assert rejects_snapshot(raw)
+        }
+    }
+}
+
+test "chart success fixtures decode and invalid charts fail" {
+    provide { std.sys.Host } {
+        let success_dir = "../desktop/crates/anvil-client/tests/fixtures/charts/success"
+        let names = list_json_names(success_dir)?
+        assert names.len() >= 12
+        for name in names {
+            let raw = std.sys.Fs.read_text("$success_dir/$name")?
+            let spec = anvil.schema.decode_chart_spec(raw)?
+            let _has_rows = spec.data.is_some() || spec.rows.is_some()
+            assert _has_rows
+        }
+        let invalid_dir = "../desktop/crates/anvil-client/tests/fixtures/charts/invalid"
+        let bad_names = list_json_names(invalid_dir)?
+        assert bad_names.len() >= 7
+        for name in bad_names {
+            let raw = std.sys.Fs.read_text("$invalid_dir/$name")?
+            assert rejects_chart(raw)
+        }
+
+        let bar = anvil.schema.decode_chart_spec(std.sys.Fs.read_text("$success_dir/bar-data.json")?)?
+        assert bar.chart_type == .Bar
+        assert bar.title == .Some("Quarterly Spend")
+        assert bar.subtitle == .Some("Local fixture")
+        assert bar.x_label == .Some("Quarter")
+        assert bar.y_label == .Some("USD")
+        assert bar.x_key == .Some("quarter")
+        match bar.columns {
+            .Some(cols) => {
+                assert cols.len() == 3
+                match cols[0] {
+                    .Name(name) => assert name == "quarter"
+                    _ => assert false
+                }
+                match cols[1] {
+                    .Column(col) => {
+                        assert col.key == "compute"
+                        assert col.label == .Some("Compute")
+                        assert col.column_type == .Some(.Currency)
+                    }
+                    _ => assert false
+                }
+                match cols[2] {
+                    .Column(col) => assert col.column_type == .Some(.Percent)
+                    _ => assert false
+                }
+            }
+            .None => assert false
+        }
+        match bar.series {
+            .Some(series) => {
+                assert series.len() == 2
+                match series[0] {
+                    .Name(name) => assert name == "compute"
+                    _ => assert false
+                }
+                match series[1] {
+                    .Series(s) => {
+                        assert s.key == "growth"
+                        assert s.color == .Some("#38bdf8")
+                    }
+                    _ => assert false
+                }
+            }
+            .None => assert false
+        }
+        match bar.data {
+            .Some(rows) => {
+                assert rows.len() == 2
+                let active = rows[0].get("active")?
+                match active {
+                    .Bool(flag) => assert flag
+                    _ => assert false
+                }
+                let note = rows[0].get("note")?
+                match note {
+                    .Null => {}
+                    _ => assert false
+                }
+                let compute = rows[0].get("compute")?
+                match compute {
+                    .Number(n) => assert n == 1200.0
+                    _ => assert false
+                }
+            }
+            .None => assert false
+        }
+        assert bar.sortable == .Some(true)
+        assert bar.show_table == .Some(true)
+        assert bar.export_csv == .Some(true)
+
+        let defaulted = anvil.schema.decode_chart_spec(r#"{"data":[{"label":"Only","value":1}]}"#)?
+        assert defaulted.chart_type == .Bar
+        assert defaulted.title == .None
+
+        let long_title = ""
+        for _i in 0..161 {
+            long_title.push("x")
+        }
+        let long_raw = "{\"type\":\"bar\",\"title\":\"$long_title\",\"data\":[{\"x\":1}]}"
+        assert rejects_chart(long_raw)
+        let unicode_title = ""
+        for _i in 0..160 {
+            unicode_title.push("é")
+        }
+        let unicode_raw = "{\"type\":\"bar\",\"title\":\"$unicode_title\",\"data\":[{\"x\":1}]}"
+        let wide = anvil.schema.decode_chart_spec(unicode_raw)?
+        assert wide.title == .Some(unicode_title)
+
+        let bad: Vec<str> = [
+            r#"{"type":"bar"}"#,
+            r#"{"type":"bar","data":null}"#,
+            r#"{"type":"bar","rows":null}"#,
+            r#"{"type":"bar","data":[]}"#,
+            r#"{"type":"bar","rows":[]}"#,
+            r#"{"type":"radar","data":[{"x":1}]}"#,
+            r#"{"type":"bar","title":"   ","data":[{"x":1}]}"#,
+            r#"{"type":"bar","columns":[{"key":""}],"data":[{"x":1}]}"#,
+            r#"{"type":"bar","columns":[""],"data":[{"x":1}]}"#,
+            r#"{"type":"bar","series":[{"key":""}],"data":[{"x":1}]}"#,
+            r#"{"type":"bar","series":[""],"data":[{"x":1}]}"#,
+            r#"{"type":"bar","data":[{"x":[1]}]}"#,
+            r#"{"type":"bar","data":[{"x":{"nested":1}}]}"#,
+            r#"{"type":"bar","sortable":null,"data":[{"x":1}]}"#,
+            r#"{"type":"bar","data":[{"x":1}],"futureKey":true} trailing"#,
+        ]
+        for raw in bad {
+            assert rejects_chart(raw)
+        }
+    }
+}
+
+test "entity envelopes decode complete payloads and reject missing fields" {
+    provide { std.sys.Host } {
+        let projects = anvil.schema.decode_projects(std.sys.Fs.read_text("fixtures/schema/responses/projects.json")?)?
+        assert projects.len() == 1
+        assert projects[0].id == "proj_anvil"
+        assert projects[0].custom_instructions == "Prefer concise answers."
+        let project = anvil.schema.decode_project(std.sys.Fs.read_text("fixtures/schema/responses/project.json")?)?
+        assert project.name == "Anvil"
+        assert anvil.schema.decode_projects(r#"{"projects":[]}"#)?.len() == 0
+
+        let threads = anvil.schema.decode_threads(std.sys.Fs.read_text("fixtures/schema/responses/threads.json")?)?
+        assert threads.len() == 1
+        assert threads[0].id == "thr_branch"
+        assert threads[0].project_id == .Some("proj_anvil")
+        let thread = anvil.schema.decode_thread_summary(std.sys.Fs.read_text("fixtures/schema/responses/thread.json")?)?
+        assert thread.memory_mode == .Full
+        assert thread.active_leaf_turn_id == .Some("trn_leaf_b")
+        assert rejects_thread_summary(std.sys.Fs.read_text("fixtures/schema/responses/invalid/thread-missing-id.json")?)
+        assert rejects_thread_summary(r#"{"thread":{"id":"t"}}"#)
+
+        assert anvil.schema.decode_deleted(std.sys.Fs.read_text("fixtures/schema/responses/deleted.json")?)? == true
+        assert anvil.schema.decode_deleted(r#"{"deleted":false}"#)? == false
+        assert anvil.schema.decode_interrupted(std.sys.Fs.read_text("fixtures/schema/responses/interrupted-false.json")?)? == false
+        assert anvil.schema.decode_interrupted(r#"{"interrupted":true}"#)? == true
+        assert anvil.schema.decode_resolved(std.sys.Fs.read_text("fixtures/schema/responses/resolved-false.json")?)? == false
+        assert anvil.schema.decode_resolved(r#"{"resolved":true}"#)? == true
+        let missing_deleted_raw = std.sys.Fs.read_text("fixtures/schema/responses/invalid/missing-deleted.json")?
+        let missing_deleted_fails = try {
+            let _d = anvil.schema.decode_deleted(missing_deleted_raw)?
+            false
+        } catch {
+            anvil.schema.CodecError { .. } => true
+        }
+        assert missing_deleted_fails
+
+        let attachment = anvil.schema.decode_attachment(std.sys.Fs.read_text("fixtures/schema/responses/attachment.json")?)?
+        assert attachment.id == "att_01"
+        assert attachment.thread_id == .None
+        assert attachment.turn_id == .None
+        assert attachment.kind == .Csv
+        assert attachment.size_bytes == 2048
+        assert rejects_attachment(std.sys.Fs.read_text("fixtures/schema/responses/invalid/attachment-missing-kind.json")?)
+
+        let profile = anvil.schema.decode_profile(std.sys.Fs.read_text("fixtures/schema/responses/profile.json")?)?
+        assert profile.user_id == "local"
+        assert profile.expertise_map.lookup("rust") == .Some(.Expert)
+        assert profile.expertise_map.lookup("typescript") == .Some(.Intermediate)
+        assert profile.style_preferences.code_first
+        assert profile.style_preferences.units == .Metric
+        assert rejects_profile(std.sys.Fs.read_text("fixtures/schema/responses/invalid/profile-missing-expertise.json")?)
+
+        let fact = anvil.schema.decode_fact(std.sys.Fs.read_text("fixtures/schema/responses/fact.json")?)?
+        assert fact.id == "fact_01"
+        assert fact.project_id == .None
+        assert fact.bucket == .SavedMemory
+        assert fact.valid_to == .None
+        assert fact.source_turn_id == .Some("trn_root")
+        assert fact.pinned
+        assert rejects_fact(std.sys.Fs.read_text("fixtures/schema/responses/invalid/fact-missing-valid-to.json")?)
+
+        let feedback = anvil.schema.decode_feedback(std.sys.Fs.read_text("fixtures/schema/responses/feedback.json")?)?
+        assert feedback.id == "fb_01"
+        assert feedback.turn_id == .None
+        assert feedback.verdict == .Helpful
+        assert feedback.note == .None
+        assert rejects_feedback(std.sys.Fs.read_text("fixtures/schema/responses/invalid/feedback-missing-note.json")?)
+
+        let servers = anvil.schema.decode_servers(std.sys.Fs.read_text("fixtures/schema/responses/servers.json")?)?
+        assert servers.len() == 2
+        assert servers[0].name == "filesystem"
+        assert servers[0].transport == .Stdio
+        assert servers[0].trust == .Ask
+        assert servers[0].tool_count == 3
+        assert servers[0].tools.len() == 3
+        assert servers[0].error == .None
+        assert servers[1].name == "github"
+        assert servers[1].transport == .Http
+        assert servers[1].trust == .Auto
+        assert servers[1].error == .Some("Not configured")
+
+        let providers = anvil.schema.decode_providers(std.sys.Fs.read_text("fixtures/schema/responses/providers.json")?)?
+        assert providers.len() == 2
+        assert providers[0].provider == "github-copilot"
+        assert providers[0].connected
+        assert providers[0].account_label == .Some("octocat")
+        assert providers[1].provider == "opencode-go"
+        assert !providers[1].connected
+        assert providers[1].account_label == .None
+    }
+}
+
+test "reference entity fixtures parse through their public envelope decoders" {
+    provide { std.sys.Host } {
+        let project_raw = std.sys.Fs.read_text("../desktop/crates/anvil-client/tests/fixtures/projects/success/project.json")?
+        let project_doc = wrap_one("project", project_raw.trim())
+        let project = anvil.schema.decode_project(project_doc)?
+        assert project.id == "proj_anvil"
+        let projects_doc = wrap_array("projects", project_raw.trim())
+        assert anvil.schema.decode_projects(projects_doc)?.len() == 1
+
+        let att_dir = "../desktop/crates/anvil-client/tests/fixtures/attachments/success"
+        for name in list_json_names(att_dir)? {
+            let raw = std.sys.Fs.read_text("$att_dir/$name")?
+            let doc = wrap_one("attachment", raw.trim())
+            let att = anvil.schema.decode_attachment(doc)?
+            assert att.id.len() > 0
+        }
+
+        let memory_raw = std.sys.Fs.read_text("../desktop/crates/anvil-client/tests/fixtures/memory/inspector/success/memory-snapshot.json")?
+        let memory = anvil.schema.decode_memory_snapshot(memory_raw)?
+        assert memory.project_id == .None
+        assert memory.facts.len() == 2
+        assert memory.episodes.len() == 1
+        assert memory.feedback.len() == 1
+
+        let proposal_dir = "../desktop/crates/anvil-client/tests/fixtures/memory/proposals/success"
+        let proposal_names = list_json_names(proposal_dir)?
+        assert proposal_names.len() == 3
+        for name in proposal_names {
+            let raw = std.sys.Fs.read_text("$proposal_dir/$name")?
+            let proposal = anvil.schema.decode_memory_proposal(raw)?
+            if name == "upsert-fact.json" {
+                match proposal {
+                    .UpsertFact { entity, pinned, .. } => {
+                        assert entity == "editor"
+                        assert pinned == .Some(true)
+                    }
+                    _ => assert false
+                }
+            } else if name == "update-profile.json" {
+                match proposal {
+                    .UpdateProfile { style_preferences, .. } => match style_preferences {
+                        .Some(pref) => assert pref.conciseness == .Some(.Terse)
+                        .None => assert false
+                    }
+                    _ => assert false
+                }
+            } else {
+                match proposal {
+                    .CreateEpisode { topic_tags, .. } => assert topic_tags.len() == 2
+                    _ => assert false
+                }
+            }
+        }
+
+        let mcp_dir = "../desktop/crates/anvil-client/tests/fixtures/mcp/success"
+        for name in list_json_names(mcp_dir)? {
+            let raw = std.sys.Fs.read_text("$mcp_dir/$name")?
+            let doc = wrap_array("servers", raw.trim())
+            let servers = anvil.schema.decode_servers(doc)?
+            assert servers.len() == 1
+        }
+
+        let auth_dir = "../desktop/crates/anvil-client/tests/fixtures/providers/auth/success"
+        for name in list_json_names(auth_dir)? {
+            let raw = std.sys.Fs.read_text("$auth_dir/$name")?
+            let doc = wrap_array("providers", raw.trim())
+            let providers = anvil.schema.decode_providers(doc)?
+            assert providers.len() == 1
+        }
+
+        let start = anvil.schema.decode_device_start(std.sys.Fs.read_text("../desktop/crates/anvil-client/tests/fixtures/providers/device-start/success/start.json")?)?
+        assert start.device_code == "dev_123"
+        assert start.user_code == "ABCD-EFGH"
+        assert start.verification_uri == "https://github.com/login/device"
+        assert start.expires_in == 900
+        assert start.interval == 5
+        let authorized = anvil.schema.decode_device_poll(std.sys.Fs.read_text("../desktop/crates/anvil-client/tests/fixtures/providers/device-poll/success/authorized.json")?)?
+        assert authorized.status == .Authorized
+        assert authorized.account_label == .Some("octocat")
+        let pending = anvil.schema.decode_device_poll(std.sys.Fs.read_text("../desktop/crates/anvil-client/tests/fixtures/providers/device-poll/success/pending.json")?)?
+        assert pending.status == .Pending
+        assert pending.account_label == .None
+    }
+}
+
+test "device flow and provider decoders reject invalid values" {
+    assert rejects_device_start(r#"{"deviceCode":"dev","userCode":"UC","verificationUri":"http://example.com/device","expiresIn":900,"interval":5}"#)
+    assert rejects_device_start(r#"{"deviceCode":"dev","userCode":"UC","verificationUri":"https://","expiresIn":900,"interval":5}"#)
+    assert rejects_device_start(r#"{"deviceCode":"dev","userCode":"UC","verificationUri":"https://example.com/device","expiresIn":0,"interval":5}"#)
+    assert rejects_device_start(r#"{"deviceCode":"","userCode":"UC","verificationUri":"https://example.com/device","expiresIn":900,"interval":5}"#)
+    assert rejects_device_poll(r#"{"status":"bogus"}"#)
+    assert rejects_device_poll(r#"{"status":"authorized","accountLabel":null}"#)
+}
+
+priv fn wrap_one(key: str, value: str) -> str {
+    let out = "{\""
+    out.push(key)
+    out.push("\":")
+    out.push(value)
+    out.push("}")
+    out
+}
+
+priv fn wrap_array(key: str, value: str) -> str {
+    let out = "{\""
+    out.push(key)
+    out.push("\":[")
+    out.push(value)
+    out.push("]}")
+    out
+}
+
+priv fn rejects_device_start(raw: str) -> bool {
+    try {
+        let _s = anvil.schema.decode_device_start(raw)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_device_poll(raw: str) -> bool {
+    try {
+        let _p = anvil.schema.decode_device_poll(raw)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}

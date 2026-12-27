@@ -1,0 +1,381 @@
+namespace anvil.schema
+
+// Shared codec error, strict JSON walking helpers and JSON writer building
+// blocks. Every decoder maps malformed JSON and schema violations to CodecError
+// with a concrete field path; extra object keys are ignored.
+
+pub struct CodecError {
+    pub path: str
+    pub message: str
+}
+
+priv fn parsed_root(text: str) -> std.json.Cursor fails { CodecError } {
+    let _doc = std.json.Doc.parse(text) catch {
+        std.json.Bad { .. } => fail CodecError { path: "$", message: "invalid JSON" }
+    }
+    std.json.Cursor.new(text)
+}
+
+priv fn kind_of(c: std.json.Cursor, path: str) -> std.json.Kind fails { CodecError } {
+    c.kind() catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "invalid JSON value" }
+    }
+}
+
+priv fn expect_kind(c: std.json.Cursor, path: str, want: std.json.Kind, label: str) fails { CodecError } {
+    if kind_of(c, path)? != want {
+        fail CodecError { path: path.clone(), message: "expected $label" }
+    }
+}
+
+priv fn field_c(c: std.json.Cursor, key: str, path: str) -> std.json.Cursor fails { CodecError } {
+    if kind_of(c, path)? != std.json.Kind.Object {
+        fail CodecError { path: path.clone(), message: "expected JSON object" }
+    }
+    c.field(key) catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "missing required field" }
+    }
+}
+
+priv fn opt_field_c(c: std.json.Cursor, key: str, path: str) -> Option<std.json.Cursor> fails { CodecError } {
+    if kind_of(c, path)? != std.json.Kind.Object {
+        fail CodecError { path: path.clone(), message: "expected JSON object" }
+    }
+    c.get_field(key) catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "invalid JSON object" }
+    }
+}
+
+priv fn req_nonnull_field(c: std.json.Cursor, key: str, path: str) -> std.json.Cursor fails { CodecError } {
+    let v = field_c(c, key, path)?
+    if kind_of(v, path)? == std.json.Kind.Null {
+        fail CodecError { path: path.clone(), message: "must not be null" }
+    }
+    v
+}
+
+priv fn opt_nonnull_field(c: std.json.Cursor, key: str, path: str) -> Option<std.json.Cursor> fails { CodecError } {
+    match opt_field_c(c, key, path)? {
+        .None => .None,
+        .Some(v) => {
+            if kind_of(v, path)? == std.json.Kind.Null {
+                fail CodecError { path: path.clone(), message: "must not be null" }
+            }
+            .Some(v)
+        }
+    }
+}
+
+priv fn req_nullable_field(c: std.json.Cursor, key: str, path: str) -> Option<std.json.Cursor> fails { CodecError } {
+    let v = field_c(c, key, path)?
+    if kind_of(v, path)? == std.json.Kind.Null { .None } else { .Some(v) }
+}
+
+priv fn opt_nullable_field(c: std.json.Cursor, key: str, path: str) -> Option<std.json.Cursor> fails { CodecError } {
+    match opt_field_c(c, key, path)? {
+        .None => .None,
+        .Some(v) => {
+            if kind_of(v, path)? == std.json.Kind.Null { .None } else { .Some(v) }
+        }
+    }
+}
+
+priv fn str_val(c: std.json.Cursor, path: str) -> str fails { CodecError } {
+    expect_kind(c, path, std.json.Kind.Str, "string")?
+    c.as_str() catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "invalid string" }
+    }
+}
+
+priv fn nonempty_str_val(c: std.json.Cursor, path: str) -> str fails { CodecError } {
+    let s = str_val(c, path)?
+    if s.len() == 0 {
+        fail CodecError { path: path.clone(), message: "must not be empty" }
+    }
+    s
+}
+
+priv fn bool_val(c: std.json.Cursor, path: str) -> bool fails { CodecError } {
+    expect_kind(c, path, std.json.Kind.Bool, "boolean")?
+    c.as_bool() catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "invalid boolean" }
+    }
+}
+
+priv fn u64_val(c: std.json.Cursor, path: str) -> u64 fails { CodecError } {
+    expect_kind(c, path, std.json.Kind.Number, "nonnegative integer")?
+    c.as_u64() catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "expected nonnegative integer" }
+    }
+}
+
+priv fn u32_val(c: std.json.Cursor, path: str) -> u32 fails { CodecError } {
+    let n = u64_val(c, path)?
+    if n > 4_294_967_295 {
+        fail CodecError { path: path.clone(), message: "integer exceeds 32-bit range" }
+    }
+    n.to_u32()
+}
+
+priv fn positive_u64_val(c: std.json.Cursor, path: str) -> u64 fails { CodecError } {
+    let n = u64_val(c, path)?
+    if n == 0 {
+        fail CodecError { path: path.clone(), message: "expected positive integer" }
+    }
+    n
+}
+
+priv fn positive_u32_val(c: std.json.Cursor, path: str) -> u32 fails { CodecError } {
+    let n = positive_u64_val(c, path)?
+    if n > 4_294_967_295 {
+        fail CodecError { path: path.clone(), message: "integer exceeds 32-bit range" }
+    }
+    n.to_u32()
+}
+
+priv fn f64_val(c: std.json.Cursor, path: str) -> f64 fails { CodecError } {
+    expect_kind(c, path, std.json.Kind.Number, "number")?
+    c.as_f64() catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "expected number" }
+    }
+}
+
+priv fn nonnegative_f64_val(c: std.json.Cursor, path: str) -> f64 fails { CodecError } {
+    let n = f64_val(c, path)?
+    if n < 0.0 {
+        fail CodecError { path: path.clone(), message: "expected nonnegative number" }
+    }
+    n
+}
+
+priv fn unit_interval_val(c: std.json.Cursor, path: str) -> f64 fails { CodecError } {
+    let n = f64_val(c, path)?
+    if n < 0.0 || n > 1.0 {
+        fail CodecError { path: path.clone(), message: "expected number between 0 and 1" }
+    }
+    n
+}
+
+priv fn req_str(c: std.json.Cursor, key: str, path: str) -> str fails { CodecError } {
+    str_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn req_nonempty_str(c: std.json.Cursor, key: str, path: str) -> str fails { CodecError } {
+    nonempty_str_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn req_bool(c: std.json.Cursor, key: str, path: str) -> bool fails { CodecError } {
+    bool_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn req_u64(c: std.json.Cursor, key: str, path: str) -> u64 fails { CodecError } {
+    u64_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn req_u32(c: std.json.Cursor, key: str, path: str) -> u32 fails { CodecError } {
+    u32_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn req_positive_u32(c: std.json.Cursor, key: str, path: str) -> u32 fails { CodecError } {
+    positive_u32_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn req_f64(c: std.json.Cursor, key: str, path: str) -> f64 fails { CodecError } {
+    f64_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn req_nonnegative_f64(c: std.json.Cursor, key: str, path: str) -> f64 fails { CodecError } {
+    nonnegative_f64_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn req_unit_interval(c: std.json.Cursor, key: str, path: str) -> f64 fails { CodecError } {
+    unit_interval_val(req_nonnull_field(c, key, path)?, path)?
+}
+
+priv fn opt_str(c: std.json.Cursor, key: str, path: str) -> Option<str> fails { CodecError } {
+    match opt_nonnull_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(str_val(v, path)?)
+    }
+}
+
+priv fn opt_nonempty_str(c: std.json.Cursor, key: str, path: str) -> Option<str> fails { CodecError } {
+    match opt_nonnull_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(nonempty_str_val(v, path)?)
+    }
+}
+
+priv fn opt_bool(c: std.json.Cursor, key: str, path: str) -> Option<bool> fails { CodecError } {
+    match opt_nonnull_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(bool_val(v, path)?)
+    }
+}
+
+priv fn opt_u64(c: std.json.Cursor, key: str, path: str) -> Option<u64> fails { CodecError } {
+    match opt_nonnull_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(u64_val(v, path)?)
+    }
+}
+
+priv fn opt_positive_u64(c: std.json.Cursor, key: str, path: str) -> Option<u64> fails { CodecError } {
+    match opt_nonnull_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(positive_u64_val(v, path)?)
+    }
+}
+
+priv fn opt_f64(c: std.json.Cursor, key: str, path: str) -> Option<f64> fails { CodecError } {
+    match opt_nonnull_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(f64_val(v, path)?)
+    }
+}
+
+priv fn req_nullable_nonempty_str(c: std.json.Cursor, key: str, path: str) -> Option<str> fails { CodecError } {
+    match req_nullable_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(nonempty_str_val(v, path)?)
+    }
+}
+
+priv fn opt_nullable_nonempty_str(c: std.json.Cursor, key: str, path: str) -> Option<str> fails { CodecError } {
+    match opt_nullable_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(nonempty_str_val(v, path)?)
+    }
+}
+
+priv fn req_nullable_str(c: std.json.Cursor, key: str, path: str) -> Option<str> fails { CodecError } {
+    match req_nullable_field(c, key, path)? {
+        .None => .None,
+        .Some(v) => .Some(str_val(v, path)?)
+    }
+}
+
+priv fn next_elem_c(mut c: std.json.Cursor, path: str) -> Option<std.json.Cursor> fails { CodecError } {
+    c.next_elem() catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "expected array" }
+    }
+}
+
+priv fn next_field_c(mut c: std.json.Cursor, path: str) -> Option<std.json.Field> fails { CodecError } {
+    c.next_field() catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "expected object" }
+    }
+}
+
+priv fn field_key(f: std.json.Field, path: str) -> str fails { CodecError } {
+    f.key_str() catch {
+        std.json.Bad { .. } => fail CodecError { path: path.clone(), message: "invalid object key" }
+    }
+}
+
+priv fn expect_array_start(c: std.json.Cursor, path: str) fails { CodecError } {
+    expect_kind(c, path, std.json.Kind.Array, "array")?
+}
+
+priv fn expect_object_start(c: std.json.Cursor, path: str) fails { CodecError } {
+    expect_kind(c, path, std.json.Kind.Object, "object")?
+}
+
+priv fn nonempty_str_items(c: std.json.Cursor, path: str) -> Vec<str> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<str> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(nonempty_str_val(e, ep)?)
+    }
+    out
+}
+
+priv fn any_str_items(c: std.json.Cursor, path: str) -> Vec<str> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<str> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(str_val(e, ep)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON writer
+// ---------------------------------------------------------------------------
+
+priv fn hex_lower(n: u8) -> u8 {
+    let zero: u8 = '0'
+    let alpha: u8 = 'a'
+    if n < 10 { zero + n } else { alpha + (n - 10) }
+}
+
+priv fn jstr(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8 {
+            out.push_str("\\b")
+        } else if b == 12 {
+            out.push_str("\\f")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hex_lower(b >> 4))
+            out.push_byte(hex_lower(b & 15))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}
+
+priv fn jbool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn ju64(v: u64) -> str {
+    let s = ""
+    s.push_u64(v)
+    s
+}
+
+priv fn jf64(v: f64) -> str {
+    std.json.encode(v)
+}
+
+priv fn join_json_parts(parts: Vec<str>) -> str {
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(",") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn ja_str(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push(jstr(item))
+    }
+    let out = "["
+    out.push(join_json_parts(parts))
+    out.push("]")
+    out
+}

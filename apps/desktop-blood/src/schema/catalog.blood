@@ -1,0 +1,184 @@
+namespace anvil.schema
+
+// Health, model catalog and error-body codecs.
+
+pub fn decode_health(text: str) -> anvil.contracts.Health fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let ok = req_bool(c, "ok", "ok")?
+    let version = req_str(c, "version", "version")?
+    anvil.contracts.Health { ok: ok, version: version }
+}
+
+pub fn decode_error_body(text: str) -> anvil.contracts.ErrorBody fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let error = req_str(c, "error", "error")?
+    let message = req_str(c, "message", "message")?
+    anvil.contracts.ErrorBody { error: error, message: message }
+}
+
+priv fn meter_status_summary(c: std.json.Cursor, path: str) -> anvil.contracts.ProviderUsageMeter fails { CodecError } {
+    expect_object_start(c, path)?
+    let status = meter_status_val(req_nonnull_field(c, "status", "$path.status")?, "$path.status")?
+    let percent = req_f64(c, "percent", "$path.percent")?
+    if percent < 0.0 || percent > 100.0 {
+        fail CodecError { path: "$path.percent", message: "expected percent between 0 and 100" }
+    }
+    let resets_at = req_nonempty_str(c, "resetsAt", "$path.resetsAt")?
+    anvil.contracts.ProviderUsageMeter {
+        status: status
+        percent: percent
+        resets_at: resets_at
+    }
+}
+
+priv fn provider_quota_summary_val(c: std.json.Cursor, path: str) -> anvil.contracts.ProviderQuotaSummary fails { CodecError } {
+    expect_object_start(c, path)?
+    let provider = req_nonempty_str(c, "provider", "$path.provider")?
+    let rolling = meter_status_summary(req_nonnull_field(c, "rolling", "$path.rolling")?, "$path.rolling")?
+    let weekly = meter_status_summary(req_nonnull_field(c, "weekly", "$path.weekly")?, "$path.weekly")?
+    let monthly = meter_status_summary(req_nonnull_field(c, "monthly", "$path.monthly")?, "$path.monthly")?
+    anvil.contracts.ProviderQuotaSummary {
+        provider: provider
+        rolling: rolling
+        weekly: weekly
+        monthly: monthly
+    }
+}
+
+priv fn is_kebab_skill_name(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let prev_hyphen = true
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let lower = b >= 'a' && b <= 'z'
+        let digit = b >= '0' && b <= '9'
+        if b == '-' {
+            if prev_hyphen { return false }
+            prev_hyphen = true
+        } else if lower || digit {
+            prev_hyphen = false
+        } else {
+            return false
+        }
+    }
+    !prev_hyphen
+}
+
+priv fn skill_summary_val(c: std.json.Cursor, path: str) -> anvil.contracts.SkillSummary fails { CodecError } {
+    expect_object_start(c, path)?
+    let name = req_nonempty_str(c, "name", "$path.name")?
+    if !is_kebab_skill_name(name) {
+        fail CodecError { path: "$path.name", message: "skill name must be lowercase kebab-case" }
+    }
+    let description = req_nonempty_str(c, "description", "$path.description")?
+    anvil.contracts.SkillSummary { name: name, description: description }
+}
+
+priv fn model_capabilities_val(c: std.json.Cursor, path: str) -> anvil.contracts.ModelCapabilities fails { CodecError } {
+    expect_object_start(c, path)?
+    let native_reasoning = req_bool(c, "nativeReasoning", "$path.nativeReasoning")?
+    let strict_json_schema = req_bool(c, "strictJsonSchema", "$path.strictJsonSchema")?
+    let parallel_tool_calls = req_bool(c, "parallelToolCalls", "$path.parallelToolCalls")?
+    let vision = req_bool(c, "vision", "$path.vision")?
+    anvil.contracts.ModelCapabilities {
+        native_reasoning: native_reasoning
+        strict_json_schema: strict_json_schema
+        parallel_tool_calls: parallel_tool_calls
+        vision: vision
+    }
+}
+
+priv fn model_calibration_val(c: std.json.Cursor, path: str) -> anvil.contracts.ModelCalibration fails { CodecError } {
+    expect_object_start(c, path)?
+    let verbosity_bias = verbosity_bias_val(req_nonnull_field(c, "verbosityBias", "$path.verbosityBias")?, "$path.verbosityBias")?
+    let needs_explicit_outline_on_deep = req_bool(c, "needsExplicitOutlineOnDeep", "$path.needsExplicitOutlineOnDeep")?
+    let needs_critic_on_deep = req_bool(c, "needsCriticOnDeep", "$path.needsCriticOnDeep")?
+    let recommended_temperature = req_f64(c, "recommendedTemperature", "$path.recommendedTemperature")?
+    if recommended_temperature < 0.0 || recommended_temperature > 2.0 {
+        fail CodecError { path: "$path.recommendedTemperature", message: "expected temperature between 0 and 2" }
+    }
+    let max_tool_schema_depth: u64 = match opt_nonnull_field(c, "maxToolSchemaDepth", "$path.maxToolSchemaDepth")? {
+        .Some(v) => positive_u64_val(v, "$path.maxToolSchemaDepth")?
+        .None => fail CodecError { path: "$path.maxToolSchemaDepth", message: "missing required field" }
+    }
+    let helper_max_output_tokens: Option<u64> = match opt_nonnull_field(c, "helperMaxOutputTokens", "$path.helperMaxOutputTokens")? {
+        .None => .None
+        .Some(v) => .Some(positive_u64_val(v, "$path.helperMaxOutputTokens")?)
+    }
+    anvil.contracts.ModelCalibration {
+        verbosity_bias: verbosity_bias
+        needs_explicit_outline_on_deep: needs_explicit_outline_on_deep
+        needs_critic_on_deep: needs_critic_on_deep
+        recommended_temperature: recommended_temperature
+        max_tool_schema_depth: max_tool_schema_depth
+        helper_max_output_tokens: helper_max_output_tokens
+    }
+}
+
+priv fn model_profile_val(c: std.json.Cursor, path: str) -> anvil.contracts.ModelProfile fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let provider = req_nonempty_str(c, "provider", "$path.provider")?
+    let tier: Option<anvil.contracts.ModelTier> = match opt_nonnull_field(c, "tier", "$path.tier")? {
+        .None => .None
+        .Some(v) => .Some(model_tier_val(v, "$path.tier")?)
+    }
+    let context_window = match opt_nonnull_field(c, "contextWindow", "$path.contextWindow")? {
+        .Some(v) => positive_u64_val(v, "$path.contextWindow")?
+        .None => fail CodecError { path: "$path.contextWindow", message: "missing required field" }
+    }
+    let effective_context_budget = match opt_nonnull_field(c, "effectiveContextBudget", "$path.effectiveContextBudget")? {
+        .Some(v) => positive_u64_val(v, "$path.effectiveContextBudget")?
+        .None => fail CodecError { path: "$path.effectiveContextBudget", message: "missing required field" }
+    }
+    if effective_context_budget > context_window {
+        fail CodecError { path: "$path.effectiveContextBudget", message: "effectiveContextBudget cannot exceed contextWindow" }
+    }
+    let capabilities = model_capabilities_val(req_nonnull_field(c, "capabilities", "$path.capabilities")?, "$path.capabilities")?
+    let calibration = model_calibration_val(req_nonnull_field(c, "calibration", "$path.calibration")?, "$path.calibration")?
+    anvil.contracts.ModelProfile {
+        id: id
+        provider: provider
+        tier: tier
+        context_window: context_window
+        effective_context_budget: effective_context_budget
+        capabilities: capabilities
+        calibration: calibration
+    }
+}
+
+pub fn decode_catalog(text: str) -> anvil.contracts.ModelCatalog fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let default_model_id = req_nonempty_str(c, "defaultModelId", "defaultModelId")?
+    let models_c = req_nonnull_field(c, "models", "models")?
+    expect_array_start(models_c, "models")?
+    let models: Vec<anvil.contracts.ModelProfile> = []
+    let models_it = models_c
+    while next_elem_c(mut models_it, "models")? is .Some(e) {
+        let idx = models.len()
+        let ep = "models[$idx]"
+        models.push(model_profile_val(e, ep)?)
+    }
+    let skills_c = req_nonnull_field(c, "skills", "skills")?
+    expect_array_start(skills_c, "skills")?
+    let skills: Vec<anvil.contracts.SkillSummary> = []
+    let skills_it = skills_c
+    while next_elem_c(mut skills_it, "skills")? is .Some(e) {
+        let idx = skills.len()
+        let ep = "skills[$idx]"
+        skills.push(skill_summary_val(e, ep)?)
+    }
+    let quota: Option<anvil.contracts.ProviderQuotaSummary> = match opt_nullable_field(c, "quota", "quota")? {
+        .None => .None
+        .Some(v) => .Some(provider_quota_summary_val(v, "quota")?)
+    }
+    anvil.contracts.ModelCatalog {
+        default_model_id: default_model_id
+        models: models
+        skills: skills
+        quota: quota
+    }
+}

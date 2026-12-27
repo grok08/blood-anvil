@@ -1,0 +1,248 @@
+namespace anvil.tests.schema
+
+// 01.01 request wire encoders and shared protocol core behaviors.
+
+test "request fixtures encode exact compact wire JSON" {
+    provide { std.sys.Host } {
+        // Projects
+        let create_project = anvil.contracts.CreateProjectRequest { name: "Anvil" }
+        assert anvil.schema.encode_create_project(create_project) == std.sys.Fs.read_text("fixtures/schema/requests/create-project.json")?
+        let create_project_full = anvil.contracts.CreateProjectRequest {
+            name: "Anvil"
+            description: .Some("Desktop client")
+            custom_instructions: .Some("Prefer concise answers.")
+        }
+        assert anvil.schema.encode_create_project(create_project_full) == std.sys.Fs.read_text("fixtures/schema/requests/create-project-full.json")?
+        let update_project = anvil.contracts.UpdateProjectRequest {
+            name: .Some("Anvil Desktop")
+            description: .Some("Updated")
+        }
+        assert anvil.schema.encode_update_project(update_project) == std.sys.Fs.read_text("fixtures/schema/requests/update-project.json")?
+
+        // Threads
+        let create_thread = anvil.contracts.CreateThreadRequest {
+            title: .Some("New chat")
+            memory_mode: .Some(.Full)
+            project_id: .Null
+        }
+        assert anvil.schema.encode_create_thread(create_thread) == std.sys.Fs.read_text("fixtures/schema/requests/create-thread.json")?
+        let update_thread_min = anvil.contracts.UpdateThreadRequest {}
+        assert anvil.schema.encode_update_thread(update_thread_min) == std.sys.Fs.read_text("fixtures/schema/requests/update-thread-minimal.json")?
+        let update_thread = anvil.contracts.UpdateThreadRequest {
+            title: .Some("Renamed")
+            memory_mode: .Some(.Incognito)
+            project_id: .Id("proj_anvil")
+        }
+        assert anvil.schema.encode_update_thread(update_thread) == std.sys.Fs.read_text("fixtures/schema/requests/update-thread.json")?
+        let update_mode = anvil.contracts.UpdateThreadMemoryModeRequest { memory_mode: .ReadOnly }
+        assert anvil.schema.encode_update_thread_memory_mode(update_mode) == std.sys.Fs.read_text("fixtures/schema/requests/update-thread-memory-mode.json")?
+        let fork = anvil.contracts.ForkThreadRequest {
+            from_turn_id: .None
+            title: .Some("Forked chat")
+        }
+        assert anvil.schema.encode_fork_thread(fork) == std.sys.Fs.read_text("fixtures/schema/requests/fork-thread.json")?
+        let revert = anvil.contracts.RevertThreadRequest { to_turn_id: .Some("trn_01") }
+        assert anvil.schema.encode_revert_thread(revert) == std.sys.Fs.read_text("fixtures/schema/requests/revert-thread.json")?
+
+        // Turns
+        let start_min = anvil.contracts.StartTurnRequest { input: "Summarize the release notes." }
+        assert anvil.schema.encode_start_turn(start_min) == std.sys.Fs.read_text("fixtures/schema/requests/start-turn-minimal.json")?
+        let start_root = anvil.contracts.StartTurnRequest {
+            input: "Start fresh."
+            parent_turn_id: .Root
+        }
+        assert anvil.schema.encode_start_turn(start_root) == std.sys.Fs.read_text("fixtures/schema/requests/start-turn-root.json")?
+        let start_full = anvil.contracts.StartTurnRequest {
+            input: "Summarize the release notes."
+            parent_turn_id: .Turn("trn_01")
+            client_message_id: .Some("msg_01")
+            model_id: .Some(.Provider("opencode-go/deepseek-v4.1-flash"))
+            read_only_memory: .Some(true)
+            flags: .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+            attachment_ids: .Some(["att_01"])
+        }
+        assert anvil.schema.encode_start_turn(start_full) == std.sys.Fs.read_text("fixtures/schema/requests/start-turn-full.json")?
+        let steer = anvil.contracts.SteerTurnRequest {
+            expected_turn_id: "trn_01"
+            input: "Focus on Windows."
+            client_message_id: .Some("msg_02")
+            model_id: .Some(.Auto)
+            flags: .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+            attachment_ids: .Some(["att_01"])
+        }
+        assert anvil.schema.encode_steer_turn(steer) == std.sys.Fs.read_text("fixtures/schema/requests/steer-turn.json")?
+        let interrupt_empty = anvil.contracts.InterruptTurnRequest {}
+        assert anvil.schema.encode_interrupt_turn(interrupt_empty) == std.sys.Fs.read_text("fixtures/schema/requests/interrupt-turn.json")?
+        let interrupt_id = anvil.contracts.InterruptTurnRequest { turn_id: .Some("trn_01") }
+        assert anvil.schema.encode_interrupt_turn(interrupt_id) == std.sys.Fs.read_text("fixtures/schema/requests/interrupt-turn-id.json")?
+        let resolve = anvil.contracts.ResolveToolApprovalRequest { decision: .AlwaysAllowSession }
+        assert anvil.schema.encode_resolve_tool_approval(resolve) == std.sys.Fs.read_text("fixtures/schema/requests/resolve-tool-approval.json")?
+
+        // Memory, MCP and providers
+        let expertise: Map<str, anvil.contracts.ExpertiseLevel> = Map.new()
+        expertise.insert("rust", .Expert)
+        let profile = anvil.contracts.UpdateUserProfileRequest {
+            custom_instructions: .Some("Prefer tables.")
+            expertise_map: .Some(expertise)
+            style_preferences: .Some(anvil.contracts.PartialStylePreferences {
+                conciseness: .Some(.Terse)
+                units: .Some(.Metric)
+            })
+        }
+        assert anvil.schema.encode_update_user_profile(profile) == std.sys.Fs.read_text("fixtures/schema/requests/update-user-profile.json")?
+        let create_fact = anvil.contracts.CreateTemporalFactRequest {
+            bucket: .SavedMemory
+            project_id: .Null
+            entity: "editor"
+            statement: "Uses Zed"
+            confidence: 0.9
+            pinned: true
+        }
+        assert anvil.schema.encode_create_temporal_fact(create_fact) == std.sys.Fs.read_text("fixtures/schema/requests/create-temporal-fact.json")?
+        let update_fact = anvil.contracts.UpdateTemporalFactRequest {
+            confidence: .Some(0.8)
+            archived: .Some(true)
+        }
+        assert anvil.schema.encode_update_temporal_fact(update_fact) == std.sys.Fs.read_text("fixtures/schema/requests/update-temporal-fact.json")?
+        let feedback = anvil.contracts.CreateMemoryFeedbackRequest {
+            memory_id: "fact_01"
+            turn_id: .Null
+            verdict: .Helpful
+            note: .Null
+        }
+        assert anvil.schema.encode_create_memory_feedback(feedback) == std.sys.Fs.read_text("fixtures/schema/requests/create-memory-feedback.json")?
+        let mcp = anvil.contracts.UpdateMcpServerRequest {
+            enabled: .Some(true)
+            trust: .Some(.Auto)
+        }
+        assert anvil.schema.encode_update_mcp_server(mcp) == std.sys.Fs.read_text("fixtures/schema/requests/update-mcp-server.json")?
+        let device_poll = anvil.contracts.DevicePollRequest { device_code: "dev_123" }
+        assert anvil.schema.encode_device_poll(device_poll) == std.sys.Fs.read_text("fixtures/schema/requests/device-poll.json")?
+    }
+}
+
+test "request models preserve omitted null and explicit choices" {
+    let default_start = anvil.contracts.StartTurnRequest { input: "Hello" }
+    let minimal = anvil.schema.encode_start_turn(default_start)
+    assert minimal == "{\"input\":\"Hello\"}"
+    assert !minimal.contains("parentTurnId")
+
+    let auto = anvil.contracts.StartTurnRequest {
+        input: "Explain WAL"
+        client_message_id: .Some("msg_1")
+        model_id: .Some(.Auto)
+        read_only_memory: .Some(true)
+        flags: .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+        attachment_ids: .Some(["att_1"])
+    }
+    let auto_json = anvil.schema.encode_start_turn(auto)
+    assert auto_json == "{\"input\":\"Explain WAL\",\"clientMessageId\":\"msg_1\",\"modelId\":\"auto\",\"readOnlyMemory\":true,\"flags\":{\"selectiveVerify\":true},\"attachmentIds\":[\"att_1\"]}"
+
+    let provider = anvil.contracts.StartTurnRequest {
+        input: "Use the pinned model"
+        model_id: .Some(.Provider("opencode-go/deepseek-v4.1-flash"))
+    }
+    let provider_json = anvil.schema.encode_start_turn(provider)
+    assert provider_json.contains("\"modelId\":\"opencode-go/deepseek-v4.1-flash\"")
+
+    let root = anvil.contracts.StartTurnRequest { input: "Root", parent_turn_id: .Root }
+    assert anvil.schema.encode_start_turn(root) == "{\"input\":\"Root\",\"parentTurnId\":null}"
+    let explicit = anvil.contracts.StartTurnRequest { input: "Branch", parent_turn_id: .Turn("trn_4") }
+    assert anvil.schema.encode_start_turn(explicit) == "{\"input\":\"Branch\",\"parentTurnId\":\"trn_4\"}"
+
+    for mode in [anvil.contracts.ThreadMemoryMode.Full, anvil.contracts.ThreadMemoryMode.ReadOnly, anvil.contracts.ThreadMemoryMode.Incognito] {
+        let create = anvil.contracts.CreateThreadRequest { memory_mode: .Some(mode) }
+        let create_json = anvil.schema.encode_create_thread(create)
+        let mode_json = anvil.schema.encode_update_thread_memory_mode(anvil.contracts.UpdateThreadMemoryModeRequest { memory_mode: mode })
+        if mode == .Full {
+            assert create_json == "{\"memoryMode\":\"full\"}"
+            assert mode_json == "{\"memoryMode\":\"full\"}"
+        } else if mode == .ReadOnly {
+            assert create_json == "{\"memoryMode\":\"read_only\"}"
+            assert mode_json == "{\"memoryMode\":\"read_only\"}"
+        } else {
+            assert create_json == "{\"memoryMode\":\"incognito\"}"
+            assert mode_json == "{\"memoryMode\":\"incognito\"}"
+        }
+    }
+
+    let omit_project = anvil.contracts.UpdateThreadRequest { title: .Some("T") }
+    assert anvil.schema.encode_update_thread(omit_project) == "{\"title\":\"T\"}"
+    let null_project = anvil.contracts.UpdateThreadRequest { project_id: .Null }
+    assert anvil.schema.encode_update_thread(null_project) == "{\"projectId\":null}"
+    let id_project = anvil.contracts.CreateThreadRequest { project_id: .Id("proj_1") }
+    assert anvil.schema.encode_create_thread(id_project) == "{\"projectId\":\"proj_1\"}"
+
+    let fork_none = anvil.contracts.ForkThreadRequest { from_turn_id: .None }
+    assert anvil.schema.encode_fork_thread(fork_none) == "{\"fromTurnId\":null}"
+    let fork_id = anvil.contracts.ForkThreadRequest { from_turn_id: .Some("trn_1"), title: .Some("Fork") }
+    assert anvil.schema.encode_fork_thread(fork_id) == "{\"fromTurnId\":\"trn_1\",\"title\":\"Fork\"}"
+    let revert_none = anvil.contracts.RevertThreadRequest { to_turn_id: .None }
+    assert anvil.schema.encode_revert_thread(revert_none) == "{\"toTurnId\":null}"
+
+    let feedback_omit = anvil.contracts.CreateMemoryFeedbackRequest {
+        memory_id: "fact_1"
+        verdict: .Helpful
+    }
+    assert anvil.schema.encode_create_memory_feedback(feedback_omit) == "{\"memoryId\":\"fact_1\",\"verdict\":\"helpful\"}"
+    let feedback_text = anvil.contracts.CreateMemoryFeedbackRequest {
+        memory_id: "fact_1"
+        turn_id: .Id("trn_1")
+        verdict: .Wrong
+        note: .Text("wrong source")
+    }
+    assert anvil.schema.encode_create_memory_feedback(feedback_text) == "{\"memoryId\":\"fact_1\",\"turnId\":\"trn_1\",\"verdict\":\"wrong\",\"note\":\"wrong source\"}"
+    let feedback_null_note = anvil.contracts.CreateMemoryFeedbackRequest {
+        memory_id: "fact_1"
+        verdict: .Creepy
+        note: .Null
+    }
+    assert anvil.schema.encode_create_memory_feedback(feedback_null_note) == "{\"memoryId\":\"fact_1\",\"verdict\":\"creepy\",\"note\":null}"
+
+    let empty_flags = anvil.contracts.StartTurnRequest {
+        input: "No overrides"
+        flags: .Some(anvil.contracts.PartialExperimentFlags {})
+    }
+    assert anvil.schema.encode_start_turn(empty_flags).contains("\"flags\":{}")
+    let all_flags = anvil.contracts.StartTurnRequest {
+        input: "All flags"
+        flags: .Some(anvil.contracts.PartialExperimentFlags {
+            intent_router: .Some(false)
+            full_page_search: .Some(true)
+            memory_curation: .Some(false)
+            progressive_skills: .Some(true)
+            code_sandbox: .Some(false)
+            selective_verify: .Some(false)
+            auto_model_escalation: .Some(false)
+            agentic_tools: .Some(true)
+            citation_validation: .Some(false)
+        })
+    }
+    let all_json = anvil.schema.encode_start_turn(all_flags)
+    assert all_json == "{\"input\":\"All flags\",\"flags\":{\"intentRouter\":false,\"fullPageSearch\":true,\"memoryCuration\":false,\"progressiveSkills\":true,\"codeSandbox\":false,\"selectiveVerify\":false,\"autoModelEscalation\":false,\"agenticTools\":true,\"citationValidation\":false}}"
+
+    let empty_mcp = anvil.contracts.UpdateMcpServerRequest {}
+    assert anvil.schema.encode_update_mcp_server(empty_mcp) == "{}"
+    let mcp_trust_only = anvil.contracts.UpdateMcpServerRequest { trust: .Some(.Ask) }
+    assert anvil.schema.encode_update_mcp_server(mcp_trust_only) == "{\"trust\":\"ask\"}"
+
+    let empty_profile = anvil.contracts.UpdateUserProfileRequest {}
+    assert anvil.schema.encode_update_user_profile(empty_profile) == "{}"
+    let empty_fact = anvil.contracts.UpdateTemporalFactRequest {}
+    assert anvil.schema.encode_update_temporal_fact(empty_fact) == "{}"
+}
+
+test "ten attachments encode and strings escape per RFC 8259" {
+    let ids: Vec<str> = ["att_01", "att_02", "att_03", "att_04", "att_05", "att_06", "att_07", "att_08", "att_09", "att_10"]
+    let request = anvil.contracts.StartTurnRequest {
+        input: "Attach ten files"
+        attachment_ids: .Some(ids.clone())
+    }
+    let json = anvil.schema.encode_start_turn(request)
+    assert json.contains("\"attachmentIds\":[\"att_01\",\"att_02\",\"att_03\",\"att_04\",\"att_05\",\"att_06\",\"att_07\",\"att_08\",\"att_09\",\"att_10\"]")
+
+    let tricky = "Anvil \"Pro\"\\line\nnext\tcol é"
+    let project = anvil.contracts.CreateProjectRequest { name: tricky }
+    let encoded = anvil.schema.encode_create_project(project)
+    assert encoded == r#"{"name":"Anvil \"Pro\"\\line\nnext\tcol é"}"#
+}

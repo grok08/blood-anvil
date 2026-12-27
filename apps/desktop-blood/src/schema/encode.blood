@@ -1,0 +1,326 @@
+namespace anvil.schema
+
+// Request body encoders. Output uses exact camelCase keys, omits unset
+// optional fields, and preserves Omitted vs Null vs explicit IDs.
+
+priv fn field_part(key: str, value_json: str) -> str {
+    let p = ""
+    p.push(jstr(key))
+    p.push(":")
+    p.push(value_json)
+    p
+}
+
+priv fn object_from_parts(parts: Vec<str>) -> str {
+    let out = "{"
+    out.push(join_json_parts(parts))
+    out.push("}")
+    out
+}
+
+priv fn model_selection_str(m: anvil.contracts.ModelSelection) -> str {
+    match m {
+        .Auto => "auto"
+        .Provider(id) => id.clone()
+    }
+}
+
+priv fn partial_flags_json(f: anvil.contracts.PartialExperimentFlags) -> str {
+    let parts: Vec<str> = []
+    if f.intent_router is .Some(v) { parts.push(field_part("intentRouter", jbool(v))) }
+    if f.full_page_search is .Some(v) { parts.push(field_part("fullPageSearch", jbool(v))) }
+    if f.memory_curation is .Some(v) { parts.push(field_part("memoryCuration", jbool(v))) }
+    if f.progressive_skills is .Some(v) { parts.push(field_part("progressiveSkills", jbool(v))) }
+    if f.code_sandbox is .Some(v) { parts.push(field_part("codeSandbox", jbool(v))) }
+    if f.selective_verify is .Some(v) { parts.push(field_part("selectiveVerify", jbool(v))) }
+    if f.auto_model_escalation is .Some(v) { parts.push(field_part("autoModelEscalation", jbool(v))) }
+    if f.agentic_tools is .Some(v) { parts.push(field_part("agenticTools", jbool(v))) }
+    if f.citation_validation is .Some(v) { parts.push(field_part("citationValidation", jbool(v))) }
+    object_from_parts(parts)
+}
+
+priv fn partial_style_json(p: anvil.contracts.PartialStylePreferences) -> str {
+    let parts: Vec<str> = []
+    if p.conciseness is .Some(v) {
+        parts.push(field_part("conciseness", jstr(conciseness_str(v))))
+    }
+    if p.code_first is .Some(v) {
+        parts.push(field_part("codeFirst", jbool(v)))
+    }
+    match p.tone.clone() {
+        .Some(v) => parts.push(field_part("tone", jstr(v)))
+        .None => {}
+    }
+    if p.units is .Some(v) {
+        parts.push(field_part("units", jstr(unit_system_str(v))))
+    }
+    object_from_parts(parts)
+}
+
+priv fn expertise_map_json(m: Map<str, anvil.contracts.ExpertiseLevel>) -> str {
+    let parts: Vec<str> = []
+    m.for_each { k, v =>
+        parts.push(field_part(k.clone(), jstr(expertise_level_str(v))))
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_create_project(request: anvil.contracts.CreateProjectRequest) -> str {
+    let parts: Vec<str> = []
+    parts.push(field_part("name", jstr(request.name)))
+    match request.description.clone() {
+        .Some(v) => parts.push(field_part("description", jstr(v)))
+        .None => {}
+    }
+    match request.custom_instructions.clone() {
+        .Some(v) => parts.push(field_part("customInstructions", jstr(v)))
+        .None => {}
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_update_project(request: anvil.contracts.UpdateProjectRequest) -> str {
+    let parts: Vec<str> = []
+    match request.name.clone() {
+        .Some(v) => parts.push(field_part("name", jstr(v)))
+        .None => {}
+    }
+    match request.description.clone() {
+        .Some(v) => parts.push(field_part("description", jstr(v)))
+        .None => {}
+    }
+    match request.custom_instructions.clone() {
+        .Some(v) => parts.push(field_part("customInstructions", jstr(v)))
+        .None => {}
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_create_thread(request: anvil.contracts.CreateThreadRequest) -> str {
+    let parts: Vec<str> = []
+    match request.title.clone() {
+        .Some(v) => parts.push(field_part("title", jstr(v)))
+        .None => {}
+    }
+    if request.memory_mode is .Some(v) {
+        parts.push(field_part("memoryMode", jstr(thread_memory_mode_str(v))))
+    }
+    match request.project_id.clone() {
+        .Omitted => {}
+        .Null => parts.push(field_part("projectId", "null"))
+        .Id(id) => parts.push(field_part("projectId", jstr(id)))
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_update_thread(request: anvil.contracts.UpdateThreadRequest) -> str {
+    let parts: Vec<str> = []
+    match request.title.clone() {
+        .Some(v) => parts.push(field_part("title", jstr(v)))
+        .None => {}
+    }
+    if request.memory_mode is .Some(v) {
+        parts.push(field_part("memoryMode", jstr(thread_memory_mode_str(v))))
+    }
+    match request.project_id.clone() {
+        .Omitted => {}
+        .Null => parts.push(field_part("projectId", "null"))
+        .Id(id) => parts.push(field_part("projectId", jstr(id)))
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_update_thread_memory_mode(request: anvil.contracts.UpdateThreadMemoryModeRequest) -> str {
+    let parts: Vec<str> = []
+    parts.push(field_part("memoryMode", jstr(thread_memory_mode_str(request.memory_mode))))
+    object_from_parts(parts)
+}
+
+pub fn encode_fork_thread(request: anvil.contracts.ForkThreadRequest) -> str {
+    let parts: Vec<str> = []
+    let from_json: str = match request.from_turn_id.clone() {
+        .Some(id) => jstr(id)
+        .None => "null"
+    }
+    parts.push(field_part("fromTurnId", from_json))
+    match request.title.clone() {
+        .Some(v) => parts.push(field_part("title", jstr(v)))
+        .None => {}
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_revert_thread(request: anvil.contracts.RevertThreadRequest) -> str {
+    let parts: Vec<str> = []
+    let to_json: str = match request.to_turn_id.clone() {
+        .Some(id) => jstr(id)
+        .None => "null"
+    }
+    parts.push(field_part("toTurnId", to_json))
+    object_from_parts(parts)
+}
+
+pub fn encode_start_turn(request: anvil.contracts.StartTurnRequest) -> str {
+    let parts: Vec<str> = []
+    parts.push(field_part("input", jstr(request.input)))
+    match request.parent_turn_id.clone() {
+        .Omitted => {}
+        .Root => parts.push(field_part("parentTurnId", "null"))
+        .Turn(id) => parts.push(field_part("parentTurnId", jstr(id)))
+    }
+    match request.client_message_id.clone() {
+        .Some(v) => parts.push(field_part("clientMessageId", jstr(v)))
+        .None => {}
+    }
+    match request.model_id.clone() {
+        .Some(v) => parts.push(field_part("modelId", jstr(model_selection_str(v))))
+        .None => {}
+    }
+    match request.read_only_memory {
+        .Some(v) => parts.push(field_part("readOnlyMemory", jbool(v)))
+        .None => {}
+    }
+    match request.flags.clone() {
+        .Some(v) => parts.push(field_part("flags", partial_flags_json(v)))
+        .None => {}
+    }
+    match request.attachment_ids.clone() {
+        .Some(v) => parts.push(field_part("attachmentIds", ja_str(v)))
+        .None => {}
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_steer_turn(request: anvil.contracts.SteerTurnRequest) -> str {
+    let parts: Vec<str> = []
+    parts.push(field_part("expectedTurnId", jstr(request.expected_turn_id)))
+    parts.push(field_part("input", jstr(request.input)))
+    match request.client_message_id.clone() {
+        .Some(v) => parts.push(field_part("clientMessageId", jstr(v)))
+        .None => {}
+    }
+    match request.model_id.clone() {
+        .Some(v) => parts.push(field_part("modelId", jstr(model_selection_str(v))))
+        .None => {}
+    }
+    match request.flags.clone() {
+        .Some(v) => parts.push(field_part("flags", partial_flags_json(v)))
+        .None => {}
+    }
+    match request.attachment_ids.clone() {
+        .Some(v) => parts.push(field_part("attachmentIds", ja_str(v)))
+        .None => {}
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_interrupt_turn(request: anvil.contracts.InterruptTurnRequest) -> str {
+    let parts: Vec<str> = []
+    match request.turn_id.clone() {
+        .Some(v) => parts.push(field_part("turnId", jstr(v)))
+        .None => {}
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_resolve_tool_approval(request: anvil.contracts.ResolveToolApprovalRequest) -> str {
+    let parts: Vec<str> = []
+    parts.push(field_part("decision", jstr(tool_approval_decision_str(request.decision))))
+    object_from_parts(parts)
+}
+
+pub fn encode_device_poll(request: anvil.contracts.DevicePollRequest) -> str {
+    let parts: Vec<str> = []
+    parts.push(field_part("deviceCode", jstr(request.device_code)))
+    object_from_parts(parts)
+}
+
+pub fn encode_update_user_profile(request: anvil.contracts.UpdateUserProfileRequest) -> str {
+    let parts: Vec<str> = []
+    match request.custom_instructions.clone() {
+        .Some(v) => parts.push(field_part("customInstructions", jstr(v)))
+        .None => {}
+    }
+    match request.expertise_map.clone() {
+        .Some(v) => parts.push(field_part("expertiseMap", expertise_map_json(v)))
+        .None => {}
+    }
+    match request.style_preferences.clone() {
+        .Some(v) => parts.push(field_part("stylePreferences", partial_style_json(v)))
+        .None => {}
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_create_temporal_fact(request: anvil.contracts.CreateTemporalFactRequest) -> str {
+    let parts: Vec<str> = []
+    parts.push(field_part("bucket", jstr(fact_bucket_str(request.bucket))))
+    match request.project_id.clone() {
+        .Omitted => {}
+        .Null => parts.push(field_part("projectId", "null"))
+        .Id(id) => parts.push(field_part("projectId", jstr(id)))
+    }
+    parts.push(field_part("entity", jstr(request.entity)))
+    parts.push(field_part("statement", jstr(request.statement)))
+    parts.push(field_part("confidence", jf64(request.confidence)))
+    parts.push(field_part("pinned", jbool(request.pinned)))
+    object_from_parts(parts)
+}
+
+pub fn encode_update_temporal_fact(request: anvil.contracts.UpdateTemporalFactRequest) -> str {
+    let parts: Vec<str> = []
+    if request.bucket is .Some(v) {
+        parts.push(field_part("bucket", jstr(fact_bucket_str(v))))
+    }
+    match request.entity.clone() {
+        .Some(v) => parts.push(field_part("entity", jstr(v)))
+        .None => {}
+    }
+    match request.statement.clone() {
+        .Some(v) => parts.push(field_part("statement", jstr(v)))
+        .None => {}
+    }
+    match request.confidence {
+        .Some(v) => parts.push(field_part("confidence", jf64(v)))
+        .None => {}
+    }
+    match request.pinned {
+        .Some(v) => parts.push(field_part("pinned", jbool(v)))
+        .None => {}
+    }
+    match request.archived {
+        .Some(v) => parts.push(field_part("archived", jbool(v)))
+        .None => {}
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_create_memory_feedback(request: anvil.contracts.CreateMemoryFeedbackRequest) -> str {
+    let parts: Vec<str> = []
+    parts.push(field_part("memoryId", jstr(request.memory_id)))
+    match request.turn_id.clone() {
+        .Omitted => {}
+        .Null => parts.push(field_part("turnId", "null"))
+        .Id(id) => parts.push(field_part("turnId", jstr(id)))
+    }
+    parts.push(field_part("verdict", jstr(memory_feedback_verdict_str(request.verdict))))
+    match request.note.clone() {
+        .Omitted => {}
+        .Null => parts.push(field_part("note", "null"))
+        .Text(text) => parts.push(field_part("note", jstr(text)))
+    }
+    object_from_parts(parts)
+}
+
+pub fn encode_update_mcp_server(request: anvil.contracts.UpdateMcpServerRequest) -> str {
+    let parts: Vec<str> = []
+    match request.enabled {
+        .Some(v) => parts.push(field_part("enabled", jbool(v)))
+        .None => {}
+    }
+    match request.trust {
+        .Some(v) => parts.push(field_part("trust", jstr(mcp_trust_str(v))))
+        .None => {}
+    }
+    object_from_parts(parts)
+}

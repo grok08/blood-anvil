@@ -1,0 +1,440 @@
+namespace anvil.schema
+
+// Shared wire enums and nested records used by events and snapshots.
+
+// ---------------------------------------------------------------------------
+// Enum decoders (exact wire spellings)
+// ---------------------------------------------------------------------------
+
+priv fn item_display_role_val(c: std.json.Cursor, path: str) -> anvil.contracts.ItemDisplayRole fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "bubble" { anvil.contracts.ItemDisplayRole.Bubble }
+    else if s == "work" { anvil.contracts.ItemDisplayRole.Work }
+    else if s == "keep" { anvil.contracts.ItemDisplayRole.Keep }
+    else { fail CodecError { path: path.clone(), message: "invalid item display role" } }
+}
+
+priv fn turn_stage_val(c: std.json.Cursor, path: str) -> anvil.contracts.TurnStage fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "routing" { anvil.contracts.TurnStage.Routing }
+    else if s == "curating_memory" { anvil.contracts.TurnStage.CuratingMemory }
+    else if s == "searching" { anvil.contracts.TurnStage.Searching }
+    else if s == "reading_sources" { anvil.contracts.TurnStage.ReadingSources }
+    else if s == "running_code" { anvil.contracts.TurnStage.RunningCode }
+    else if s == "drafting" { anvil.contracts.TurnStage.Drafting }
+    else if s == "verifying" { anvil.contracts.TurnStage.Verifying }
+    else { fail CodecError { path: path.clone(), message: "invalid turn stage" } }
+}
+
+priv fn turn_item_kind_val(c: std.json.Cursor, path: str) -> anvil.contracts.TurnItemKind fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "userMessage" { anvil.contracts.TurnItemKind.UserMessage }
+    else if s == "agentMessage" { anvil.contracts.TurnItemKind.AgentMessage }
+    else if s == "reasoningSummary" { anvil.contracts.TurnItemKind.ReasoningSummary }
+    else if s == "webSearch" { anvil.contracts.TurnItemKind.WebSearch }
+    else if s == "toolCall" { anvil.contracts.TurnItemKind.ToolCall }
+    else if s == "codeExecution" { anvil.contracts.TurnItemKind.CodeExecution }
+    else if s == "artifact" { anvil.contracts.TurnItemKind.Artifact }
+    else if s == "plan" { anvil.contracts.TurnItemKind.Plan }
+    else if s == "error" { anvil.contracts.TurnItemKind.Error }
+    else { fail CodecError { path: path.clone(), message: "invalid turn item kind" } }
+}
+
+priv fn source_kind_val(c: std.json.Cursor, path: str) -> anvil.contracts.SourceKind fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "web" { anvil.contracts.SourceKind.Web }
+    else if s == "doc" { anvil.contracts.SourceKind.Doc }
+    else if s == "tool" { anvil.contracts.SourceKind.Tool }
+    else if s == "file" { anvil.contracts.SourceKind.File }
+    else { fail CodecError { path: path.clone(), message: "invalid source kind" } }
+}
+
+priv fn attempt_subsystem_val(c: std.json.Cursor, path: str) -> anvil.contracts.AttemptSubsystem fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "search" { anvil.contracts.AttemptSubsystem.Search }
+    else if s == "fetch" { anvil.contracts.AttemptSubsystem.Fetch }
+    else if s == "sandbox" { anvil.contracts.AttemptSubsystem.Sandbox }
+    else if s == "skill" { anvil.contracts.AttemptSubsystem.Skill }
+    else if s == "model" { anvil.contracts.AttemptSubsystem.Model }
+    else if s == "memory" { anvil.contracts.AttemptSubsystem.Memory }
+    else if s == "mcp" { anvil.contracts.AttemptSubsystem.Mcp }
+    else { fail CodecError { path: path.clone(), message: "invalid attempt subsystem" } }
+}
+
+priv fn tool_approval_decision_val(c: std.json.Cursor, path: str) -> anvil.contracts.ToolApprovalDecision fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "approve" { anvil.contracts.ToolApprovalDecision.Approve }
+    else if s == "deny" { anvil.contracts.ToolApprovalDecision.Deny }
+    else if s == "always_allow_session" { anvil.contracts.ToolApprovalDecision.AlwaysAllowSession }
+    else { fail CodecError { path: path.clone(), message: "invalid approval decision" } }
+}
+
+priv fn attempt_outcome_val(c: std.json.Cursor, path: str) -> anvil.contracts.AttemptOutcome fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "succeeded" { anvil.contracts.AttemptOutcome.Succeeded }
+    else if s == "skipped" { anvil.contracts.AttemptOutcome.Skipped }
+    else if s == "failed" { anvil.contracts.AttemptOutcome.Failed }
+    else { fail CodecError { path: path.clone(), message: "invalid attempt outcome" } }
+}
+
+priv fn turn_completion_status_val(c: std.json.Cursor, path: str) -> anvil.contracts.TurnCompletionStatus fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "completed" { anvil.contracts.TurnCompletionStatus.Completed }
+    else if s == "interrupted" { anvil.contracts.TurnCompletionStatus.Interrupted }
+    else if s == "failed" { anvil.contracts.TurnCompletionStatus.Failed }
+    else { fail CodecError { path: path.clone(), message: "invalid completion status" } }
+}
+
+priv fn turn_status_val(c: std.json.Cursor, path: str) -> anvil.contracts.TurnStatus fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "running" { anvil.contracts.TurnStatus.Running }
+    else if s == "completed" { anvil.contracts.TurnStatus.Completed }
+    else if s == "interrupted" { anvil.contracts.TurnStatus.Interrupted }
+    else if s == "failed" { anvil.contracts.TurnStatus.Failed }
+    else { fail CodecError { path: path.clone(), message: "invalid turn status" } }
+}
+
+priv fn thread_memory_mode_val(c: std.json.Cursor, path: str) -> anvil.contracts.ThreadMemoryMode fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "full" { anvil.contracts.ThreadMemoryMode.Full }
+    else if s == "read_only" { anvil.contracts.ThreadMemoryMode.ReadOnly }
+    else if s == "incognito" { anvil.contracts.ThreadMemoryMode.Incognito }
+    else { fail CodecError { path: path.clone(), message: "invalid thread memory mode" } }
+}
+
+priv fn memory_bucket_val(c: std.json.Cursor, path: str) -> anvil.contracts.MemoryBucket fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "SAVED_MEMORY" { anvil.contracts.MemoryBucket.SavedMemory }
+    else if s == "GENERAL_MEMORY" { anvil.contracts.MemoryBucket.GeneralMemory }
+    else if s == "PAST_CONVERSATION" { anvil.contracts.MemoryBucket.PastConversation }
+    else if s == "CUSTOM_INSTRUCTIONS" { anvil.contracts.MemoryBucket.CustomInstructions }
+    else { fail CodecError { path: path.clone(), message: "invalid memory bucket" } }
+}
+
+priv fn fact_bucket_val(c: std.json.Cursor, path: str) -> anvil.contracts.FactBucket fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "SAVED_MEMORY" { anvil.contracts.FactBucket.SavedMemory }
+    else if s == "GENERAL_MEMORY" { anvil.contracts.FactBucket.GeneralMemory }
+    else { fail CodecError { path: path.clone(), message: "invalid fact bucket" } }
+}
+
+priv fn expertise_level_val(c: std.json.Cursor, path: str) -> anvil.contracts.ExpertiseLevel fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "beginner" { anvil.contracts.ExpertiseLevel.Beginner }
+    else if s == "intermediate" { anvil.contracts.ExpertiseLevel.Intermediate }
+    else if s == "expert" { anvil.contracts.ExpertiseLevel.Expert }
+    else { fail CodecError { path: path.clone(), message: "invalid expertise level" } }
+}
+
+priv fn conciseness_val(c: std.json.Cursor, path: str) -> anvil.contracts.Conciseness fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "terse" { anvil.contracts.Conciseness.Terse }
+    else if s == "balanced" { anvil.contracts.Conciseness.Balanced }
+    else if s == "detailed" { anvil.contracts.Conciseness.Detailed }
+    else { fail CodecError { path: path.clone(), message: "invalid conciseness" } }
+}
+
+priv fn unit_system_val(c: std.json.Cursor, path: str) -> anvil.contracts.UnitSystem fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "metric" { anvil.contracts.UnitSystem.Metric }
+    else if s == "imperial" { anvil.contracts.UnitSystem.Imperial }
+    else if s == "auto" { anvil.contracts.UnitSystem.Auto }
+    else { fail CodecError { path: path.clone(), message: "invalid unit system" } }
+}
+
+priv fn memory_feedback_verdict_val(c: std.json.Cursor, path: str) -> anvil.contracts.MemoryFeedbackVerdict fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "helpful" { anvil.contracts.MemoryFeedbackVerdict.Helpful }
+    else if s == "unhelpful" { anvil.contracts.MemoryFeedbackVerdict.Unhelpful }
+    else if s == "wrong" { anvil.contracts.MemoryFeedbackVerdict.Wrong }
+    else if s == "creepy" { anvil.contracts.MemoryFeedbackVerdict.Creepy }
+    else { fail CodecError { path: path.clone(), message: "invalid memory feedback verdict" } }
+}
+
+priv fn task_type_val(c: std.json.Cursor, path: str) -> anvil.contracts.TaskType fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "quick_fact" { anvil.contracts.TaskType.QuickFact }
+    else if s == "current_events" { anvil.contracts.TaskType.CurrentEvents }
+    else if s == "deep_research" { anvil.contracts.TaskType.DeepResearch }
+    else if s == "coding" { anvil.contracts.TaskType.Coding }
+    else if s == "debugging" { anvil.contracts.TaskType.Debugging }
+    else if s == "comparison" { anvil.contracts.TaskType.Comparison }
+    else if s == "writing" { anvil.contracts.TaskType.Writing }
+    else if s == "math_data" { anvil.contracts.TaskType.MathData }
+    else if s == "decision" { anvil.contracts.TaskType.Decision }
+    else if s == "general" { anvil.contracts.TaskType.General }
+    else { fail CodecError { path: path.clone(), message: "invalid task type" } }
+}
+
+priv fn effort_tier_val(c: std.json.Cursor, path: str) -> anvil.contracts.EffortTier fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "instant" { anvil.contracts.EffortTier.Instant }
+    else if s == "grounded" { anvil.contracts.EffortTier.Grounded }
+    else if s == "deep" { anvil.contracts.EffortTier.Deep }
+    else { fail CodecError { path: path.clone(), message: "invalid effort tier" } }
+}
+
+priv fn answer_shape_val(c: std.json.Cursor, path: str) -> anvil.contracts.AnswerShape fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "concise_direct" { anvil.contracts.AnswerShape.ConciseDirect }
+    else if s == "structured_guide" { anvil.contracts.AnswerShape.StructuredGuide }
+    else if s == "comparison_table" { anvil.contracts.AnswerShape.ComparisonTable }
+    else if s == "code_first" { anvil.contracts.AnswerShape.CodeFirst }
+    else if s == "artifact" { anvil.contracts.AnswerShape.Artifact }
+    else if s == "prose" { anvil.contracts.AnswerShape.Prose }
+    else { fail CodecError { path: path.clone(), message: "invalid answer shape" } }
+}
+
+priv fn memory_depth_val(c: std.json.Cursor, path: str) -> anvil.contracts.MemoryDepth fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "none" { anvil.contracts.MemoryDepth.NoMemory }
+    else if s == "profile_only" { anvil.contracts.MemoryDepth.ProfileOnly }
+    else if s == "full_curated" { anvil.contracts.MemoryDepth.FullCurated }
+    else { fail CodecError { path: path.clone(), message: "invalid memory depth" } }
+}
+
+priv fn verbosity_bias_val(c: std.json.Cursor, path: str) -> anvil.contracts.VerbosityBias fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "terse" { anvil.contracts.VerbosityBias.Terse }
+    else if s == "balanced" { anvil.contracts.VerbosityBias.Balanced }
+    else if s == "verbose" { anvil.contracts.VerbosityBias.Verbose }
+    else { fail CodecError { path: path.clone(), message: "invalid verbosity bias" } }
+}
+
+priv fn model_tier_val(c: std.json.Cursor, path: str) -> anvil.contracts.ModelTier fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "fast" { anvil.contracts.ModelTier.Fast }
+    else if s == "balanced" { anvil.contracts.ModelTier.Balanced }
+    else if s == "frontier" { anvil.contracts.ModelTier.Frontier }
+    else { fail CodecError { path: path.clone(), message: "invalid model tier" } }
+}
+
+priv fn meter_status_val(c: std.json.Cursor, path: str) -> anvil.contracts.MeterStatus fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "ok" { anvil.contracts.MeterStatus.Ok }
+    else if s == "rate-limited" { anvil.contracts.MeterStatus.RateLimited }
+    else { fail CodecError { path: path.clone(), message: "invalid meter status" } }
+}
+
+priv fn attachment_kind_val(c: std.json.Cursor, path: str) -> anvil.contracts.AttachmentKind fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "image" { anvil.contracts.AttachmentKind.Image }
+    else if s == "text" { anvil.contracts.AttachmentKind.Text }
+    else if s == "csv" { anvil.contracts.AttachmentKind.Csv }
+    else if s == "pdf" { anvil.contracts.AttachmentKind.Pdf }
+    else if s == "binary" { anvil.contracts.AttachmentKind.Binary }
+    else { fail CodecError { path: path.clone(), message: "invalid attachment kind" } }
+}
+
+priv fn mcp_transport_val(c: std.json.Cursor, path: str) -> anvil.contracts.McpTransport fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "stdio" { anvil.contracts.McpTransport.Stdio }
+    else if s == "http" { anvil.contracts.McpTransport.Http }
+    else { fail CodecError { path: path.clone(), message: "invalid MCP transport" } }
+}
+
+priv fn mcp_trust_val(c: std.json.Cursor, path: str) -> anvil.contracts.McpTrust fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "ask" { anvil.contracts.McpTrust.Ask }
+    else if s == "auto" { anvil.contracts.McpTrust.Auto }
+    else { fail CodecError { path: path.clone(), message: "invalid MCP trust" } }
+}
+
+priv fn copilot_status_val(c: std.json.Cursor, path: str) -> anvil.contracts.CopilotDeviceFlowStatus fails { CodecError } {
+    let s = str_val(c, path)?
+    if s == "pending" { anvil.contracts.CopilotDeviceFlowStatus.Pending }
+    else if s == "slow_down" { anvil.contracts.CopilotDeviceFlowStatus.SlowDown }
+    else if s == "authorized" { anvil.contracts.CopilotDeviceFlowStatus.Authorized }
+    else if s == "expired" { anvil.contracts.CopilotDeviceFlowStatus.Expired }
+    else if s == "denied" { anvil.contracts.CopilotDeviceFlowStatus.Denied }
+    else { fail CodecError { path: path.clone(), message: "invalid device flow status" } }
+}
+
+// ---------------------------------------------------------------------------
+// Enum encoders (request bodies)
+// ---------------------------------------------------------------------------
+
+priv fn thread_memory_mode_str(v: anvil.contracts.ThreadMemoryMode) -> str {
+    match v {
+        .Full => "full"
+        .ReadOnly => "read_only"
+        .Incognito => "incognito"
+    }
+}
+
+priv fn fact_bucket_str(v: anvil.contracts.FactBucket) -> str {
+    match v {
+        .SavedMemory => "SAVED_MEMORY"
+        .GeneralMemory => "GENERAL_MEMORY"
+    }
+}
+
+priv fn tool_approval_decision_str(v: anvil.contracts.ToolApprovalDecision) -> str {
+    match v {
+        .Approve => "approve"
+        .Deny => "deny"
+        .AlwaysAllowSession => "always_allow_session"
+    }
+}
+
+priv fn mcp_trust_str(v: anvil.contracts.McpTrust) -> str {
+    match v {
+        .Ask => "ask"
+        .Auto => "auto"
+    }
+}
+
+priv fn conciseness_str(v: anvil.contracts.Conciseness) -> str {
+    match v {
+        .Terse => "terse"
+        .Balanced => "balanced"
+        .Detailed => "detailed"
+    }
+}
+
+priv fn unit_system_str(v: anvil.contracts.UnitSystem) -> str {
+    match v {
+        .Metric => "metric"
+        .Imperial => "imperial"
+        .Auto => "auto"
+    }
+}
+
+priv fn expertise_level_str(v: anvil.contracts.ExpertiseLevel) -> str {
+    match v {
+        .Beginner => "beginner"
+        .Intermediate => "intermediate"
+        .Expert => "expert"
+    }
+}
+
+priv fn memory_feedback_verdict_str(v: anvil.contracts.MemoryFeedbackVerdict) -> str {
+    match v {
+        .Helpful => "helpful"
+        .Unhelpful => "unhelpful"
+        .Wrong => "wrong"
+        .Creepy => "creepy"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared records
+// ---------------------------------------------------------------------------
+
+priv fn source_record_val(c: std.json.Cursor, path: str) -> anvil.contracts.SourceRecord fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_positive_u32(c, "id", "$path.id")?
+    let url = req_nonempty_str(c, "url", "$path.url")?
+    let title = req_nonempty_str(c, "title", "$path.title")?
+    let domain = req_nonempty_str(c, "domain", "$path.domain")?
+    let published_at = opt_nonempty_str(c, "publishedAt", "$path.publishedAt")?
+    let snippet = req_str(c, "snippet", "$path.snippet")?
+    let extracted_chars = req_u32(c, "extractedChars", "$path.extractedChars")?
+    let kind = source_kind_val(req_nonnull_field(c, "kind", "$path.kind")?, "$path.kind")?
+    anvil.contracts.SourceRecord {
+        id: id
+        url: url
+        title: title
+        domain: domain
+        published_at: published_at
+        snippet: snippet
+        extracted_chars: extracted_chars
+        kind: kind
+    }
+}
+
+priv fn attempt_record_val(c: std.json.Cursor, path: str) -> anvil.contracts.AttemptRecord fails { CodecError } {
+    expect_object_start(c, path)?
+    let subsystem = attempt_subsystem_val(req_nonnull_field(c, "subsystem", "$path.subsystem")?, "$path.subsystem")?
+    let target = req_nonempty_str(c, "target", "$path.target")?
+    let outcome = attempt_outcome_val(req_nonnull_field(c, "outcome", "$path.outcome")?, "$path.outcome")?
+    let reason = opt_nonempty_str(c, "reason", "$path.reason")?
+    let duration_ms = req_nonnegative_f64(c, "durationMs", "$path.durationMs")?
+    anvil.contracts.AttemptRecord {
+        subsystem: subsystem
+        target: target
+        outcome: outcome
+        reason: reason
+        duration_ms: duration_ms
+    }
+}
+
+priv fn token_usage_val(c: std.json.Cursor, path: str) -> anvil.contracts.TokenUsage fails { CodecError } {
+    expect_object_start(c, path)?
+    let input_tokens = req_u64(c, "inputTokens", "$path.inputTokens")?
+    let output_tokens = req_u64(c, "outputTokens", "$path.outputTokens")?
+    let reasoning_tokens = opt_u64(c, "reasoningTokens", "$path.reasoningTokens")?
+    let cached_input_tokens = opt_u64(c, "cachedInputTokens", "$path.cachedInputTokens")?
+    let total_tokens = req_u64(c, "totalTokens", "$path.totalTokens")?
+    let cost_usd = opt_f64(c, "costUsd", "$path.costUsd")?
+    let checked_cost: Option<f64> = match cost_usd {
+        .Some(v) => {
+            if v < 0.0 {
+                fail CodecError { path: "$path.costUsd", message: "expected nonnegative number" }
+            }
+            .Some(v)
+        }
+        .None => .None
+    }
+    anvil.contracts.TokenUsage {
+        input_tokens: input_tokens
+        output_tokens: output_tokens
+        reasoning_tokens: reasoning_tokens
+        cached_input_tokens: cached_input_tokens
+        total_tokens: total_tokens
+        cost_usd: checked_cost
+    }
+}
+
+priv fn turn_error_val(c: std.json.Cursor, path: str) -> anvil.contracts.TurnError fails { CodecError } {
+    expect_object_start(c, path)?
+    let code = req_nonempty_str(c, "code", "$path.code")?
+    let message = req_nonempty_str(c, "message", "$path.message")?
+    let retryable = req_bool(c, "retryable", "$path.retryable")?
+    anvil.contracts.TurnError {
+        code: code
+        message: message
+        retryable: retryable
+    }
+}
+
+priv fn memory_citation_val(c: std.json.Cursor, path: str) -> anvil.contracts.MemoryCitation fails { CodecError } {
+    expect_object_start(c, path)?
+    let memory_id = req_nonempty_str(c, "memoryId", "$path.memoryId")?
+    let bucket = memory_bucket_val(req_nonnull_field(c, "bucket", "$path.bucket")?, "$path.bucket")?
+    let summary = req_nonempty_str(c, "summary", "$path.summary")?
+    let confidence = req_unit_interval(c, "confidence", "$path.confidence")?
+    anvil.contracts.MemoryCitation {
+        memory_id: memory_id
+        bucket: bucket
+        summary: summary
+        confidence: confidence
+    }
+}
+
+priv fn route_decision_val(c: std.json.Cursor, path: str) -> anvil.contracts.RouteDecision fails { CodecError } {
+    expect_object_start(c, path)?
+    let task_type = task_type_val(req_nonnull_field(c, "taskType", "$path.taskType")?, "$path.taskType")?
+    let effort = effort_tier_val(req_nonnull_field(c, "effort", "$path.effort")?, "$path.effort")?
+    let answer_shape = answer_shape_val(req_nonnull_field(c, "answerShape", "$path.answerShape")?, "$path.answerShape")?
+    let needs_web_search = req_bool(c, "needsWebSearch", "$path.needsWebSearch")?
+    let search_queries = nonempty_str_items(req_nonnull_field(c, "searchQueries", "$path.searchQueries")?, "$path.searchQueries")?
+    if search_queries.len() > 4 {
+        fail CodecError { path: "$path.searchQueries", message: "expected at most four search queries" }
+    }
+    let needs_code_sandbox = req_bool(c, "needsCodeSandbox", "$path.needsCodeSandbox")?
+    let memory_depth = memory_depth_val(req_nonnull_field(c, "memoryDepth", "$path.memoryDepth")?, "$path.memoryDepth")?
+    let candidate_skill_names = nonempty_str_items(req_nonnull_field(c, "candidateSkillNames", "$path.candidateSkillNames")?, "$path.candidateSkillNames")?
+    let should_clarify = req_bool(c, "shouldClarify", "$path.shouldClarify")?
+    anvil.contracts.RouteDecision {
+        task_type: task_type
+        effort: effort
+        answer_shape: answer_shape
+        needs_web_search: needs_web_search
+        search_queries: search_queries
+        needs_code_sandbox: needs_code_sandbox
+        memory_depth: memory_depth
+        candidate_skill_names: candidate_skill_names
+        should_clarify: should_clarify
+    }
+}

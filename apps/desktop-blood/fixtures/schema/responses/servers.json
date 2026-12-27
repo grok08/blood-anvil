@@ -1,0 +1,1 @@
+{"servers":[{"name":"filesystem","transport":"stdio","enabled":true,"connected":true,"trust":"ask","toolCount":3,"tools":["read_file","write_file","list_dir"]},{"name":"github","transport":"http","enabled":false,"connected":false,"trust":"auto","toolCount":0,"tools":[],"error":"Not configured"}]}

@@ -1,0 +1,119 @@
+namespace anvil.tests.schema
+
+// 01.01 health, catalog and error body codecs.
+
+test "health decodes valid payload and rejects wrong shapes" {
+    provide { std.sys.Host } {
+        let health = anvil.schema.decode_health(std.sys.Fs.read_text("fixtures/schema/responses/health.json")?)?
+        assert health.ok
+        assert health.version == "0.1.0"
+    }
+    let invalid: Vec<str> = [
+        r#"{"ok":true}"#,
+        r#"{"ok":"yes","version":"0.1.0"}"#,
+        r#"{"ok":true,"version":7}"#,
+        r#"[]"#,
+        r#"{"ok":true,"version":"0.1.0"} trailing"#,
+        r#"not json"#,
+    ]
+    for raw in invalid {
+        let failed = try {
+            let _h = anvil.schema.decode_health(raw)?
+            false
+        } catch {
+            anvil.schema.CodecError { .. } => true
+        }
+        assert failed
+    }
+}
+
+test "catalog decodes models, skills, quota and extra keys" {
+    provide { std.sys.Host } {
+        let catalog = anvil.schema.decode_catalog(std.sys.Fs.read_text("fixtures/schema/responses/catalog.json")?)?
+        assert catalog.default_model_id == "opencode-go/deepseek-v4.1-flash"
+        assert catalog.models.len() == 1
+        assert catalog.models[0].id == "opencode-go/deepseek-v4.1-flash"
+        assert catalog.models[0].provider == "opencode-go"
+        assert catalog.models[0].tier == .Some(.Fast)
+        assert catalog.models[0].context_window == 128000
+        assert catalog.models[0].effective_context_budget == 96000
+        assert catalog.models[0].capabilities.native_reasoning
+        assert !catalog.models[0].capabilities.strict_json_schema
+        assert catalog.models[0].capabilities.parallel_tool_calls
+        assert !catalog.models[0].capabilities.vision
+        assert catalog.models[0].calibration.verbosity_bias == .Balanced
+        assert catalog.models[0].calibration.needs_explicit_outline_on_deep
+        assert !catalog.models[0].calibration.needs_critic_on_deep
+        assert catalog.models[0].calibration.recommended_temperature == 0.2
+        assert catalog.models[0].calibration.max_tool_schema_depth == 4
+        assert catalog.models[0].calibration.helper_max_output_tokens == .Some(16384)
+        assert catalog.skills.len() == 1
+        assert catalog.skills[0].name == "code-debug"
+        assert catalog.skills[0].description == "Fix code bugs."
+        match catalog.quota {
+            .Some(quota) => {
+                assert quota.provider == "opencode-go"
+                assert quota.rolling.status == .Ok
+                assert quota.rolling.percent == 12.5
+                assert quota.rolling.resets_at == "2026-12-16T01:00:00.000Z"
+                assert quota.weekly.status == .RateLimited
+                assert quota.weekly.percent == 100.0
+                assert quota.monthly.percent == 40.0
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "catalog accepts null or missing quota arrays" {
+    provide { std.sys.Host } {
+        let null_quota = anvil.schema.decode_catalog(std.sys.Fs.read_text("fixtures/schema/responses/catalog-null-quota.json")?)?
+        assert null_quota.models.len() == 0
+        assert null_quota.skills.len() == 0
+        assert null_quota.quota is .None
+        let missing_quota = anvil.schema.decode_catalog(std.sys.Fs.read_text("fixtures/schema/responses/catalog-missing-quota.json")?)?
+        assert missing_quota.quota is .None
+    }
+}
+
+test "catalog rejects invalid values" {
+    provide { std.sys.Host } {
+        assert rejects_catalog(std.sys.Fs.read_text("fixtures/schema/responses/invalid/catalog-budget-exceeds.json")?)
+        assert rejects_catalog(std.sys.Fs.read_text("fixtures/schema/responses/invalid/catalog-bad-skill.json")?)
+    }
+    let invalid: Vec<str> = [
+        r#"{"defaultModelId":"","models":[],"skills":[]}"#,
+        r#"{"defaultModelId":"m","skills":[]}"#,
+        r#"{"defaultModelId":"m","models":[],"skills":[],"quota":null} extra"#,
+        r#"{"defaultModelId":"m","models":[{"id":"m","provider":"p","tier":null,"contextWindow":100,"effectiveContextBudget":100,"capabilities":{"nativeReasoning":false,"strictJsonSchema":false,"parallelToolCalls":false,"vision":false},"calibration":{"verbosityBias":"balanced","needsExplicitOutlineOnDeep":false,"needsCriticOnDeep":false,"recommendedTemperature":0.2,"maxToolSchemaDepth":1}}],"skills":[]}"#,
+        r#"{"defaultModelId":"m","models":[{"id":"m","provider":"p","contextWindow":0,"effectiveContextBudget":0,"capabilities":{"nativeReasoning":false,"strictJsonSchema":false,"parallelToolCalls":false,"vision":false},"calibration":{"verbosityBias":"balanced","needsExplicitOutlineOnDeep":false,"needsCriticOnDeep":false,"recommendedTemperature":0.2,"maxToolSchemaDepth":1}}],"skills":[]}"#,
+        r#"{"defaultModelId":"m","models":[{"id":"m","provider":"p","contextWindow":100,"effectiveContextBudget":100,"capabilities":{"nativeReasoning":false,"strictJsonSchema":false,"parallelToolCalls":false,"vision":false},"calibration":{"verbosityBias":"loud","needsExplicitOutlineOnDeep":false,"needsCriticOnDeep":false,"recommendedTemperature":0.2,"maxToolSchemaDepth":1}}],"skills":[]}"#,
+        r#"{"defaultModelId":"m","models":[{"id":"m","provider":"p","contextWindow":100,"effectiveContextBudget":100,"capabilities":{"nativeReasoning":false,"strictJsonSchema":false,"parallelToolCalls":false,"vision":false},"calibration":{"verbosityBias":"balanced","needsExplicitOutlineOnDeep":false,"needsCriticOnDeep":false,"recommendedTemperature":2.1,"maxToolSchemaDepth":1}}],"skills":[]}"#,
+        r#"{"defaultModelId":"m","models":[{"id":"m","provider":"p","contextWindow":100,"effectiveContextBudget":100,"capabilities":{"nativeReasoning":false,"strictJsonSchema":false,"parallelToolCalls":false,"vision":false},"calibration":{"verbosityBias":"balanced","needsExplicitOutlineOnDeep":false,"needsCriticOnDeep":false,"recommendedTemperature":0.2,"maxToolSchemaDepth":1,"helperMaxOutputTokens":0}}],"skills":[]}"#,
+        r#"{"defaultModelId":"m","models":[],"skills":[{"name":"code-debug","description":"ok"}],"quota":{"provider":"p","rolling":{"status":"ok","percent":101,"resetsAt":"r"},"weekly":{"status":"ok","percent":0,"resetsAt":"r"},"monthly":{"status":"ok","percent":0,"resetsAt":"r"}}}"#,
+        r#"{"defaultModelId":"m","models":[],"skills":[{"name":"Bad-Name","description":"ok"}]}"#,
+        r#"{"defaultModelId":"m","models":[],"skills":[{"name":"bad--name","description":"ok"}]}"#,
+        r#"{"defaultModelId":"m","models":[],"skills":[{"name":"bad-name-","description":"ok"}]}"#,
+        r#"{"defaultModelId":"m","models":[],"skills":[{"name":"good-name","description":""}]}"#,
+    ]
+    for raw in invalid {
+        assert rejects_catalog(raw)
+    }
+    let valid = anvil.schema.decode_catalog(r#"{"defaultModelId":"m","models":[],"skills":[{"name":"good-name","description":"ok"}],"quota":null}"#)?
+    assert valid.quota is .None
+    let missing_quota = anvil.schema.decode_catalog(r#"{"defaultModelId":"m","models":[],"skills":[]}"#)?
+    assert missing_quota.quota is .None
+}
+
+test "error body decodes structured envelope and rejects missing fields" {
+    provide { std.sys.Host } {
+        let body = anvil.schema.decode_error_body(std.sys.Fs.read_text("fixtures/schema/responses/error-body.json")?)?
+        assert body.error == "NotFound"
+        assert body.message == "Thread not found"
+    }
+    assert !rejects_error(r#"{"error":"","message":""}"#)
+    assert rejects_error(r#"{"error":"NotFound"}"#)
+    assert rejects_error(r#"{"message":"Thread not found"}"#)
+    assert rejects_error(r#"{"error":7,"message":"x"}"#)
+    assert rejects_error(r#"not json"#)
+}

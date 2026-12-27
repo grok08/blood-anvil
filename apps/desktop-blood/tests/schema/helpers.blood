@@ -1,0 +1,133 @@
+namespace anvil.tests.schema
+
+priv fn list_json_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") {
+            names.push(e.name.clone())
+        }
+    }
+    names
+}
+
+priv fn turn_event_tag(e: anvil.contracts.TurnEvent) -> str {
+    match e {
+        .TurnStarted { .. } => "turn/started"
+        .TurnStage { .. } => "turn/stage"
+        .ItemStarted { .. } => "item/started"
+        .AgentMessageDelta { .. } => "item/agentMessage/delta"
+        .AgentMessageReplace { .. } => "item/agentMessage/replace"
+        .ReasoningSummaryDelta { .. } => "item/reasoningSummary/delta"
+        .ToolOutputDelta { .. } => "item/toolOutput/delta"
+        .ArtifactDelta { .. } => "item/artifact/delta"
+        .ItemCompleted { .. } => "item/completed"
+        .SourceRegistered { .. } => "source/registered"
+        .MemoryApplied { .. } => "memory/applied"
+        .AttemptRecorded { .. } => "attempt/recorded"
+        .Followups { .. } => "turn/followups"
+        .ApprovalRequired { .. } => "tool/approvalRequired"
+        .ApprovalResolved { .. } => "tool/approvalResolved"
+        .TurnCompleted { .. } => "turn/completed"
+        .Unknown { tag, .. } => tag.clone()
+    }
+}
+
+priv fn rejects_event(text: str) -> bool {
+    try {
+        let _e = anvil.schema.decode_turn_event(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_snapshot(text: str) -> bool {
+    try {
+        let _s = anvil.schema.decode_thread_snapshot(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_chart(text: str) -> bool {
+    try {
+        let _c = anvil.schema.decode_chart_spec(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_project(text: str) -> bool {
+    try {
+        let _p = anvil.schema.decode_project(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_catalog(text: str) -> bool {
+    try {
+        let _c = anvil.schema.decode_catalog(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_profile(text: str) -> bool {
+    try {
+        let _p = anvil.schema.decode_profile(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_fact(text: str) -> bool {
+    try {
+        let _f = anvil.schema.decode_fact(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_feedback(text: str) -> bool {
+    try {
+        let _f = anvil.schema.decode_feedback(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_attachment(text: str) -> bool {
+    try {
+        let _a = anvil.schema.decode_attachment(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_thread_summary(text: str) -> bool {
+    try {
+        let _t = anvil.schema.decode_thread_summary(text)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}
+
+priv fn rejects_error(raw: str) -> bool {
+    try {
+        let _e = anvil.schema.decode_error_body(raw)?
+        false
+    } catch {
+        anvil.schema.CodecError { .. } => true
+    }
+}

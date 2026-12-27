@@ -1,0 +1,143 @@
+namespace anvil.schema
+
+// Public response decoders for envelope-wrapped REST payloads and bare
+// snapshot/device-flow bodies.
+
+pub fn decode_projects(text: str) -> Vec<anvil.contracts.Project> fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let arr = req_nonnull_field(c, "projects", "projects")?
+    expect_array_start(arr, "projects")?
+    let out: Vec<anvil.contracts.Project> = []
+    let it = arr
+    while next_elem_c(mut it, "projects")? is .Some(e) {
+        let idx = out.len()
+        let ep = "projects[$idx]"
+        out.push(project_val(e, ep)?)
+    }
+    out
+}
+
+pub fn decode_project(text: str) -> anvil.contracts.Project fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    project_val(req_nonnull_field(c, "project", "project")?, "project")?
+}
+
+pub fn decode_deleted(text: str) -> bool fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    req_bool(c, "deleted", "deleted")?
+}
+
+pub fn decode_threads(text: str) -> Vec<anvil.contracts.ThreadSummary> fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let arr = req_nonnull_field(c, "threads", "threads")?
+    expect_array_start(arr, "threads")?
+    let out: Vec<anvil.contracts.ThreadSummary> = []
+    let it = arr
+    while next_elem_c(mut it, "threads")? is .Some(e) {
+        let idx = out.len()
+        let ep = "threads[$idx]"
+        out.push(thread_summary_val(e, ep)?)
+    }
+    out
+}
+
+pub fn decode_thread_summary(text: str) -> anvil.contracts.ThreadSummary fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    thread_summary_val(req_nonnull_field(c, "thread", "thread")?, "thread")?
+}
+
+pub fn decode_thread_snapshot(text: str) -> anvil.contracts.ThreadSnapshot fails { CodecError } {
+    let c = parsed_root(text)?
+    thread_snapshot_val(c, "$")?
+}
+
+pub fn decode_interrupted(text: str) -> bool fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    req_bool(c, "interrupted", "interrupted")?
+}
+
+pub fn decode_resolved(text: str) -> bool fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    req_bool(c, "resolved", "resolved")?
+}
+
+pub fn decode_attachment(text: str) -> anvil.contracts.AttachmentRecord fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    attachment_record_val(req_nonnull_field(c, "attachment", "attachment")?, "attachment")?
+}
+
+pub fn decode_memory_snapshot(text: str) -> anvil.contracts.MemoryInspectorSnapshot fails { CodecError } {
+    let c = parsed_root(text)?
+    memory_inspector_snapshot_val(c, "$")?
+}
+
+pub fn decode_memory_proposal(text: str) -> anvil.contracts.MemoryProposal fails { CodecError } {
+    let c = parsed_root(text)?
+    memory_proposal_val(c, "$")?
+}
+
+pub fn decode_profile(text: str) -> anvil.contracts.UserProfile fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    profile_val(req_nonnull_field(c, "profile", "profile")?, "profile")?
+}
+
+pub fn decode_fact(text: str) -> anvil.contracts.TemporalFact fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    temporal_fact_val(req_nonnull_field(c, "fact", "fact")?, "fact")?
+}
+
+pub fn decode_feedback(text: str) -> anvil.contracts.MemoryFeedback fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    memory_feedback_val(req_nonnull_field(c, "feedback", "feedback")?, "feedback")?
+}
+
+pub fn decode_servers(text: str) -> Vec<anvil.contracts.McpServerStatus> fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let arr = req_nonnull_field(c, "servers", "servers")?
+    expect_array_start(arr, "servers")?
+    let out: Vec<anvil.contracts.McpServerStatus> = []
+    let it = arr
+    while next_elem_c(mut it, "servers")? is .Some(e) {
+        let idx = out.len()
+        let ep = "servers[$idx]"
+        out.push(mcp_server_status_val(e, ep)?)
+    }
+    out
+}
+
+pub fn decode_providers(text: str) -> Vec<anvil.contracts.ProviderAuthStatus> fails { CodecError } {
+    let c = parsed_root(text)?
+    expect_object_start(c, "$")?
+    let arr = req_nonnull_field(c, "providers", "providers")?
+    expect_array_start(arr, "providers")?
+    let out: Vec<anvil.contracts.ProviderAuthStatus> = []
+    let it = arr
+    while next_elem_c(mut it, "providers")? is .Some(e) {
+        let idx = out.len()
+        let ep = "providers[$idx]"
+        out.push(provider_auth_status_val(e, ep)?)
+    }
+    out
+}
+
+pub fn decode_device_start(text: str) -> anvil.contracts.CopilotDeviceFlowStart fails { CodecError } {
+    let c = parsed_root(text)?
+    device_start_val(c, "$")?
+}
+
+pub fn decode_device_poll(text: str) -> anvil.contracts.CopilotDeviceFlowPoll fails { CodecError } {
+    let c = parsed_root(text)?
+    device_poll_val(c, "$")?
+}

@@ -1,0 +1,552 @@
+namespace anvil.schema
+
+// API entity decoders: projects, attachments, threads, turns, memory, MCP and
+// provider auth. Required nullable fields reject omission and accept null;
+// optional fields reject explicit null unless the contract marks them nullable.
+
+priv fn project_val(c: std.json.Cursor, path: str) -> anvil.contracts.Project fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let user_id = req_nonempty_str(c, "userId", "$path.userId")?
+    let name = req_nonempty_str(c, "name", "$path.name")?
+    let description = req_str(c, "description", "$path.description")?
+    let custom_instructions = req_str(c, "customInstructions", "$path.customInstructions")?
+    let created_at = req_nonempty_str(c, "createdAt", "$path.createdAt")?
+    let updated_at = req_nonempty_str(c, "updatedAt", "$path.updatedAt")?
+    anvil.contracts.Project {
+        id: id
+        user_id: user_id
+        name: name
+        description: description
+        custom_instructions: custom_instructions
+        created_at: created_at
+        updated_at: updated_at
+    }
+}
+
+priv fn attachment_record_val(c: std.json.Cursor, path: str) -> anvil.contracts.AttachmentRecord fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let thread_id = opt_nullable_nonempty_str(c, "threadId", "$path.threadId")?
+    let turn_id = opt_nullable_nonempty_str(c, "turnId", "$path.turnId")?
+    let filename = req_nonempty_str(c, "filename", "$path.filename")?
+    let mime_type = req_nonempty_str(c, "mimeType", "$path.mimeType")?
+    let size_bytes = req_u64(c, "sizeBytes", "$path.sizeBytes")?
+    let kind = attachment_kind_val(req_nonnull_field(c, "kind", "$path.kind")?, "$path.kind")?
+    let created_at = req_nonempty_str(c, "createdAt", "$path.createdAt")?
+    anvil.contracts.AttachmentRecord {
+        id: id
+        thread_id: thread_id
+        turn_id: turn_id
+        filename: filename
+        mime_type: mime_type
+        size_bytes: size_bytes
+        kind: kind
+        created_at: created_at
+    }
+}
+
+priv fn thread_summary_val(c: std.json.Cursor, path: str) -> anvil.contracts.ThreadSummary fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let user_id = req_nonempty_str(c, "userId", "$path.userId")?
+    let project_id = opt_nullable_nonempty_str(c, "projectId", "$path.projectId")?
+    let title = req_nonempty_str(c, "title", "$path.title")?
+    let memory_mode = thread_memory_mode_val(req_nonnull_field(c, "memoryMode", "$path.memoryMode")?, "$path.memoryMode")?
+    let active_leaf_turn_id = req_nullable_nonempty_str(c, "activeLeafTurnId", "$path.activeLeafTurnId")?
+    let created_at = req_nonempty_str(c, "createdAt", "$path.createdAt")?
+    let updated_at = req_nonempty_str(c, "updatedAt", "$path.updatedAt")?
+    anvil.contracts.ThreadSummary {
+        id: id
+        user_id: user_id
+        project_id: project_id
+        title: title
+        memory_mode: memory_mode
+        active_leaf_turn_id: active_leaf_turn_id
+        created_at: created_at
+        updated_at: updated_at
+    }
+}
+
+priv fn turn_item_content_val(c: std.json.Cursor, path: str) -> anvil.contracts.TurnItemContent fails { CodecError } {
+    expect_object_start(c, path)?
+    let text = req_str(c, "text", "$path.text")?
+    let summary_index = opt_u64(c, "summaryIndex", "$path.summaryIndex")?
+    let artifact_id = opt_nonempty_str(c, "artifactId", "$path.artifactId")?
+    let mime_type = opt_nonempty_str(c, "mimeType", "$path.mimeType")?
+    let title = opt_nonempty_str(c, "title", "$path.title")?
+    anvil.contracts.TurnItemContent {
+        text: text
+        summary_index: summary_index
+        artifact_id: artifact_id
+        mime_type: mime_type
+        title: title
+    }
+}
+
+priv fn turn_item_record_val(c: std.json.Cursor, path: str) -> anvil.contracts.TurnItemRecord fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let turn_id = req_nonempty_str(c, "turnId", "$path.turnId")?
+    let seq = req_u64(c, "seq", "$path.seq")?
+    let role = item_display_role_val(req_nonnull_field(c, "role", "$path.role")?, "$path.role")?
+    let kind = turn_item_kind_val(req_nonnull_field(c, "kind", "$path.kind")?, "$path.kind")?
+    let content = turn_item_content_val(req_nonnull_field(c, "content", "$path.content")?, "$path.content")?
+    let created_at = req_nonempty_str(c, "createdAt", "$path.createdAt")?
+    anvil.contracts.TurnItemRecord {
+        id: id
+        turn_id: turn_id
+        seq: seq
+        role: role
+        kind: kind
+        content: content
+        created_at: created_at
+    }
+}
+
+priv fn turn_item_records_array(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.TurnItemRecord> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.TurnItemRecord> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(turn_item_record_val(e, ep)?)
+    }
+    out
+}
+
+priv fn source_records_array(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.SourceRecord> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.SourceRecord> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(source_record_val(e, ep)?)
+    }
+    out
+}
+
+priv fn attachment_records_array(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.AttachmentRecord> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.AttachmentRecord> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(attachment_record_val(e, ep)?)
+    }
+    out
+}
+
+priv fn memory_citations_array_public(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.MemoryCitation> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.MemoryCitation> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(memory_citation_val(e, ep)?)
+    }
+    out
+}
+
+priv fn turn_record_val(c: std.json.Cursor, path: str) -> anvil.contracts.TurnRecord fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let thread_id = req_nonempty_str(c, "threadId", "$path.threadId")?
+    let parent_turn_id = req_nullable_nonempty_str(c, "parentTurnId", "$path.parentTurnId")?
+    let client_message_id = req_nonempty_str(c, "clientMessageId", "$path.clientMessageId")?
+    let user_text = req_str(c, "userText", "$path.userText")?
+    let status = turn_status_val(req_nonnull_field(c, "status", "$path.status")?, "$path.status")?
+    let route: Option<anvil.contracts.RouteDecision> = match req_nullable_field(c, "route", "$path.route")? {
+        .None => .None
+        .Some(v) => .Some(route_decision_val(v, "$path.route")?)
+    }
+    let model_id = req_nonempty_str(c, "modelId", "$path.modelId")?
+    let usage: Option<anvil.contracts.TokenUsage> = match req_nullable_field(c, "usage", "$path.usage")? {
+        .None => .None
+        .Some(v) => .Some(token_usage_val(v, "$path.usage")?)
+    }
+    let error: Option<anvil.contracts.TurnError> = match req_nullable_field(c, "error", "$path.error")? {
+        .None => .None
+        .Some(v) => .Some(turn_error_val(v, "$path.error")?)
+    }
+    let created_at = req_nonempty_str(c, "createdAt", "$path.createdAt")?
+    let completed_at = req_nullable_nonempty_str(c, "completedAt", "$path.completedAt")?
+    let items = turn_item_records_array(req_nonnull_field(c, "items", "$path.items")?, "$path.items")?
+    let sources = source_records_array(req_nonnull_field(c, "sources", "$path.sources")?, "$path.sources")?
+    let memory_citations: Vec<anvil.contracts.MemoryCitation> = match opt_nonnull_field(c, "memoryCitations", "$path.memoryCitations")? {
+        .None => []
+        .Some(v) => memory_citations_array_public(v, "$path.memoryCitations")?
+    }
+    let attachments: Vec<anvil.contracts.AttachmentRecord> = match opt_nonnull_field(c, "attachments", "$path.attachments")? {
+        .None => []
+        .Some(v) => attachment_records_array(v, "$path.attachments")?
+    }
+    anvil.contracts.TurnRecord {
+        id: id
+        thread_id: thread_id
+        parent_turn_id: parent_turn_id
+        client_message_id: client_message_id
+        user_text: user_text
+        status: status
+        route: route
+        model_id: model_id
+        usage: usage
+        error: error
+        created_at: created_at
+        completed_at: completed_at
+        items: items
+        sources: sources
+        memory_citations: memory_citations
+        attachments: attachments
+    }
+}
+
+priv fn turn_records_array(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.TurnRecord> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.TurnRecord> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(turn_record_val(e, ep)?)
+    }
+    out
+}
+
+priv fn thread_snapshot_val(c: std.json.Cursor, path: str) -> anvil.contracts.ThreadSnapshot fails { CodecError } {
+    expect_object_start(c, path)?
+    let thread = thread_summary_val(req_nonnull_field(c, "thread", "$path.thread")?, "$path.thread")?
+    let active_path_turn_ids = nonempty_str_items(req_nonnull_field(c, "activePathTurnIds", "$path.activePathTurnIds")?, "$path.activePathTurnIds")?
+    let turns = turn_records_array(req_nonnull_field(c, "turns", "$path.turns")?, "$path.turns")?
+    anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: turns
+        active_path_turn_ids: active_path_turn_ids
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Memory entities
+// ---------------------------------------------------------------------------
+
+priv fn style_preferences_val(c: std.json.Cursor, path: str) -> anvil.contracts.StylePreferences fails { CodecError } {
+    expect_object_start(c, path)?
+    let conciseness = conciseness_val(req_nonnull_field(c, "conciseness", "$path.conciseness")?, "$path.conciseness")?
+    let code_first = req_bool(c, "codeFirst", "$path.codeFirst")?
+    let tone = req_str(c, "tone", "$path.tone")?
+    let units = unit_system_val(req_nonnull_field(c, "units", "$path.units")?, "$path.units")?
+    anvil.contracts.StylePreferences {
+        conciseness: conciseness
+        code_first: code_first
+        tone: tone
+        units: units
+    }
+}
+
+priv fn partial_style_preferences_val(c: std.json.Cursor, path: str) -> anvil.contracts.PartialStylePreferences fails { CodecError } {
+    expect_object_start(c, path)?
+    let conciseness: Option<anvil.contracts.Conciseness> = match opt_nonnull_field(c, "conciseness", "$path.conciseness")? {
+        .None => .None
+        .Some(v) => .Some(conciseness_val(v, "$path.conciseness")?)
+    }
+    let code_first = opt_bool(c, "codeFirst", "$path.codeFirst")?
+    let tone = opt_str(c, "tone", "$path.tone")?
+    let units: Option<anvil.contracts.UnitSystem> = match opt_nonnull_field(c, "units", "$path.units")? {
+        .None => .None
+        .Some(v) => .Some(unit_system_val(v, "$path.units")?)
+    }
+    anvil.contracts.PartialStylePreferences {
+        conciseness: conciseness
+        code_first: code_first
+        tone: tone
+        units: units
+    }
+}
+
+priv fn expertise_map_val(c: std.json.Cursor, path: str) -> Map<str, anvil.contracts.ExpertiseLevel> fails { CodecError } {
+    expect_object_start(c, path)?
+    let out: Map<str, anvil.contracts.ExpertiseLevel> = Map.new()
+    let it = c
+    while next_field_c(mut it, path)? is .Some(f) {
+        let key = field_key(f, path)?
+        let vp = "$path.$key"
+        let level = expertise_level_val(f.value, vp)?
+        out.insert(key, level)
+    }
+    out
+}
+
+priv fn profile_val(c: std.json.Cursor, path: str) -> anvil.contracts.UserProfile fails { CodecError } {
+    expect_object_start(c, path)?
+    let user_id = req_nonempty_str(c, "userId", "$path.userId")?
+    let custom_instructions = req_str(c, "customInstructions", "$path.customInstructions")?
+    let expertise_map = expertise_map_val(req_nonnull_field(c, "expertiseMap", "$path.expertiseMap")?, "$path.expertiseMap")?
+    let style_preferences = style_preferences_val(req_nonnull_field(c, "stylePreferences", "$path.stylePreferences")?, "$path.stylePreferences")?
+    let updated_at = req_nonempty_str(c, "updatedAt", "$path.updatedAt")?
+    anvil.contracts.UserProfile {
+        user_id: user_id
+        custom_instructions: custom_instructions
+        expertise_map: expertise_map
+        style_preferences: style_preferences
+        updated_at: updated_at
+    }
+}
+
+priv fn temporal_fact_val(c: std.json.Cursor, path: str) -> anvil.contracts.TemporalFact fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let user_id = req_nonempty_str(c, "userId", "$path.userId")?
+    let project_id = opt_nullable_nonempty_str(c, "projectId", "$path.projectId")?
+    let bucket = fact_bucket_val(req_nonnull_field(c, "bucket", "$path.bucket")?, "$path.bucket")?
+    let entity = req_nonempty_str(c, "entity", "$path.entity")?
+    let statement = req_nonempty_str(c, "statement", "$path.statement")?
+    let confidence = req_unit_interval(c, "confidence", "$path.confidence")?
+    let valid_from = req_nonempty_str(c, "validFrom", "$path.validFrom")?
+    let valid_to = req_nullable_nonempty_str(c, "validTo", "$path.validTo")?
+    let superseded_by_id = req_nullable_nonempty_str(c, "supersededById", "$path.supersededById")?
+    let source_turn_id = req_nullable_nonempty_str(c, "sourceTurnId", "$path.sourceTurnId")?
+    let pinned = req_bool(c, "pinned", "$path.pinned")?
+    anvil.contracts.TemporalFact {
+        id: id
+        user_id: user_id
+        project_id: project_id
+        bucket: bucket
+        entity: entity
+        statement: statement
+        confidence: confidence
+        valid_from: valid_from
+        valid_to: valid_to
+        superseded_by_id: superseded_by_id
+        source_turn_id: source_turn_id
+        pinned: pinned
+    }
+}
+
+priv fn episodic_summary_meta_val(c: std.json.Cursor, path: str) -> anvil.contracts.EpisodicSummaryMeta fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let user_id = req_nonempty_str(c, "userId", "$path.userId")?
+    let project_id = opt_nullable_nonempty_str(c, "projectId", "$path.projectId")?
+    let thread_id = req_nonempty_str(c, "threadId", "$path.threadId")?
+    let topic_tags = nonempty_str_items(req_nonnull_field(c, "topicTags", "$path.topicTags")?, "$path.topicTags")?
+    let summary = req_nonempty_str(c, "summary", "$path.summary")?
+    let created_at = req_nonempty_str(c, "createdAt", "$path.createdAt")?
+    anvil.contracts.EpisodicSummaryMeta {
+        id: id
+        user_id: user_id
+        project_id: project_id
+        thread_id: thread_id
+        topic_tags: topic_tags
+        summary: summary
+        created_at: created_at
+    }
+}
+
+priv fn memory_feedback_val(c: std.json.Cursor, path: str) -> anvil.contracts.MemoryFeedback fails { CodecError } {
+    expect_object_start(c, path)?
+    let id = req_nonempty_str(c, "id", "$path.id")?
+    let user_id = req_nonempty_str(c, "userId", "$path.userId")?
+    let memory_id = req_nonempty_str(c, "memoryId", "$path.memoryId")?
+    let turn_id = req_nullable_nonempty_str(c, "turnId", "$path.turnId")?
+    let verdict = memory_feedback_verdict_val(req_nonnull_field(c, "verdict", "$path.verdict")?, "$path.verdict")?
+    let note = req_nullable_str(c, "note", "$path.note")?
+    let created_at = req_nonempty_str(c, "createdAt", "$path.createdAt")?
+    anvil.contracts.MemoryFeedback {
+        id: id
+        user_id: user_id
+        memory_id: memory_id
+        turn_id: turn_id
+        verdict: verdict
+        note: note
+        created_at: created_at
+    }
+}
+
+priv fn temporal_facts_array(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.TemporalFact> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.TemporalFact> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(temporal_fact_val(e, ep)?)
+    }
+    out
+}
+
+priv fn episodic_summaries_array(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.EpisodicSummaryMeta> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.EpisodicSummaryMeta> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(episodic_summary_meta_val(e, ep)?)
+    }
+    out
+}
+
+priv fn memory_feedbacks_array(c: std.json.Cursor, path: str) -> Vec<anvil.contracts.MemoryFeedback> fails { CodecError } {
+    expect_array_start(c, path)?
+    let out: Vec<anvil.contracts.MemoryFeedback> = []
+    let it = c
+    while next_elem_c(mut it, path)? is .Some(e) {
+        let idx = out.len()
+        let ep = "$path[$idx]"
+        out.push(memory_feedback_val(e, ep)?)
+    }
+    out
+}
+
+priv fn memory_inspector_snapshot_val(c: std.json.Cursor, path: str) -> anvil.contracts.MemoryInspectorSnapshot fails { CodecError } {
+    expect_object_start(c, path)?
+    let project_id = opt_nullable_nonempty_str(c, "projectId", "$path.projectId")?
+    let profile = profile_val(req_nonnull_field(c, "profile", "$path.profile")?, "$path.profile")?
+    let facts = temporal_facts_array(req_nonnull_field(c, "facts", "$path.facts")?, "$path.facts")?
+    let episodes = episodic_summaries_array(req_nonnull_field(c, "episodes", "$path.episodes")?, "$path.episodes")?
+    let feedback = memory_feedbacks_array(req_nonnull_field(c, "feedback", "$path.feedback")?, "$path.feedback")?
+    anvil.contracts.MemoryInspectorSnapshot {
+        project_id: project_id
+        profile: profile
+        facts: facts
+        episodes: episodes
+        feedback: feedback
+    }
+}
+
+priv fn memory_proposal_val(c: std.json.Cursor, path: str) -> anvil.contracts.MemoryProposal fails { CodecError } {
+    expect_object_start(c, path)?
+    let kind = req_nonempty_str(c, "kind", "$path.kind")?
+    if kind == "upsert_fact" {
+        let bucket = fact_bucket_val(req_nonnull_field(c, "bucket", "$path.bucket")?, "$path.bucket")?
+        let entity = req_nonempty_str(c, "entity", "$path.entity")?
+        let statement = req_nonempty_str(c, "statement", "$path.statement")?
+        let confidence = req_unit_interval(c, "confidence", "$path.confidence")?
+        let pinned = opt_bool(c, "pinned", "$path.pinned")?
+        anvil.contracts.MemoryProposal.UpsertFact {
+            bucket: bucket
+            entity: entity
+            statement: statement
+            confidence: confidence
+            pinned: pinned
+        }
+    } else if kind == "update_profile" {
+        let custom_instructions = opt_str(c, "customInstructions", "$path.customInstructions")?
+        let expertise_map: Option<Map<str, anvil.contracts.ExpertiseLevel>> = match opt_nonnull_field(c, "expertiseMap", "$path.expertiseMap")? {
+            .None => .None
+            .Some(v) => .Some(expertise_map_val(v, "$path.expertiseMap")?)
+        }
+        let style_preferences: Option<anvil.contracts.PartialStylePreferences> = match opt_nonnull_field(c, "stylePreferences", "$path.stylePreferences")? {
+            .None => .None
+            .Some(v) => .Some(partial_style_preferences_val(v, "$path.stylePreferences")?)
+        }
+        anvil.contracts.MemoryProposal.UpdateProfile {
+            custom_instructions: custom_instructions
+            expertise_map: expertise_map
+            style_preferences: style_preferences
+        }
+    } else if kind == "create_episode" {
+        let topic_tags = nonempty_str_items(req_nonnull_field(c, "topicTags", "$path.topicTags")?, "$path.topicTags")?
+        if topic_tags.len() == 0 {
+            fail CodecError { path: "$path.topicTags", message: "expected at least one topic tag" }
+        }
+        let summary = req_nonempty_str(c, "summary", "$path.summary")?
+        anvil.contracts.MemoryProposal.CreateEpisode {
+            topic_tags: topic_tags
+            summary: summary
+        }
+    } else {
+        fail CodecError { path: "$path.kind", message: "invalid memory proposal kind" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP and provider auth
+// ---------------------------------------------------------------------------
+
+priv fn mcp_server_status_val(c: std.json.Cursor, path: str) -> anvil.contracts.McpServerStatus fails { CodecError } {
+    expect_object_start(c, path)?
+    let name = req_nonempty_str(c, "name", "$path.name")?
+    let transport = mcp_transport_val(req_nonnull_field(c, "transport", "$path.transport")?, "$path.transport")?
+    let enabled = req_bool(c, "enabled", "$path.enabled")?
+    let connected = req_bool(c, "connected", "$path.connected")?
+    let trust = mcp_trust_val(req_nonnull_field(c, "trust", "$path.trust")?, "$path.trust")?
+    let tool_count = req_u64(c, "toolCount", "$path.toolCount")?
+    let tools = any_str_items(req_nonnull_field(c, "tools", "$path.tools")?, "$path.tools")?
+    let error = opt_str(c, "error", "$path.error")?
+    anvil.contracts.McpServerStatus {
+        name: name
+        transport: transport
+        enabled: enabled
+        connected: connected
+        trust: trust
+        tool_count: tool_count
+        tools: tools
+        error: error
+    }
+}
+
+priv fn provider_auth_status_val(c: std.json.Cursor, path: str) -> anvil.contracts.ProviderAuthStatus fails { CodecError } {
+    expect_object_start(c, path)?
+    let provider = req_str(c, "provider", "$path.provider")?
+    let connected = req_bool(c, "connected", "$path.connected")?
+    let account_label = opt_str(c, "accountLabel", "$path.accountLabel")?
+    let expires_at = opt_str(c, "expiresAt", "$path.expiresAt")?
+    let error = opt_str(c, "error", "$path.error")?
+    anvil.contracts.ProviderAuthStatus {
+        provider: provider
+        connected: connected
+        account_label: account_label
+        expires_at: expires_at
+        error: error
+    }
+}
+
+priv fn is_https_url(s: str) -> bool {
+    if !s.starts_with("https://") { return false }
+    if s.len() <= 8 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { return false }
+    }
+    true
+}
+
+priv fn device_start_val(c: std.json.Cursor, path: str) -> anvil.contracts.CopilotDeviceFlowStart fails { CodecError } {
+    expect_object_start(c, path)?
+    let device_code = req_nonempty_str(c, "deviceCode", "$path.deviceCode")?
+    let user_code = req_nonempty_str(c, "userCode", "$path.userCode")?
+    let verification_uri = req_nonempty_str(c, "verificationUri", "$path.verificationUri")?
+    if !is_https_url(verification_uri) {
+        fail CodecError { path: "$path.verificationUri", message: "expected an https URL" }
+    }
+    let expires_in: u64 = match opt_nonnull_field(c, "expiresIn", "$path.expiresIn")? {
+        .Some(v) => positive_u64_val(v, "$path.expiresIn")?
+        .None => fail CodecError { path: "$path.expiresIn", message: "missing required field" }
+    }
+    let interval: u64 = match opt_nonnull_field(c, "interval", "$path.interval")? {
+        .Some(v) => positive_u64_val(v, "$path.interval")?
+        .None => fail CodecError { path: "$path.interval", message: "missing required field" }
+    }
+    anvil.contracts.CopilotDeviceFlowStart {
+        device_code: device_code
+        user_code: user_code
+        verification_uri: verification_uri
+        expires_in: expires_in
+        interval: interval
+    }
+}
+
+priv fn device_poll_val(c: std.json.Cursor, path: str) -> anvil.contracts.CopilotDeviceFlowPoll fails { CodecError } {
+    expect_object_start(c, path)?
+    let status = copilot_status_val(req_nonnull_field(c, "status", "$path.status")?, "$path.status")?
+    let account_label = opt_str(c, "accountLabel", "$path.accountLabel")?
+    anvil.contracts.CopilotDeviceFlowPoll {
+        status: status
+        account_label: account_label
+    }
+}
