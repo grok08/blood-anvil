@@ -1,0 +1,231 @@
+﻿namespace anvil.tests.compare
+
+struct Harness {
+    pub state: anvil.compare.State
+    pub width: f32 = 1024.0
+    pub height: f32 = 720.0
+    pub dark: bool = false
+}
+
+fn harness_draw(h: Harness, mut v: ui.View<anvil.contracts.Intent>) {
+    let frame = anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "fixture", generation: 1u64 }
+        now_seconds: 0.0
+        width: h.width
+        height: h.height
+        dark: h.dark
+    }
+    anvil.compare.view(h.state, frame, mut v)
+}
+
+fn render_harness(state: anvil.compare.State, width: f32, height: f32, dark: bool) -> ui.Scene<anvil.contracts.Intent> {
+    let w = ui.Scene.open<anvil.contracts.Intent>(512u64, width, height)
+    let sh = ui.FakeShell {}
+    let h = Harness { state: state.clone(), width: width, height: height, dark: dark }
+    let _ = w.step_with(h, mut sh, ui.OutlineText {}, harness_draw)
+    w
+}
+
+fn id_dialog() -> ui.Id { ui.Id.root().child(anvil.compare.COMPARE_DIALOG_KEY) }
+fn id_header() -> ui.Id { id_dialog().child("compare-header") }
+fn id_title() -> ui.Id { id_header().child("compare-title-row").child(anvil.compare.COMPARE_TITLE_KEY) }
+fn id_close() -> ui.Id { id_header().child("compare-title-row").child(anvil.compare.COMPARE_CLOSE_KEY) }
+fn id_content() -> ui.Id { id_dialog().child("compare-scroll").child("compare-content") }
+fn id_status() -> ui.Id { id_content().child(anvil.compare.COMPARE_STATUS_KEY) }
+fn id_original() -> ui.Id { id_content().child(anvil.compare.COMPARE_ORIGINAL_KEY) }
+fn id_candidate() -> ui.Id { id_content().child(anvil.compare.COMPARE_CANDIDATE_KEY) }
+fn id_models() -> ui.Id { id_content().child(anvil.compare.COMPARE_MODELS_KEY) }
+fn id_run() -> ui.Id { id_content().child("compare-controls").child(anvil.compare.COMPARE_RUN_KEY) }
+fn id_verify() -> ui.Id { id_content().child("compare-controls").child(anvil.compare.COMPARE_VERIFY_KEY) }
+fn id_result() -> ui.Id { id_content().child(anvil.compare.COMPARE_RESULT_KEY) }
+fn id_keep() -> ui.Id { id_result().child("compare-result-actions").child(anvil.compare.COMPARE_KEEP_ORIGINAL_KEY) }
+fn id_adopt() -> ui.Id { id_result().child("compare-result-actions").child(anvil.compare.COMPARE_ADOPT_CANDIDATE_KEY) }
+fn id_retry() -> ui.Id { id_result().child("compare-result-actions").child(anvil.compare.COMPARE_RETRY_RESTORE_KEY) }
+
+fn has_rect(w: ui.Scene<anvil.contracts.Intent>, id: ui.Id) -> bool {
+    w.rect_of(id) is .Some(_)
+}
+
+test "compare scene renders split view controls original candidate and approval in both themes" {
+    let state = anvil.compare.compare_scene()
+    assert state.open
+    assert state.phase == anvil.compare.ComparePhase.Streaming
+    assert anvil.compare.status_text(state) == "Candidate Streaming (streaming)."
+    assert anvil.compare.candidate_status_text(state) == "Candidate streaming\u{2026}"
+    assert anvil.compare.candidate_model(state) == .Some(RESOLVED_MODEL.clone())
+    assert anvil.compare.candidate_escalation(state) == .Some(CANDIDATE_MODEL.clone())
+    if state.original is .Some(original) {
+        assert original.model_id == ORIGINAL_MODEL
+        if original.usage is .Some(usage) {
+            assert anvil.compare.usage_label(usage) == "Tokens: 1,280 in \u{2022} 342 out \u{2022} 64 reasoning"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    assert anvil.compare.run_active(state)
+    if anvil.compare.run_blocked_reason(state) is .Some(reason) {
+        assert reason.contains("Wait for the current comparison candidate")
+    } else {
+        assert false
+    }
+    let light = render_harness(state, 1024.0, 720.0, false)
+    assert light.node_count() > 10u64
+    assert has_rect(light, id_dialog())
+    assert has_rect(light, id_title())
+    assert has_rect(light, id_status())
+    assert has_rect(light, id_original())
+    assert has_rect(light, id_candidate())
+    assert has_rect(light, id_models())
+    assert has_rect(light, id_run())
+    assert has_rect(light, id_verify())
+    assert has_rect(light, id_close())
+    let card = id_candidate().child(anvil.compare.compare_approval_card_key("apr_scene_compare"))
+    assert has_rect(light, card)
+    let approve = card.child("${anvil.compare.compare_approval_card_key("apr_scene_compare")}-actions").child(anvil.compare.compare_approval_action_key("apr_scene_compare", .Approve))
+    assert has_rect(light, approve)
+    // Scene state activates deterministic zero-network rendering.
+    assert anvil.compare.saved_candidate(state) is .None
+    let dark_state = anvil.compare.compare_scene()
+    let dark = render_harness(dark_state, 1024.0, 720.0, true)
+    assert dark.node_count() == light.node_count()
+    assert has_rect(dark, id_dialog())
+    assert has_rect(dark, id_candidate())
+    assert has_rect(dark, id_close())
+    // The dialog fits the viewport and its interactive controls are visible.
+    if light.rect_of(id_dialog()) is .Some(rect) {
+        assert rect.w > 0.0 && rect.h > 0.0
+        assert rect.x >= 0.0 && rect.x + rect.w <= 1024.5
+        assert rect.y >= 0.0 && rect.y + rect.h <= 720.5
+    } else {
+        assert false
+    }
+    if light.rect_of(id_close()) is .Some(rect) {
+        assert rect.w > 0.0 && rect.h > 0.0
+    } else {
+        assert false
+    }
+    if light.rect_of(approve) is .Some(rect) {
+        assert rect.w > 0.0 && rect.h > 0.0
+    } else {
+        assert false
+    }
+}
+
+test "compare scene stays inside compact viewports and keeps controls reachable" {
+    for size in [(720.0f32, 640.0f32), (480.0f32, 720.0f32)] {
+        let state = anvil.compare.compare_scene()
+        let w = render_harness(state, size.0, size.1, false)
+        let dialog = match w.rect_of(id_dialog()) { .Some(rect) => rect, .None => { assert false; return } }
+        assert dialog.w > 0.0 && dialog.h > 0.0
+        assert dialog.x >= 0.0 && dialog.x + dialog.w <= size.0 + 0.5
+        let close = match w.rect_of(id_close()) { .Some(rect) => rect, .None => { assert false; return } }
+        assert close.w > 0.0 && close.h > 0.0
+        assert close.x >= dialog.x - 0.5 && close.x + close.w <= dialog.x + dialog.w + 0.5
+        let title = match w.rect_of(id_title()) { .Some(rect) => rect, .None => { assert false; return } }
+        assert title.w > 0.0 && title.h > 0.0
+        assert title.x >= dialog.x - 0.5 && title.x + title.w <= dialog.x + dialog.w + 0.5
+        for id in [id_dialog(), id_status(), id_original(), id_candidate(), id_models(), id_run(), id_close()] {
+            if w.rect_of(id) is .Some(rect) {
+                assert rect.w > 0.0 && rect.h > 0.0
+                assert rect.x >= -0.5 && rect.x + rect.w <= size.0 + 0.5
+            } else {
+                assert false
+            }
+        }
+    }
+}
+
+test "adopt scene shows result branches actions and preserved candidate" {
+    let state = anvil.compare.adopt_scene()
+    assert state.open
+    assert state.phase == anvil.compare.ComparePhase.Completed
+    assert state.outcome == anvil.compare.CompareOutcome.Restored
+    assert anvil.compare.status_text(state) == "Candidate Completed. Original branch active; candidate branch preserved."
+    assert anvil.compare.keep_blocked_reason(state) == .Some("Original branch is already active".clone())
+    assert anvil.compare.adopt_blocked_reason(state) is .None
+    assert anvil.compare.candidate_model(state) == .Some(RESOLVED_MODEL.clone())
+    assert anvil.compare.candidate_escalation(state) == .Some(CANDIDATE_MODEL.clone())
+    if anvil.compare.candidate_usage(state) is .Some(usage) {
+        assert anvil.compare.usage_label(usage) == "Tokens: 1,234 in \u{2022} 567 out \u{2022} 89 reasoning"
+    } else {
+        assert false
+    }
+    if anvil.compare.saved_candidate(state) is .Some(candidate) {
+        assert candidate.status == .Completed
+        assert candidate.model_id == RESOLVED_MODEL
+    } else {
+        assert false
+    }
+    let w = render_harness(state, 1024.0, 720.0, false)
+    assert has_rect(w, id_result())
+    assert has_rect(w, id_keep())
+    assert has_rect(w, id_adopt())
+    assert !has_rect(w, id_retry())
+    let unavailable = id_result().child(anvil.compare.COMPARE_ADOPT_UNAVAILABLE_KEY)
+    assert !has_rect(w, unavailable)
+    let branch_state = id_result().child(anvil.compare.COMPARE_BRANCH_STATE_KEY)
+    assert has_rect(w, branch_state)
+    if w.rect_of(id_dialog()) is .Some(dialog) {
+        for id in [id_result(), id_keep(), id_adopt(), id_original(), id_candidate()] {
+            if w.rect_of(id) is .Some(rect) {
+                assert rect.w > 0.0 && rect.h > 0.0
+                assert rect.x >= dialog.x - 0.5 && rect.x + rect.w <= dialog.x + dialog.w + 0.5
+            } else {
+                assert false
+            }
+        }
+    } else {
+        assert false
+    }
+    let dark = render_harness(anvil.compare.adopt_scene(), 1024.0, 720.0, true)
+    assert dark.node_count() == w.node_count()
+    assert has_rect(dark, id_result())
+}
+
+test "attachment-blocked comparison renders notice and disabled run, failed candidate renders retry restore" {
+    let base = root_fixture()
+    let turns = Vec.new<anvil.contracts.TurnRecord>()
+    for turn in base.turns.clone() {
+        let updated = turn.clone()
+        if updated.id == ROOT_TURN {
+            updated.attachments = [attachment("att-compare-1", ROOT_TURN, "notes.md")]
+        }
+        turns.push(updated)
+    }
+    let snapshot = anvil.contracts.ThreadSnapshot {
+        thread: base.thread.clone()
+        turns: turns
+        active_path_turn_ids: base.active_path_turn_ids.clone()
+    }
+    let s = anvil.compare.initial()
+    anvil.compare.seed(mut s, snapshot, catalog())
+    assert anvil.compare.open(mut s, THREAD, ROOT_TURN, .None)
+    let w = render_harness(s, 1024.0, 720.0, false)
+    let notice = id_content().child(anvil.compare.COMPARE_ATTACHMENTS_NOTICE_KEY)
+    assert has_rect(w, notice)
+    assert has_rect(w, id_run())
+    assert has_rect(w, id_original())
+    if w.rect_of(notice) is .Some(rect) {
+        assert rect.w > 0.0 && rect.h > 0.0
+    } else {
+        assert false
+    }
+
+    let restored = anvil.compare.initial()
+    anvil.compare.seed(mut restored, adopt_fixture(), catalog())
+    assert anvil.compare.open(mut restored, THREAD, ROOT_TURN, .None)
+    let snapshot_cmd = drive_candidate_to_closed(mut restored, THREAD, CANDIDATE_TURN, .Completed)
+    let restore_effects = anvil.compare.receive(mut restored, snapshot_msg(snapshot_cmd, adopt_candidate_fixture(.Completed, true)), frame())
+    let restore_cmds = dispatched(restore_effects)
+    assert restore_cmds.len() == 1u64
+    let failure = anvil.contracts.Fault { kind: .Runtime, message: "restore failed for test".clone() }
+    let _ = anvil.compare.receive(mut restored, failed_msg(restore_cmds[0].clone(), failure), frame())
+    assert restored.outcome == .RestoreFailed
+    let w2 = render_harness(restored, 1024.0, 720.0, false)
+    assert has_rect(w2, id_retry())
+    assert has_rect(w2, id_result())
+    let error_id = id_content().child(anvil.compare.COMPARE_ERROR_KEY)
+    assert has_rect(w2, error_id)
+}

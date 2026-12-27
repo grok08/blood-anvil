@@ -1,0 +1,874 @@
+﻿namespace anvil.tests.compare
+
+test "root candidate sends explicit null root, read-only memory and keeps original visible while streaming" {
+    let s = open_root()
+    assert s.open
+    assert s.original_turn_id == .Some(ROOT_TURN.clone())
+    assert s.prior_active_leaf == .Some(ROOT_TURN.clone())
+    assert s.model_id == .Some(CANDIDATE_MODEL.clone())
+    let (start_cmd, run_effects) = begin_root_candidate(mut s)
+    assert dispatched(run_effects).len() == 1u64
+    match start_cmd.op {
+        .Start(request) => {
+            assert request.input == "Root prompt question about SQLite WAL mode."
+            match request.parent_turn_id {
+                .Root => {}
+                _ => assert false
+            }
+            if request.model_id is .Some(.Provider(model)) {
+                assert model == CANDIDATE_MODEL
+            } else {
+                assert false
+            }
+            assert request.read_only_memory == .Some(true)
+            assert request.flags is .None
+            assert request.attachment_ids is .None
+            if request.client_message_id is .Some(id) {
+                assert id.starts_with("desktop-compare-")
+            } else {
+                assert false
+            }
+        }
+        _ => assert false
+    }
+    assert s.phase == .Streaming
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let started = ev_started(THREAD, "turn-compare-candidate-root", client_id, .Some(CANDIDATE_MODEL.clone()), .None)
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 1u64, started), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_item_started(THREAD, "turn-compare-candidate-root", "itm-root-candidate")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 3u64, ev_delta(THREAD, "turn-compare-candidate-root", "itm-root-candidate", "Candidate partial root answer.")), frame())
+    assert s.candidate_turn_id == .Some("turn-compare-candidate-root".clone())
+    assert s.live.items.len() == 1u64
+    assert s.live.items[0].text == "Candidate partial root answer."
+    assert anvil.compare.status_text(s) == "Candidate Streaming (streaming)."
+    assert anvil.compare.candidate_status_text(s) == "Candidate streaming\u{2026}"
+    assert anvil.compare.candidate_model(s) == .Some(CANDIDATE_MODEL.clone())
+    assert anvil.compare.candidate_usage(s) is .None
+    // The captured saved original stays visible with its model and usage while streaming.
+    if s.original is .Some(original) {
+        assert original.model_id == ORIGINAL_MODEL
+        let answer = match original.items.get_view(1) { .Some(item) => item.content.text.clone(), .None => "".clone() }
+        assert answer == "Root answer stays visible while the candidate streams."
+        if original.usage is .Some(usage) {
+            assert anvil.compare.usage_label(usage) == "Tokens: 600 in \u{2022} 120 out"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Replace discards buffered text for the item instead of appending.
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 4u64, ev_replace(THREAD, "turn-compare-candidate-root", "itm-root-candidate", "Replaced candidate text.")), frame())
+    assert s.live.items[0].text == "Replaced candidate text."
+    // A duplicate Run while streaming must not dispatch another request.
+    let duplicate = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    assert dispatched(duplicate).len() == 0u64
+    assert anvil.compare.run_active(s)
+    if anvil.compare.run_blocked_reason(s) is .Some(reason) {
+        assert reason.contains("Wait for the current comparison candidate")
+    } else {
+        assert false
+    }
+}
+
+test "nested candidate payload uses original parent and prompt with read-only memory" {
+    let s = anvil.compare.initial()
+    let opened = anvil.compare.open_with_snapshot(mut s, nested_fixture(), catalog(), NESTED_THREAD, NESTED_ORIGINAL, .None)
+    assert opened
+    let effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    let cmds = dispatched(effects)
+    assert cmds.len() == 1u64
+    assert cmds[0].key.operation == "start"
+    assert cmds[0].key.entity == NESTED_THREAD
+    match cmds[0].op {
+        .Start(request) => {
+            assert request.input == "Nested prompt asks about Windows WAL behavior."
+            match request.parent_turn_id {
+                .Turn(parent) => assert parent == NESTED_ROOT
+                _ => assert false
+            }
+            if request.model_id is .Some(.Provider(model)) {
+                assert model == CANDIDATE_MODEL
+            } else {
+                assert false
+            }
+            assert request.read_only_memory == .Some(true)
+            assert request.flags is .None
+            assert request.attachment_ids is .None
+            if request.client_message_id is .Some(id) {
+                assert id.starts_with("desktop-compare-")
+            } else {
+                assert false
+            }
+        }
+        _ => assert false
+    }
+    assert s.phase == .Starting
+}
+
+test "lazy open activation loads snapshot and catalog before presenting the view" {
+    let s = anvil.compare.initial()
+    let value = anvil.compare.open_value(THREAD, ROOT_TURN)
+    let effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_OPEN, value: value }, frame())
+    let cmds = dispatched(effects)
+    assert cmds.len() == 2u64
+    assert s.pending_open_thread == .Some(THREAD.clone())
+    assert !s.open
+    let snapshot_cmd = if cmds[0].key.operation == "snapshot" { cmds[0].clone() } else { cmds[1].clone() }
+    let models_cmd = if cmds[0].key.operation == "models" { cmds[0].clone() } else { cmds[1].clone() }
+    let after_snapshot = anvil.compare.receive(mut s, snapshot_msg(snapshot_cmd, root_fixture()), frame())
+    assert dispatched(after_snapshot).len() == 0u64
+    assert !s.open
+    let models_reply = anvil.contracts.BackendMsg { key: models_cmd.key.clone(), owner: .Compare, reply: .Models(catalog()) }
+    let after_models = anvil.compare.receive(mut s, models_reply, frame())
+    assert dispatched(after_models).len() == 0u64
+    assert s.open
+    assert s.thread_id == .Some(THREAD.clone())
+    assert s.original_turn_id == .Some(ROOT_TURN.clone())
+    assert s.model_id == .Some(CANDIDATE_MODEL.clone())
+    assert s.prior_active_leaf == .Some(ROOT_TURN.clone())
+    assert s.selected_thread == .Some(THREAD.clone())
+    // Malformed open values and non-compare owners are ignored.
+    let s2 = anvil.compare.initial()
+    let malformed = anvil.compare.update(mut s2, .Activate { owner: .Compare, control: anvil.compare.CONTROL_OPEN, value: "not-an-open-value".clone() }, frame())
+    assert dispatched(malformed).len() == 0u64
+    assert !s2.open
+    let foreign = anvil.compare.update(mut s2, .Activate { owner: .Shell, control: anvil.compare.CONTROL_OPEN, value: anvil.compare.open_value(THREAD, ROOT_TURN) }, frame())
+    assert dispatched(foreign).len() == 0u64
+    assert !s2.open
+}
+
+test "nested candidate uses original parent, routes approval and shows resolved model and usage" {
+    let s = anvil.compare.initial()
+    let opened = anvil.compare.open_with_snapshot(mut s, nested_fixture(), catalog(), NESTED_THREAD, NESTED_ORIGINAL, .Some("nested-trigger".clone()))
+    assert opened
+    assert s.prior_active_leaf == .Some(NESTED_ORIGINAL.clone())
+    let snapshot_cmd = drive_candidate_to_closed(mut s, NESTED_THREAD, CANDIDATE_TURN, .Completed)
+    match snapshot_cmd.op {
+        .Snapshot => {}
+        _ => assert false
+    }
+    assert s.phase == .Completed
+    assert s.outcome == .AwaitingSnapshot
+    assert anvil.compare.status_text(s) == "Candidate Completed. Waiting for the saved conversation to refresh\u{2026}"
+    // Saved snapshot still moves the active leaf to the candidate.
+    let saved = snapshot_with_candidate(nested_fixture(), .Completed, true)
+    let restore_effects = anvil.compare.receive(mut s, snapshot_msg(snapshot_cmd.clone(), saved), frame())
+    let restore_cmds = dispatched(restore_effects)
+    assert restore_cmds.len() == 1u64
+    assert s.outcome == .Restoring
+    assert anvil.compare.operation_pending(s)
+    match restore_cmds[0].op {
+        .Revert(request) => {
+            match request.to_turn_id {
+                .Some(id) => assert id == NESTED_ORIGINAL
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert anvil.compare.candidate_model(s) == .Some(RESOLVED_MODEL.clone())
+    assert anvil.compare.candidate_escalation(s) == .Some(CANDIDATE_MODEL.clone())
+    if anvil.compare.candidate_usage(s) is .Some(usage) {
+        assert anvil.compare.usage_label(usage) == "Tokens: 1,234 in \u{2022} 567 out \u{2022} 89 reasoning"
+    } else {
+        assert false
+    }
+    assert anvil.compare.candidate_status_text(s) == "Candidate Completed."
+    if anvil.compare.saved_candidate(s) is .Some(candidate) {
+        assert candidate.status == .Completed
+        assert candidate.model_id == CANDIDATE_MODEL
+    } else {
+        assert false
+    }
+    assert anvil.compare.run_blocked_reason(s) is .Some(reason0) && reason0 == "Close the comparison before running another candidate"
+    let restored = snapshot_with_candidate(nested_fixture(), .Completed, false)
+    let _ = anvil.compare.receive(mut s, snapshot_msg(restore_cmds[0].clone(), restored), frame())
+    assert s.outcome == .Restored
+    assert s.error is .None
+    assert anvil.compare.status_text(s) == "Candidate Completed. Original branch active; candidate branch preserved."
+    assert anvil.compare.keep_blocked_reason(s) == .Some("Original branch is already active".clone())
+    assert anvil.compare.adopt_blocked_reason(s) is .None
+}
+
+test "nested approval control dispatches one decision and resolves on flag reply" {
+    let s = anvil.compare.initial()
+    let _ = anvil.compare.open_with_snapshot(mut s, nested_fixture(), catalog(), NESTED_THREAD, NESTED_ORIGINAL, .None)
+    let (start_cmd, _) = begin_root_candidate(mut s)
+    // Replace the candidate streamed text with a direct nested stream using the open thread.
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_started(NESTED_THREAD, CANDIDATE_TURN, client_id, .Some(RESOLVED_MODEL.clone()), .Some(CANDIDATE_MODEL.clone()))), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 3u64, ev_item_started(NESTED_THREAD, CANDIDATE_TURN, "itm-candidate-answer")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 4u64, ev_delta(NESTED_THREAD, CANDIDATE_TURN, "itm-candidate-answer", "Candidate answer draft.")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 5u64, ev_approval_required(NESTED_THREAD, CANDIDATE_TURN, "itm-candidate-tool", APPROVAL_ID)), frame())
+    assert s.approvals.len() == 1u64
+    assert s.approvals[0].approval_id == APPROVAL_ID
+    assert s.approvals[0].tool_name == "write_file"
+    let effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_APPROVAL_APPROVE, value: APPROVAL_ID.clone() }, frame())
+    let cmds = dispatched(effects)
+    assert cmds.len() == 1u64
+    match cmds[0].op {
+        .Approve(request) => {
+            match request.decision {
+                .Approve => {}
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert cmds[0].key.entity == APPROVAL_ID
+    assert cmds[0].key.scope.thread_id == .Some(NESTED_THREAD.clone())
+    assert s.approvals[0].decision_pending
+    let duplicate = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_APPROVAL_DENY, value: APPROVAL_ID.clone() }, frame())
+    assert dispatched(duplicate).len() == 0u64
+    let _ = anvil.compare.receive(mut s, flag_msg(cmds[0].clone(), true), frame())
+    assert s.approvals.len() == 0u64
+    assert s.approval_key is .None
+}
+
+test "conflict 409 surfaces visible error, resets busy state and allows retry with verify flag" {
+    let s = open_root()
+    let run_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    let start_cmds = dispatched(run_effects)
+    assert start_cmds.len() == 1u64
+    let start_cmd = start_cmds[0].clone()
+    assert s.phase == .Starting
+    let first_client = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let failed = anvil.compare.receive(mut s, failed_msg(start_cmd, http_fault(409u16, "conflict")), frame())
+    assert failed.len() == 0u64
+    assert s.phase == .Idle
+    assert s.outcome == .None
+    assert s.start_key is .None
+    assert s.request_id is .None
+    assert !s.live.active
+    if s.error is .Some(message) {
+        assert message.contains("409")
+        assert message.contains("conflict")
+    } else {
+        assert false
+    }
+    assert anvil.compare.run_blocked_reason(s) is .None
+    let toggled = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_VERIFY, value: "" }, frame())
+    assert dispatched(toggled).len() == 0u64
+    assert s.verify
+    let retry_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    let retry_cmds = dispatched(retry_effects)
+    assert retry_cmds.len() == 1u64
+    assert s.phase == .Starting
+    match retry_cmds[0].op {
+        .Start(request) => {
+            assert request.read_only_memory == .Some(true)
+            if request.flags is .Some(flags) {
+                assert flags.selective_verify == .Some(true)
+                assert flags.intent_router == .None
+            } else {
+                assert false
+            }
+            if request.client_message_id is .Some(id) {
+                assert id != first_client
+            } else {
+                assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "attachment prompt blocks candidate with clear notice reason and no request" {
+    let base = root_fixture()
+    let turns = Vec.new<anvil.contracts.TurnRecord>()
+    for turn in base.turns.clone() {
+        let updated = turn.clone()
+        if updated.id == ROOT_TURN {
+            updated.attachments = [attachment("att-compare-1", ROOT_TURN, "notes.md")]
+        }
+        turns.push(updated)
+    }
+    let snapshot = anvil.contracts.ThreadSnapshot {
+        thread: base.thread.clone()
+        turns: turns
+        active_path_turn_ids: base.active_path_turn_ids.clone()
+    }
+    let s = anvil.compare.initial()
+    anvil.compare.seed(mut s, snapshot, catalog())
+    assert anvil.compare.open(mut s, THREAD, ROOT_TURN, .None)
+    if anvil.compare.run_blocked_reason(s) is .Some(reason) {
+        assert reason.contains("Attachments linked to the original prompt")
+    } else {
+        assert false
+    }
+    let effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    assert dispatched(effects).len() == 0u64
+    assert s.phase == .Idle
+    assert !anvil.compare.run_active(s)
+    if s.original is .Some(original) {
+        assert original.attachments.len() == 1u64
+        assert original.attachments[0].filename == "notes.md"
+    } else {
+        assert false
+    }
+}
+
+test "invalid concurrent runs, busy thread, missing models and invalid opens are rejected" {
+    let s = anvil.compare.initial()
+    anvil.compare.seed(mut s, root_fixture(), catalog())
+    let _ = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_SET_BUSY, value: "1".clone() }, frame())
+    assert s.thread_busy
+    if anvil.compare.open_blocked_reason(s, THREAD, ROOT_TURN) is .Some(reason) {
+        assert reason.contains("Wait for the active turn")
+    } else {
+        assert false
+    }
+    assert !anvil.compare.open(mut s, THREAD, ROOT_TURN, .None)
+    let _ = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_SET_BUSY, value: "0".clone() }, frame())
+    assert anvil.compare.open(mut s, THREAD, ROOT_TURN, .None)
+    // Missing original turn and non-completed original are rejected.
+    assert !anvil.compare.open_with_snapshot(mut s, root_fixture(), catalog(), THREAD, "turn-missing", .None)
+    let base = root_fixture()
+    let turns = Vec.new<anvil.contracts.TurnRecord>()
+    for turn in base.turns.clone() {
+        let copy = turn.clone()
+        copy.status = .Interrupted
+        turns.push(copy)
+    }
+    let interrupted = anvil.contracts.ThreadSnapshot {
+        thread: base.thread.clone()
+        turns: turns
+        active_path_turn_ids: base.active_path_turn_ids.clone()
+    }
+    let s2 = anvil.compare.initial()
+    assert !anvil.compare.open_with_snapshot(mut s2, interrupted, catalog(), THREAD, ROOT_TURN, .None)
+
+    // Empty catalog blocks Run until a valid non-original model is selected.
+    let s3 = anvil.compare.initial()
+    anvil.compare.seed(mut s3, root_fixture(), empty_catalog())
+    assert anvil.compare.open(mut s3, THREAD, ROOT_TURN, .None)
+    assert s3.model_id is .None
+    assert anvil.compare.run_blocked_reason(s3) == .Some("Select a candidate model first".clone())
+    assert !anvil.compare.select_model(mut s3, ORIGINAL_MODEL)
+    assert !anvil.compare.select_model(mut s3, "model/not-in-catalog")
+    assert s3.model_id is .None
+    let run_effects = anvil.compare.update(mut s3, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    assert dispatched(run_effects).len() == 0u64
+}
+
+test "closing during stream sends one targeted interrupt cancels stream and ignores late packets" {
+    let s = open_root()
+    let (start_cmd, _) = begin_root_candidate(mut s)
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 1u64, ev_started(THREAD, "turn-compare-close", client_id, .Some(CANDIDATE_MODEL.clone()), .None)), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_item_started(THREAD, "turn-compare-close", "itm-close")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 3u64, ev_delta(THREAD, "turn-compare-close", "itm-close", "Candidate streaming before close.")), frame())
+    assert s.candidate_turn_id == .Some("turn-compare-close".clone())
+    let effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_CLOSE, value: "" }, frame())
+    let cmds = dispatched(effects.clone())
+    assert cmds.len() == 1u64
+    assert cmds[0].key.operation == "interrupt"
+    match cmds[0].op {
+        .Interrupt(request) => {
+            assert request.turn_id == .Some("turn-compare-close".clone())
+            assert request.turn_id != .Some(ROOT_TURN.clone())
+        }
+        _ => assert false
+    }
+    assert cancels(effects.clone()).len() == 1u64
+    let focus = focuses(effects)
+    assert focus.len() == 1u64
+    assert focus[0] == "compare-trigger"
+    assert !s.open
+    assert s.start_key is .None
+    assert s.candidate_turn_id is .None
+    // Late packets and late close use the retired request identity and are ignored.
+    let late_packet = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 9u64, ev_delta(THREAD, "turn-compare-close", "itm-close", "Late stale text.")), frame())
+    assert late_packet.len() == 0u64
+    let late_close = anvil.compare.receive(mut s, closed_msg(start_cmd, 9u64, .None), frame())
+    assert late_close.len() == 0u64
+    assert !s.open
+    assert !s.live.active
+
+    // Closing before the candidate turn id is bound sends no untargeted interrupt.
+    let s2 = open_root()
+    let (start_cmd2, _) = begin_root_candidate(mut s2)
+    let effects2 = anvil.compare.update(mut s2, .Activate { owner: .Compare, control: anvil.compare.CONTROL_CLOSE, value: "" }, frame())
+    assert dispatched(effects2.clone()).len() == 0u64
+    assert cancels(effects2).len() == 1u64
+    assert !s2.open
+    let _ = start_cmd2
+}
+
+test "thread switch dismisses comparison and ignores late packets" {
+    let s = open_root()
+    let (start_cmd, _) = begin_root_candidate(mut s)
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 1u64, ev_started(THREAD, "turn-compare-switch", client_id, .Some(CANDIDATE_MODEL.clone()), .None)), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_delta(THREAD, "turn-compare-switch", "itm-switch", "Candidate streaming before switch.")), frame())
+    assert s.open
+    let effects = anvil.compare.update(mut s, .SelectThread(OTHER_THREAD.clone()), frame())
+    let cmds = dispatched(effects.clone())
+    assert cmds.len() == 1u64
+    assert cmds[0].key.operation == "interrupt"
+    assert cancels(effects).len() == 1u64
+    assert !s.open
+    assert s.selected_thread == .Some(OTHER_THREAD.clone())
+    assert s.candidate_turn_id is .None
+    let late = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 11u64, ev_delta(THREAD, "turn-compare-switch", "itm-switch", "Late stale after switch.")), frame())
+    assert late.len() == 0u64
+    let late_close = anvil.compare.receive(mut s, closed_msg(start_cmd, 12u64, .None), frame())
+    assert late_close.len() == 0u64
+    assert !s.open
+}
+
+test "stream events keep reasoning separate, apply replacements, track tools and remove resolved approvals" {
+    let s = open_root()
+    let (start_cmd, _) = begin_root_candidate(mut s)
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_started(THREAD, CANDIDATE_TURN, client_id, .Some(RESOLVED_MODEL.clone()), .Some(CANDIDATE_MODEL.clone()))), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 3u64, ev_item_started(THREAD, CANDIDATE_TURN, "a-1")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 4u64, ev_delta(THREAD, CANDIDATE_TURN, "a-1", "Hello ")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 5u64, ev_delta(THREAD, CANDIDATE_TURN, "a-1", "world")), frame())
+    assert s.live.items[0].text == "Hello world"
+    let reasoning = anvil.contracts.TurnEvent.ReasoningSummaryDelta {
+        thread_id: THREAD.clone()
+        turn_id: CANDIDATE_TURN.clone()
+        item_id: "r-1"
+        summary_index: 0u64
+        delta: "Thinking about indexing.".clone()
+    }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 6u64, reasoning), frame())
+    let tool = anvil.contracts.TurnEvent.ToolOutputDelta {
+        thread_id: THREAD.clone()
+        turn_id: CANDIDATE_TURN.clone()
+        item_id: "t-1"
+        delta: "tool output".clone()
+    }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 7u64, tool), frame())
+    let source = anvil.contracts.SourceRecord {
+        id: 1u32
+        url: "https://example.org".clone()
+        title: "Example".clone()
+        domain: "example.org".clone()
+        published_at: .None
+        snippet: "Snippet".clone()
+        extracted_chars: 20u32
+        kind: .Web
+    }
+    let sourced = anvil.contracts.TurnEvent.SourceRegistered {
+        thread_id: THREAD.clone()
+        turn_id: CANDIDATE_TURN.clone()
+        source: source
+    }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 8u64, sourced), frame())
+    let follow = anvil.contracts.TurnEvent.Followups {
+        thread_id: THREAD.clone()
+        turn_id: CANDIDATE_TURN.clone()
+        suggestions: ["Next question".clone()]
+    }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 9u64, follow), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 10u64, ev_approval_required(THREAD, CANDIDATE_TURN, "t-1", APPROVAL_ID)), frame())
+    assert s.approvals.len() == 1u64
+    let resolved = ev_approval_resolved(THREAD, CANDIDATE_TURN, "t-1", APPROVAL_ID, .Approve)
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 11u64, resolved), frame())
+    assert s.approvals.len() == 0u64
+    assert s.live.items.len() == 3u64
+    assert s.live.items[1].kind == .ReasoningSummary
+    assert s.live.items[1].text == "Thinking about indexing."
+    assert s.live.items[0].text == "Hello world"
+    assert s.live.sources.len() == 1u64
+    assert s.live.followups.len() == 1u64
+    // Event for another thread is ignored.
+    let foreign = ev_delta(OTHER_THREAD, CANDIDATE_TURN, "a-1", "Foreign text")
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 12u64, foreign), frame())
+    assert s.live.items[0].text == "Hello world"
+}
+
+test "keep original, adopt candidate and pending guards reconcile branches and settle" {
+    let s = anvil.compare.initial()
+    anvil.compare.seed(mut s, adopt_fixture(), catalog())
+    assert anvil.compare.open(mut s, THREAD, ROOT_TURN, .Some("trigger".clone()))
+    let snapshot_cmd = drive_candidate_to_closed(mut s, THREAD, CANDIDATE_TURN, .Completed)
+    let restore_effects = anvil.compare.receive(mut s, snapshot_msg(snapshot_cmd.clone(), adopt_candidate_fixture(.Completed, true)), frame())
+    let restore_cmds = dispatched(restore_effects)
+    assert restore_cmds.len() == 1u64
+    match restore_cmds[0].op {
+        .Revert(request) => {
+            match request.to_turn_id {
+                .Some(id) => assert id == ROOT_TURN
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert s.outcome == .Restoring
+    assert anvil.compare.operation_pending(s)
+    assert anvil.compare.status_text(s) == "Candidate Completed. Restoring the original branch\u{2026}"
+    assert anvil.compare.close_blocked_reason(s) == .Some("Wait for the comparison result to finish reconciling".clone())
+    // Conflicting actions and duplicate clicks are gated while restoring.
+    let keep_pending = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_KEEP_ORIGINAL, value: "" }, frame())
+    let adopt_pending = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_ADOPT_CANDIDATE, value: "" }, frame())
+    let retry_pending = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RETRY_RESTORE, value: "" }, frame())
+    let close_pending = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_CLOSE, value: "" }, frame())
+    let run_pending = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    assert dispatched(keep_pending).len() == 0u64
+    assert dispatched(adopt_pending).len() == 0u64
+    assert dispatched(retry_pending).len() == 0u64
+    assert dispatched(close_pending).len() == 0u64
+    assert dispatched(run_pending).len() == 0u64
+    assert s.open
+    if anvil.compare.branch_switch_blocked_reason(s, THREAD) is .Some(reason) {
+        assert reason == "Wait for the comparison result to reconcile before switching branches"
+    } else {
+        assert false
+    }
+
+    // Restore settles; both branches remain in the saved snapshot.
+    let _ = anvil.compare.receive(mut s, snapshot_msg(restore_cmds[0].clone(), adopt_candidate_fixture(.Completed, false)), frame())
+    assert s.outcome == .Restored
+    assert s.error is .None
+    assert !anvil.compare.operation_pending(s)
+    assert anvil.compare.status_text(s) == "Candidate Completed. Original branch active; candidate branch preserved."
+    assert anvil.compare.keep_blocked_reason(s) == .Some("Original branch is already active".clone())
+    assert anvil.compare.adopt_blocked_reason(s) is .None
+    assert anvil.compare.branch_switch_blocked_reason(s, THREAD) is .None
+    if s.snapshot is .Some(snap) {
+        assert snap.thread.active_leaf_turn_id == .Some(ROOT_TURN.clone())
+        assert snap.turns.len() == 2u64
+    } else {
+        assert false
+    }
+    let keep_again = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_KEEP_ORIGINAL, value: "" }, frame())
+    assert dispatched(keep_again).len() == 0u64
+
+    // Adopt dispatches one revert targeting the candidate turn.
+    let adopt_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_ADOPT_CANDIDATE, value: "" }, frame())
+    let adopt_cmds = dispatched(adopt_effects)
+    assert adopt_cmds.len() == 1u64
+    match adopt_cmds[0].op {
+        .Revert(request) => {
+            match request.to_turn_id {
+                .Some(id) => assert id == CANDIDATE_TURN
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert s.outcome == .Adopting
+    assert anvil.compare.status_text(s) == "Candidate Completed. Adopting the candidate branch\u{2026}"
+    let dup_adopt = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_ADOPT_CANDIDATE, value: "" }, frame())
+    assert dispatched(dup_adopt).len() == 0u64
+    let _ = anvil.compare.receive(mut s, snapshot_msg(adopt_cmds[0].clone(), adopt_candidate_fixture(.Completed, true)), frame())
+    assert s.outcome == .Adopted
+    assert s.error is .None
+    assert anvil.compare.status_text(s) == "Candidate Completed. Candidate branch active; original branch preserved."
+    assert anvil.compare.adopt_blocked_reason(s) == .Some("Candidate branch is already active".clone())
+    assert anvil.compare.keep_blocked_reason(s) is .None
+    // Explicit Keep original after adoption reverts to the preserved original branch.
+    let keep_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_KEEP_ORIGINAL, value: "" }, frame())
+    let keep_cmds = dispatched(keep_effects)
+    assert keep_cmds.len() == 1u64
+    match keep_cmds[0].op {
+        .Revert(request) => {
+            match request.to_turn_id {
+                .Some(id) => assert id == ROOT_TURN
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    let _ = anvil.compare.receive(mut s, snapshot_msg(keep_cmds[0].clone(), adopt_candidate_fixture(.Completed, false)), frame())
+    assert s.outcome == .Restored
+    assert s.error is .None
+    if s.snapshot is .Some(snap) {
+        assert snap.turns.len() == 2u64
+        assert snap.thread.active_leaf_turn_id == .Some(ROOT_TURN.clone())
+    } else {
+        assert false
+    }
+}
+
+test "failed restore surfaces error, gates adopt and retry restores while preserving branches" {
+    let s = anvil.compare.initial()
+    anvil.compare.seed(mut s, adopt_fixture(), catalog())
+    assert anvil.compare.open(mut s, THREAD, ROOT_TURN, .None)
+    let snapshot_cmd = drive_candidate_to_closed(mut s, THREAD, CANDIDATE_TURN, .Completed)
+    let restore_effects = anvil.compare.receive(mut s, snapshot_msg(snapshot_cmd, adopt_candidate_fixture(.Completed, true)), frame())
+    let restore_cmds = dispatched(restore_effects)
+    assert restore_cmds.len() == 1u64
+    let failure = anvil.contracts.Fault { kind: .Runtime, message: "restore failed for test".clone() }
+    let _ = anvil.compare.receive(mut s, failed_msg(restore_cmds[0].clone(), failure), frame())
+    assert s.outcome == .RestoreFailed
+    if s.error is .Some(message) {
+        assert message.contains("Could not restore the original branch")
+        assert message.contains("restore failed for test")
+        assert message.contains("retry")
+    } else {
+        assert false
+    }
+    assert anvil.compare.adopt_blocked_reason(s) == .Some("Retry restoring the original branch before adopting the candidate".clone())
+    assert anvil.compare.keep_blocked_reason(s) is .None
+    assert anvil.compare.status_text(s) == "Candidate Completed. Original branch restore failed; retry restore."
+    if s.snapshot is .Some(snap) {
+        assert snap.turns.len() == 2u64
+        assert snap.thread.active_leaf_turn_id == .Some(CANDIDATE_TURN.clone())
+    } else {
+        assert false
+    }
+    let adopt_blocked = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_ADOPT_CANDIDATE, value: "" }, frame())
+    assert dispatched(adopt_blocked).len() == 0u64
+    let retry_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RETRY_RESTORE, value: "" }, frame())
+    let retry_cmds = dispatched(retry_effects)
+    assert retry_cmds.len() == 1u64
+    match retry_cmds[0].op {
+        .Revert(request) => {
+            match request.to_turn_id {
+                .Some(id) => assert id == ROOT_TURN
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert s.outcome == .Restoring
+    let _ = anvil.compare.receive(mut s, snapshot_msg(retry_cmds[0].clone(), adopt_candidate_fixture(.Completed, false)), frame())
+    assert s.outcome == .Restored
+    assert s.error is .None
+    assert anvil.compare.adopt_blocked_reason(s) is .None
+    assert anvil.compare.status_text(s) == "Candidate Completed. Original branch active; candidate branch preserved."
+    if s.snapshot is .Some(snap) {
+        assert snap.thread.active_leaf_turn_id == .Some(ROOT_TURN.clone())
+        assert snap.turns.len() == 2u64
+    } else {
+        assert false
+    }
+}
+
+test "interrupted candidate cannot be adopted and keep original works" {
+    let s = anvil.compare.initial()
+    anvil.compare.seed(mut s, adopt_fixture(), catalog())
+    assert anvil.compare.open(mut s, THREAD, ROOT_TURN, .None)
+    let snapshot_cmd = drive_candidate_to_closed(mut s, THREAD, CANDIDATE_TURN, .Interrupted)
+    let restore_effects = anvil.compare.receive(mut s, snapshot_msg(snapshot_cmd, adopt_candidate_fixture(.Interrupted, true)), frame())
+    let restore_cmds = dispatched(restore_effects)
+    assert restore_cmds.len() == 1u64
+    let failure = anvil.contracts.Fault { kind: .Runtime, message: "restore blocked for interrupted candidate".clone() }
+    let _ = anvil.compare.receive(mut s, failed_msg(restore_cmds[0].clone(), failure), frame())
+    assert s.phase == .Failed
+    assert s.outcome == .RestoreFailed
+    if anvil.compare.adopt_blocked_reason(s) is .Some(reason) {
+        assert reason.contains("Only a completed candidate can be adopted")
+    } else {
+        assert false
+    }
+    assert anvil.compare.keep_blocked_reason(s) is .None
+    let adopt_blocked = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_ADOPT_CANDIDATE, value: "" }, frame())
+    assert dispatched(adopt_blocked).len() == 0u64
+    let keep_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_KEEP_ORIGINAL, value: "" }, frame())
+    let keep_cmds = dispatched(keep_effects)
+    assert keep_cmds.len() == 1u64
+    let _ = anvil.compare.receive(mut s, snapshot_msg(keep_cmds[0].clone(), adopt_candidate_fixture(.Interrupted, false)), frame())
+    assert s.outcome == .Restored
+    assert s.phase == .Failed
+    assert s.error is .None
+    assert anvil.compare.status_text(s) == "Candidate Interrupted. Original branch active; candidate branch preserved."
+    if anvil.compare.adopt_blocked_reason(s) is .Some(reason2) {
+        assert reason2.contains("Only a completed candidate can be adopted")
+    } else {
+        assert false
+    }
+    assert anvil.compare.keep_blocked_reason(s) == .Some("Original branch is already active".clone())
+    if s.snapshot is .Some(snap) {
+        assert snap.thread.active_leaf_turn_id == .Some(ROOT_TURN.clone())
+        let found_interrupted = false
+        for turn in snap.turns {
+            if turn.id == CANDIDATE_TURN && turn.status == .Interrupted { found_interrupted = true }
+        }
+        assert found_interrupted
+    } else {
+        assert false
+    }
+}
+
+test "thread switch during pending restore ignores stale revert reply" {
+    let s = anvil.compare.initial()
+    anvil.compare.seed(mut s, adopt_fixture(), catalog())
+    assert anvil.compare.open(mut s, THREAD, ROOT_TURN, .None)
+    let snapshot_cmd = drive_candidate_to_closed(mut s, THREAD, CANDIDATE_TURN, .Completed)
+    let restore_effects = anvil.compare.receive(mut s, snapshot_msg(snapshot_cmd, adopt_candidate_fixture(.Completed, true)), frame())
+    let restore_cmds = dispatched(restore_effects)
+    assert restore_cmds.len() == 1u64
+    assert s.outcome == .Restoring
+    let old_session = s.session
+    let switch_effects = anvil.compare.update(mut s, .SelectThread(OTHER_THREAD.clone()), frame())
+    // Pending revert is cancelled; no interrupt because no live stream is active.
+    assert cancels(switch_effects).len() == 1u64
+    assert dispatched(switch_effects).len() == 0u64
+    assert !s.open
+    assert s.session != old_session
+    assert s.revert_key is .None
+    assert s.revert_request_id is .None
+    assert s.outcome == .None
+    assert s.candidate_turn_id is .None
+    let before: Option<anvil.contracts.ThreadSnapshot> = s.snapshot.clone()
+    let _ = anvil.compare.receive(mut s, snapshot_msg(restore_cmds[0].clone(), adopt_candidate_fixture(.Completed, false)), frame())
+    assert !s.open
+    assert s.outcome == .None
+    if s.snapshot is .Some(snap) {
+        if before is .Some(prev) {
+            assert snap.thread.id == prev.thread.id
+        }
+    }
+    assert s.selected_thread == .Some(OTHER_THREAD.clone())
+}
+
+test "premature eof without persisted candidate settles restored and close stays usable" {
+    let s = open_root()
+    let run_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    let cmds = dispatched(run_effects)
+    let start_cmd = cmds[0].clone()
+    let _ = anvil.compare.receive(mut s, accepted_msg(start_cmd.clone(), 1u64), frame())
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_started(THREAD, CANDIDATE_TURN, client_id, .Some(CANDIDATE_MODEL.clone()), .None)), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 3u64, ev_item_started(THREAD, CANDIDATE_TURN, "itm-eof")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 4u64, ev_delta(THREAD, CANDIDATE_TURN, "itm-eof", "Partial candidate before premature EOF.")), frame())
+    let closed_effects = anvil.compare.receive(mut s, closed_msg(start_cmd, 5u64, .None), frame())
+    let closed_cmds = dispatched(closed_effects)
+    assert closed_cmds.len() == 1u64
+    assert s.phase == .Failed
+    assert s.outcome == .AwaitingSnapshot
+    assert s.live.stream_failed
+    // Refresh snapshot omits the candidate: settle without fabricating a revert.
+    let refresh_effects = anvil.compare.receive(mut s, snapshot_msg(closed_cmds[0].clone(), root_fixture()), frame())
+    assert dispatched(refresh_effects).len() == 0u64
+    assert s.phase == .Failed
+    assert s.outcome == .Restored
+    assert s.error is .None
+    assert !anvil.compare.operation_pending(s)
+    assert anvil.compare.close_blocked_reason(s) is .None
+    assert anvil.compare.adopt_blocked_reason(s) is .Some(reason) && reason.contains("Only a completed candidate can be adopted")
+    assert anvil.compare.keep_blocked_reason(s) == .Some("Original branch is already active".clone())
+    let close_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_CLOSE, value: "" }, frame())
+    assert focuses(close_effects).len() == 1u64
+    assert !s.open
+}
+
+test "premature eof with running snapshot does not auto revert running candidate" {
+    let s = open_root()
+    let run_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    let cmds = dispatched(run_effects)
+    let start_cmd = cmds[0].clone()
+    let _ = anvil.compare.receive(mut s, accepted_msg(start_cmd.clone(), 1u64), frame())
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_started(THREAD, CANDIDATE_TURN, client_id, .Some(CANDIDATE_MODEL.clone()), .None)), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 3u64, ev_item_started(THREAD, CANDIDATE_TURN, "itm-eof-running")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 4u64, ev_delta(THREAD, CANDIDATE_TURN, "itm-eof-running", "Partial candidate while server keeps running.")), frame())
+    let closed_effects = anvil.compare.receive(mut s, closed_msg(start_cmd, 5u64, .None), frame())
+    let closed_cmds = dispatched(closed_effects)
+    assert closed_cmds.len() == 1u64
+    let running_snapshot = snapshot_with_candidate(root_fixture(), .Running, true)
+    let refresh_effects = anvil.compare.receive(mut s, snapshot_msg(closed_cmds[0].clone(), running_snapshot), frame())
+    assert dispatched(refresh_effects).len() == 0u64
+    assert s.phase == .Failed
+    assert s.outcome == .RestoreFailed
+    assert s.revert_key is .None
+    assert s.revert_request_id is .None
+    if s.error is .Some(message) {
+        assert message.contains("still running")
+    } else {
+        assert false
+    }
+    assert anvil.compare.close_blocked_reason(s) is .None
+    assert anvil.compare.adopt_blocked_reason(s) is .Some(reason) && reason.contains("Only a completed candidate can be adopted")
+    let retry_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RETRY_RESTORE, value: "" }, frame())
+    let retry_cmds = dispatched(retry_effects)
+    assert retry_cmds.len() == 1u64
+    match retry_cmds[0].op {
+        .Revert(request) => {
+            match request.to_turn_id {
+                .Some(id) => assert id == ROOT_TURN
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "snapshot installed while streaming retires reader and settles comparison" {
+    let s = open_root()
+    let (start_cmd, _) = begin_root_candidate(mut s)
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_started(THREAD, CANDIDATE_TURN, client_id, .Some(RESOLVED_MODEL.clone()), .Some(CANDIDATE_MODEL.clone()))), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 3u64, ev_item_started(THREAD, CANDIDATE_TURN, "itm-candidate-answer")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 4u64, ev_delta(THREAD, CANDIDATE_TURN, "itm-candidate-answer", "Partial text.")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 5u64, ev_completed(THREAD, CANDIDATE_TURN, .Completed, .None, .None)), frame())
+    assert s.phase == .Streaming
+    let retired = anvil.compare.receive(mut s, snapshot_msg(start_cmd.clone(), snapshot_with_candidate(root_fixture(), .Completed, true)), frame())
+    assert cancels(retired.clone()).len() == 1u64
+    assert s.phase == .Completed
+    assert s.request_id is .None
+    assert s.outcome == .Restoring
+    assert !anvil.compare.run_active(s)
+    assert s.candidate_turn_id == .Some(CANDIDATE_TURN.clone())
+    assert anvil.compare.saved_candidate(s) is .Some(candidate) && candidate.id == CANDIDATE_TURN
+    // Late Closed for the retired reader is ignored.
+    let late = anvil.compare.receive(mut s, closed_msg(start_cmd, 9u64, .None), frame())
+    assert late.len() == 0u64
+    assert s.phase == .Completed
+    assert s.outcome == .Restoring
+}
+
+test "fixture script drives open run stream complete and reconcile" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/compare/steps.txt")?
+        let s = anvil.compare.initial()
+        anvil.compare.seed(mut s, root_fixture(), catalog())
+        let start_cmd: Option<anvil.contracts.Command> = .None
+        let snapshot_cmd: Option<anvil.contracts.Command> = .None
+        for line in raw.lines() {
+            let step = line.trim()
+            if step == "open root" {
+                assert anvil.compare.open(mut s, THREAD, ROOT_TURN, .Some("script-trigger".clone()))
+            } else if step == "run candidate" {
+                let effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+                let cmds = dispatched(effects)
+                assert cmds.len() == 1u64
+                start_cmd = .Some(cmds[0].clone())
+            } else if step == "accepted" {
+                if start_cmd is .Some(cmd) {
+                    let out = anvil.compare.receive(mut s, accepted_msg(cmd.clone(), 1u64), frame())
+                    assert out.len() == 0u64
+                }
+            } else if step == "delta first" {
+                if start_cmd is .Some(cmd) {
+                    let client = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+                    let _ = anvil.compare.receive(mut s, packet_msg(cmd.clone(), 2u64, ev_started(THREAD, CANDIDATE_TURN, client, .Some(CANDIDATE_MODEL.clone()), .None)), frame())
+                    let _ = anvil.compare.receive(mut s, packet_msg(cmd.clone(), 3u64, ev_item_started(THREAD, CANDIDATE_TURN, "itm-script")), frame())
+                    let _ = anvil.compare.receive(mut s, packet_msg(cmd.clone(), 4u64, ev_delta(THREAD, CANDIDATE_TURN, "itm-script", "first")), frame())
+                }
+            } else if step == "delta second" {
+                if start_cmd is .Some(cmd) {
+                    let _ = anvil.compare.receive(mut s, packet_msg(cmd.clone(), 5u64, ev_delta(THREAD, CANDIDATE_TURN, "itm-script", " second")), frame())
+                }
+            } else if step == "complete" {
+                if start_cmd is .Some(cmd) {
+                    let _ = anvil.compare.receive(mut s, packet_msg(cmd.clone(), 6u64, ev_completed(THREAD, CANDIDATE_TURN, .Completed, .None, .None)), frame())
+                }
+            } else if step == "close stream" {
+                if start_cmd is .Some(cmd) {
+                    let effects = anvil.compare.receive(mut s, closed_msg(cmd.clone(), 7u64, .None), frame())
+                    let cmds = dispatched(effects)
+                    assert cmds.len() == 1u64
+                    snapshot_cmd = .Some(cmds[0].clone())
+                }
+            }
+        }
+        assert s.live.items.len() == 1u64
+        assert s.live.items[0].text == "first second"
+        assert s.phase == .Completed
+        assert s.outcome == .AwaitingSnapshot
+        if snapshot_cmd is .Some(cmd) {
+            let effects = anvil.compare.receive(mut s, snapshot_msg(cmd.clone(), snapshot_with_candidate(root_fixture(), .Completed, false)), frame())
+            assert dispatched(effects).len() == 0u64
+            assert s.outcome == .Restored
+        } else {
+            assert false
+        }
+    }
+}

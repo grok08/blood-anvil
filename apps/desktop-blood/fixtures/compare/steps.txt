@@ -1,0 +1,8 @@
+compare fixture script
+open root
+run candidate
+accepted
+delta first
+delta second
+complete
+close stream

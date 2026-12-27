@@ -1,0 +1,465 @@
+﻿namespace anvil.tests.compare
+
+pub const THREAD: str = "thread-compare-root"
+pub const ROOT_TURN: str = "turn-compare-root"
+pub const NESTED_THREAD: str = "thread-compare-nested"
+pub const NESTED_ROOT: str = "turn-compare-nested-root"
+pub const NESTED_ORIGINAL: str = "turn-compare-nested-original"
+pub const NESTED_THREAD_LABEL: str = "thread-compare-nested-label"
+pub const OTHER_THREAD: str = "thread-compare-other"
+pub const OTHER_TURN: str = "turn-compare-other-root"
+pub const ORIGINAL_MODEL: str = "opencode-go/deepseek-v4.1-flash"
+pub const CANDIDATE_MODEL: str = "opencode-go/glm-5"
+pub const RESOLVED_MODEL: str = "github-copilot/gpt-5.1"
+pub const CANDIDATE_TURN: str = "turn-compare-candidate"
+pub const APPROVAL_ID: str = "apr-compare-1"
+
+pub fn frame() -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "fixture", generation: 1u64 }
+        now_seconds: 0.0
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+pub fn frame_at(width: f32, height: f32, dark: bool) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "fixture", generation: 1u64 }
+        now_seconds: 0.0
+        width: width
+        height: height
+        dark: dark
+    }
+}
+
+pub fn profile(id: str, provider: str) -> anvil.contracts.ModelProfile {
+    anvil.contracts.ModelProfile {
+        id: id.clone()
+        provider: provider.clone()
+        tier: .Some(.Balanced)
+        context_window: 128000u64
+        effective_context_budget: 96000u64
+        capabilities: anvil.contracts.ModelCapabilities {
+            native_reasoning: true
+            strict_json_schema: false
+            parallel_tool_calls: false
+            vision: false
+        }
+        calibration: anvil.contracts.ModelCalibration {
+            verbosity_bias: .Balanced
+            needs_explicit_outline_on_deep: false
+            needs_critic_on_deep: false
+            recommended_temperature: 0.2
+            max_tool_schema_depth: 0u64
+            helper_max_output_tokens: .None
+        }
+    }
+}
+
+pub fn catalog() -> anvil.contracts.ModelCatalog {
+    anvil.contracts.ModelCatalog {
+        default_model_id: ORIGINAL_MODEL.clone()
+        models: [
+            profile(ORIGINAL_MODEL, "opencode-go")
+            profile(CANDIDATE_MODEL, "opencode-go")
+            profile(RESOLVED_MODEL, "github-copilot")
+        ]
+        skills: []
+    }
+}
+
+pub fn empty_catalog() -> anvil.contracts.ModelCatalog {
+    anvil.contracts.ModelCatalog {
+        default_model_id: ORIGINAL_MODEL.clone()
+        models: []
+        skills: []
+    }
+}
+
+pub fn thread_summary(id: str, title: str, active_leaf: Option<str>) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone()
+        user_id: "local".clone()
+        project_id: .Some("project-1".clone())
+        title: title.clone()
+        memory_mode: .Full
+        active_leaf_turn_id: active_leaf.clone()
+        created_at: "2026-12-18T10:00:00.000Z".clone()
+        updated_at: "2026-12-18T10:00:00.000Z".clone()
+    }
+}
+
+pub fn item_record(id: str, turn_id: str, seq: u64, kind: anvil.contracts.TurnItemKind, text: str) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone()
+        turn_id: turn_id.clone()
+        seq: seq
+        role: .Bubble
+        kind: kind
+        content: anvil.contracts.TurnItemContent { text: text.clone() }
+        created_at: "2026-12-18T10:00:00.000Z".clone()
+    }
+}
+
+pub fn turn_record(thread_id: str, turn_id: str, parent_turn_id: Option<str>, prompt: str, answer: str) -> anvil.contracts.TurnRecord {
+    anvil.contracts.TurnRecord {
+        id: turn_id.clone()
+        thread_id: thread_id.clone()
+        parent_turn_id: parent_turn_id.clone()
+        client_message_id: "client-${turn_id}"
+        user_text: prompt.clone()
+        status: .Completed
+        route: .None
+        model_id: ORIGINAL_MODEL.clone()
+        usage: .None
+        error: .None
+        created_at: "2026-12-18T10:00:00.000Z".clone()
+        completed_at: .Some("2026-12-18T10:00:05.000Z".clone())
+        items: [
+            item_record("item-${turn_id}-user", turn_id, 1u64, .UserMessage, prompt)
+            item_record("item-${turn_id}-answer", turn_id, 2u64, .AgentMessage, answer)
+        ]
+        sources: []
+    }
+}
+
+pub fn attachment(id: str, turn_id: str, filename: str) -> anvil.contracts.AttachmentRecord {
+    anvil.contracts.AttachmentRecord {
+        id: id.clone()
+        thread_id: .None
+        turn_id: .Some(turn_id.clone())
+        filename: filename.clone()
+        mime_type: "text/plain".clone()
+        size_bytes: 42u64
+        kind: .Text
+        created_at: "2026-12-18T10:00:00.000Z".clone()
+    }
+}
+
+pub fn token_usage(input: u64, output: u64, reasoning: Option<u64>) -> anvil.contracts.TokenUsage {
+    anvil.contracts.TokenUsage {
+        input_tokens: input
+        output_tokens: output
+        reasoning_tokens: reasoning
+        cached_input_tokens: .None
+        total_tokens: input + output
+        cost_usd: .None
+    }
+}
+
+pub fn root_fixture() -> anvil.contracts.ThreadSnapshot {
+    let thread = thread_summary(THREAD, "Root comparison review", .Some(ROOT_TURN))
+    let root0 = turn_record(THREAD, ROOT_TURN, .None, "Root prompt question about SQLite WAL mode.", "Root answer stays visible while the candidate streams.")
+    let root = root0
+    root.usage = .Some(token_usage(600u64, 120u64, .None))
+    anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: [root]
+        active_path_turn_ids: [ROOT_TURN.clone()]
+    }
+}
+
+pub fn nested_fixture() -> anvil.contracts.ThreadSnapshot {
+    let thread = thread_summary(NESTED_THREAD, "Nested comparison review", .Some(NESTED_ORIGINAL))
+    let root = turn_record(NESTED_THREAD, NESTED_ROOT, .None, "Set the database context.", "Root context answer for the nested comparison.")
+    let original = turn_record(NESTED_THREAD, NESTED_ORIGINAL, .Some(NESTED_ROOT), "Nested prompt asks about Windows WAL behavior.", "Nested original answer remains visible.")
+    original.usage = .Some(token_usage(400u64, 80u64, .None))
+    anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: [root, original]
+        active_path_turn_ids: [NESTED_ROOT.clone(), NESTED_ORIGINAL.clone()]
+    }
+}
+
+pub fn snapshot_with_candidate(base: anvil.contracts.ThreadSnapshot, status: anvil.contracts.TurnStatus, candidate_active: bool) -> anvil.contracts.ThreadSnapshot {
+    let thread_id = base.thread.id.clone()
+    let original_id = base.thread.active_leaf_turn_id.clone()
+    let original_parent: Option<str> = .None
+    let prompt = "Nested prompt asks about Windows WAL behavior."
+    for turn in base.turns {
+        if original_id is .Some(orig) {
+            if turn.id == orig {
+                original_parent = turn.parent_turn_id.clone()
+                prompt = turn.user_text.clone()
+            }
+        }
+    }
+    let candidate = turn_record(thread_id, CANDIDATE_TURN, original_parent, prompt, "Candidate final answer from the comparison.")
+    candidate.client_message_id = "desktop-compare-candidate".clone()
+    candidate.model_id = CANDIDATE_MODEL.clone()
+    candidate.status = status
+    candidate.usage = .Some(token_usage(1234u64, 567u64, .Some(89u64)))
+    let turns = Vec.new<anvil.contracts.TurnRecord>()
+    for turn in base.turns {
+        turns.push(turn.clone())
+    }
+    turns.push(candidate)
+    let thread = base.thread.clone()
+    let path = Vec.new<str>()
+    if candidate_active {
+        thread.active_leaf_turn_id = .Some(CANDIDATE_TURN.clone())
+        if original_parent is .Some(parent) {
+            path.push(parent.clone())
+        }
+        path.push(CANDIDATE_TURN.clone())
+    } else {
+        thread.active_leaf_turn_id = original_id.clone()
+        for id in base.active_path_turn_ids {
+            path.push(id.clone())
+        }
+    }
+    anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: turns
+        active_path_turn_ids: path
+    }
+}
+
+pub fn adopt_fixture() -> anvil.contracts.ThreadSnapshot {
+    let thread = thread_summary(THREAD, "Comparison result review", .Some(ROOT_TURN))
+    let root0 = turn_record(THREAD, ROOT_TURN, .None, "Original branch answer stays available.", "Original branch answer stays available.")
+    let root = root0
+    root.model_id = ORIGINAL_MODEL.clone()
+    root.usage = .Some(token_usage(1280u64, 342u64, .Some(64u64)))
+    anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: [root]
+        active_path_turn_ids: [ROOT_TURN.clone()]
+    }
+}
+
+pub fn adopt_candidate_fixture(status: anvil.contracts.TurnStatus, candidate_active: bool) -> anvil.contracts.ThreadSnapshot {
+    let base = adopt_fixture()
+    let snapshot = snapshot_with_candidate(base, status, candidate_active)
+    // Give the candidate the same prompt/model shape used by adopt tests.
+    let turns = Vec.new<anvil.contracts.TurnRecord>()
+    for turn in snapshot.turns.clone() {
+        if turn.id == CANDIDATE_TURN {
+            let cand = turn.clone()
+            cand.model_id = RESOLVED_MODEL.clone()
+            cand.items = [
+                item_record("item-${CANDIDATE_TURN}-user", CANDIDATE_TURN, 1u64, .UserMessage, "Original branch answer stays available.")
+                item_record("item-${CANDIDATE_TURN}-answer", CANDIDATE_TURN, 2u64, .AgentMessage, "Candidate branch answer from the completed comparison.")
+            ]
+            turns.push(cand)
+        } else {
+            turns.push(turn.clone())
+        }
+    }
+    anvil.contracts.ThreadSnapshot {
+        thread: snapshot.thread.clone()
+        turns: turns
+        active_path_turn_ids: snapshot.active_path_turn_ids.clone()
+    }
+}
+
+pub fn other_fixture() -> anvil.contracts.ThreadSnapshot {
+    let thread = thread_summary(OTHER_THREAD, "Other conversation", .Some(OTHER_TURN))
+    let turn = turn_record(OTHER_THREAD, OTHER_TURN, .None, "Other conversation prompt.", "Other conversation answer.")
+    anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: [turn]
+        active_path_turn_ids: [OTHER_TURN.clone()]
+    }
+}
+
+pub fn route() -> anvil.contracts.RouteDecision {
+    anvil.contracts.RouteDecision {
+        task_type: .QuickFact
+        effort: .Grounded
+        answer_shape: .ConciseDirect
+        needs_web_search: false
+        search_queries: []
+        needs_code_sandbox: false
+        memory_depth: .NoMemory
+        candidate_skill_names: []
+        should_clarify: false
+    }
+}
+
+pub fn ev_started(thread_id: str, turn_id: str, client_id: str, resolved: Option<str>, escalated: Option<str>) -> anvil.contracts.TurnEvent {
+    .TurnStarted {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        client_message_id: client_id.clone()
+        resolved_model_id: resolved.clone()
+        escalated_from_model_id: escalated.clone()
+        route: route()
+    }
+}
+
+pub fn ev_item_started(thread_id: str, turn_id: str, item_id: str) -> anvil.contracts.TurnEvent {
+    .ItemStarted {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: item_id.clone()
+        role: .Bubble
+        item_kind: .AgentMessage
+    }
+}
+
+pub fn ev_delta(thread_id: str, turn_id: str, item_id: str, delta: str) -> anvil.contracts.TurnEvent {
+    .AgentMessageDelta {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: item_id.clone()
+        delta: delta.clone()
+    }
+}
+
+pub fn ev_replace(thread_id: str, turn_id: str, item_id: str, text: str) -> anvil.contracts.TurnEvent {
+    .AgentMessageReplace {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: item_id.clone()
+        text: text.clone()
+    }
+}
+
+pub fn ev_completed(thread_id: str, turn_id: str, status: anvil.contracts.TurnCompletionStatus, usage: Option<anvil.contracts.TokenUsage>, error: Option<anvil.contracts.TurnError>) -> anvil.contracts.TurnEvent {
+    .TurnCompleted {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        status: status
+        usage: usage.clone()
+        error: error.clone()
+    }
+}
+
+pub fn ev_approval_required(thread_id: str, turn_id: str, item_id: str, approval_id: str) -> anvil.contracts.TurnEvent {
+    .ApprovalRequired {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: item_id.clone()
+        approval_id: approval_id.clone()
+        server: "filesystem".clone()
+        tool_name: "write_file".clone()
+        args_preview: "{\"path\":\"comparison.md\"}".clone()
+        reason: "The candidate wants to write a comparison report.".clone()
+    }
+}
+
+pub fn ev_approval_resolved(thread_id: str, turn_id: str, item_id: str, approval_id: str, decision: anvil.contracts.ToolApprovalDecision) -> anvil.contracts.TurnEvent {
+    .ApprovalResolved {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: item_id.clone()
+        approval_id: approval_id.clone()
+        decision: decision
+    }
+}
+
+pub fn dispatched(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Command> {
+    let out = Vec.new<anvil.contracts.Command>()
+    for effect in effects {
+        match effect {
+            .Dispatch(cmd) => out.push(cmd.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn cancels(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.RequestKey> {
+    let out = Vec.new<anvil.contracts.RequestKey>()
+    for effect in effects {
+        match effect {
+            .Cancel(key) => out.push(key.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn focuses(effects: Vec<anvil.contracts.Effect>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for effect in effects {
+        match effect {
+            .Focus(key) => out.push(key.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn reply_msg(cmd: anvil.contracts.Command, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg {
+        key: cmd.key.clone()
+        owner: .Compare
+        reply: reply.clone()
+    }
+}
+
+pub fn accepted_msg(cmd: anvil.contracts.Command, seq: u64) -> anvil.contracts.BackendMsg {
+    reply_msg(cmd, .Accepted(seq))
+}
+
+pub fn packet_msg(cmd: anvil.contracts.Command, seq: u64, event: anvil.contracts.TurnEvent) -> anvil.contracts.BackendMsg {
+    reply_msg(cmd, .Packet { seq: seq, event: event.clone() })
+}
+
+pub fn closed_msg(cmd: anvil.contracts.Command, seq: u64, error: Option<anvil.contracts.Fault>) -> anvil.contracts.BackendMsg {
+    reply_msg(cmd, .Closed { seq: seq, error: error.clone() })
+}
+
+pub fn failed_msg(cmd: anvil.contracts.Command, fault: anvil.contracts.Fault) -> anvil.contracts.BackendMsg {
+    reply_msg(cmd, .Failed(fault.clone()))
+}
+
+pub fn snapshot_msg(cmd: anvil.contracts.Command, snapshot: anvil.contracts.ThreadSnapshot) -> anvil.contracts.BackendMsg {
+    reply_msg(cmd, .Snapshot(snapshot.clone()))
+}
+
+pub fn flag_msg(cmd: anvil.contracts.Command, ok: bool) -> anvil.contracts.BackendMsg {
+    reply_msg(cmd, .Flag(ok))
+}
+
+pub fn http_fault(status: u16, message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Http, message: message.clone(), http_status: .Some(status) }
+}
+
+pub fn open_root() -> anvil.compare.State {
+    let s = anvil.compare.initial()
+    anvil.compare.seed(mut s, root_fixture(), catalog())
+    let opened = anvil.compare.open(mut s, THREAD, ROOT_TURN, .Some("compare-trigger".clone()))
+    assert opened
+    s
+}
+
+/// Starts the candidate and returns (start_command, effects). State is mutated in place.
+pub fn begin_root_candidate(mut s: anvil.compare.State) -> (anvil.contracts.Command, Vec<anvil.contracts.Effect>) {
+    let run_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    let cmds = dispatched(run_effects.clone())
+    assert cmds.len() == 1
+    let start_cmd = cmds[0].clone()
+    let accepted = anvil.compare.receive(mut s, accepted_msg(start_cmd.clone(), 1u64), frame())
+    assert accepted.len() == 0u64
+    (start_cmd, run_effects)
+}
+
+/// Drives a freshly started candidate to stream close and returns the completion
+/// Snapshot command dispatched by the lane.
+pub fn drive_candidate_to_closed(
+    mut s: anvil.compare.State,
+    thread_id: str,
+    turn_id: str,
+    completion: anvil.contracts.TurnCompletionStatus,
+) -> anvil.contracts.Command {
+    let run_effects = anvil.compare.update(mut s, .Activate { owner: .Compare, control: anvil.compare.CONTROL_RUN, value: "" }, frame())
+    let cmds = dispatched(run_effects)
+    assert cmds.len() == 1
+    let start_cmd = cmds[0].clone()
+    let accepted = anvil.compare.receive(mut s, accepted_msg(start_cmd.clone(), 1u64), frame())
+    assert accepted.len() == 0u64
+    let client_id = match s.client_message_id { .Some(id) => id.clone(), .None => "".clone() }
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 1u64, ev_started(thread_id, turn_id, client_id, .Some(RESOLVED_MODEL.clone()), .Some(CANDIDATE_MODEL.clone()))), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 2u64, ev_item_started(thread_id, turn_id, "itm-candidate-answer")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 3u64, ev_delta(thread_id, turn_id, "itm-candidate-answer", "Candidate branch answer draft.")), frame())
+    let _ = anvil.compare.receive(mut s, packet_msg(start_cmd.clone(), 4u64, ev_completed(thread_id, turn_id, completion, .Some(token_usage(1234u64, 567u64, .Some(89u64))), .None)), frame())
+    let closed_effects = anvil.compare.receive(mut s, closed_msg(start_cmd, 5u64, .None), frame())
+    let closed_cmds = dispatched(closed_effects)
+    assert closed_cmds.len() == 1
+    closed_cmds[0].clone()
+}

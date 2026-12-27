@@ -1,0 +1,2005 @@
+﻿namespace anvil.compare
+
+// Compare lane (behavior IDs 10.01 and 10.02).
+// One isolated sibling candidate streamed against a saved answer with read-only
+// memory, the original answer kept visible, and explicit restore or adopt.
+// This lane holds no reference to another lane's mutable state: it receives
+// frames and backend messages, emits typed effects and renders its own view.
+
+pub const COMPARE_DIALOG_KEY: str = "compare-dialog"
+pub const COMPARE_TITLE_KEY: str = "compare-title"
+pub const COMPARE_STATUS_KEY: str = "compare-status"
+pub const COMPARE_ERROR_KEY: str = "compare-error"
+pub const COMPARE_ATTACHMENTS_NOTICE_KEY: str = "compare-attachments-notice"
+pub const COMPARE_MODELS_KEY: str = "compare-models"
+pub const COMPARE_MODELS_EMPTY_KEY: str = "compare-models-empty"
+pub const COMPARE_VERIFY_KEY: str = "compare-verify"
+pub const COMPARE_RUN_KEY: str = "compare-run"
+pub const COMPARE_CLOSE_KEY: str = "compare-close"
+pub const COMPARE_ORIGINAL_KEY: str = "compare-original"
+pub const COMPARE_ORIGINAL_HEADING_KEY: str = "compare-original-heading"
+pub const COMPARE_ORIGINAL_MODEL_KEY: str = "compare-original-model"
+pub const COMPARE_ORIGINAL_USAGE_KEY: str = "compare-original-usage"
+pub const COMPARE_ORIGINAL_PROMPT_KEY: str = "compare-original-prompt"
+pub const COMPARE_CANDIDATE_KEY: str = "compare-candidate"
+pub const COMPARE_CANDIDATE_HEADING_KEY: str = "compare-candidate-heading"
+pub const COMPARE_CANDIDATE_STATUS_KEY: str = "compare-candidate-status"
+pub const COMPARE_CANDIDATE_MODEL_KEY: str = "compare-candidate-model"
+pub const COMPARE_CANDIDATE_ESCALATION_KEY: str = "compare-candidate-escalation"
+pub const COMPARE_CANDIDATE_USAGE_KEY: str = "compare-candidate-usage"
+pub const COMPARE_CANDIDATE_ERROR_KEY: str = "compare-candidate-error"
+pub const COMPARE_NOTE_KEY: str = "compare-note"
+pub const COMPARE_RESULT_KEY: str = "compare-result"
+pub const COMPARE_RESULT_HEADING_KEY: str = "compare-result-heading"
+pub const COMPARE_BRANCH_STATE_KEY: str = "compare-branch-state"
+pub const COMPARE_ORIGINAL_BRANCH_KEY: str = "compare-original-branch"
+pub const COMPARE_CANDIDATE_BRANCH_KEY: str = "compare-candidate-branch"
+pub const COMPARE_KEEP_ORIGINAL_KEY: str = "compare-keep-original"
+pub const COMPARE_ADOPT_CANDIDATE_KEY: str = "compare-adopt-candidate"
+pub const COMPARE_RETRY_RESTORE_KEY: str = "compare-retry-restore"
+pub const COMPARE_ADOPT_UNAVAILABLE_KEY: str = "compare-adopt-unavailable"
+pub const COMPOSER_FOCUS_KEY: str = "timeline-composer-input"
+
+pub const CONTROL_OPEN: str = "compare/open"
+pub const CONTROL_CLOSE: str = "compare/close"
+pub const CONTROL_RUN: str = "compare/run"
+pub const CONTROL_VERIFY: str = "compare/verify"
+pub const CONTROL_SELECT_MODEL: str = "compare/select-model"
+pub const CONTROL_KEEP_ORIGINAL: str = "compare/keep-original"
+pub const CONTROL_ADOPT_CANDIDATE: str = "compare/adopt-candidate"
+pub const CONTROL_RETRY_RESTORE: str = "compare/retry-restore"
+pub const CONTROL_APPROVAL_APPROVE: str = "compare/approval-approve"
+pub const CONTROL_APPROVAL_ALWAYS: str = "compare/approval-always"
+pub const CONTROL_APPROVAL_DENY: str = "compare/approval-deny"
+pub const CONTROL_SET_BUSY: str = "compare/set-busy"
+
+@derive(Copy, Eq)
+pub enum ComparePhase { Idle, Starting, Streaming, Completed, Failed }
+
+@derive(Copy, Eq)
+pub enum CompareOutcome {
+    None
+    AwaitingSnapshot
+    Restoring
+    Restored
+    RestoreFailed
+    Adopting
+    Adopted
+    AdoptFailed
+}
+
+@derive(Copy, Eq)
+pub enum RevertKind { RestoreOriginal, AdoptCandidate }
+
+pub struct PendingApproval {
+    pub approval_id: str
+    pub item_id: str
+    pub server: str
+    pub tool_name: str
+    pub args_preview: str
+    pub reason: str
+    pub decision_pending: bool = false
+    pub error: Option<str> = .None
+}
+
+pub struct CandidateItem {
+    pub id: str
+    pub role: anvil.contracts.ItemDisplayRole = .Bubble
+    pub kind: anvil.contracts.TurnItemKind = .AgentMessage
+    pub text: str = ""
+    pub summary_index: Option<u64> = .None
+    pub artifact_id: Option<str> = .None
+    pub mime_type: Option<str> = .None
+    pub title: Option<str> = .None
+    pub completed: bool = false
+}
+
+pub struct CandidateTurn {
+    pub active: bool = false
+    pub turn_id: str = ""
+    pub status: anvil.contracts.TurnStatus = .Running
+    pub resolved_model_id: Option<str> = .None
+    pub escalated_from_model_id: Option<str> = .None
+    pub stage: Option<anvil.contracts.TurnStage> = .None
+    pub route: Option<anvil.contracts.RouteDecision> = .None
+    pub items: Vec<CandidateItem> = []
+    pub sources: Vec<anvil.contracts.SourceRecord> = []
+    pub memory_citations: Vec<anvil.contracts.MemoryCitation> = []
+    pub attempts: Vec<anvil.contracts.AttemptRecord> = []
+    pub followups: Vec<str> = []
+    pub usage: Option<anvil.contracts.TokenUsage> = .None
+    pub error: Option<anvil.contracts.TurnError> = .None
+    pub completed_event: bool = false
+    pub stream_failed: bool = false
+}
+
+pub struct State {
+    pub open: bool = false
+    pub thread_id: Option<str> = .None
+    pub original_turn_id: Option<str> = .None
+    /// Captured saved original so it stays visible even when a later snapshot moves the active path.
+    pub original: Option<anvil.contracts.TurnRecord> = .None
+    /// Active leaf before the candidate started, preserved for restore/adopt reconciliation.
+    pub prior_active_leaf: Option<str> = .None
+    pub model_id: Option<str> = .None
+    pub verify: bool = false
+    pub phase: ComparePhase = .Idle
+    pub outcome: CompareOutcome = .None
+    /// Monotonic dialog identity; replies from an earlier dismissed dialog never match.
+    pub session: u64 = 0
+    pub request_id: Option<u64> = .None
+    pub revert_request_id: Option<u64> = .None
+    pub snapshot_request_id: Option<u64> = .None
+    pub start_key: Option<anvil.contracts.RequestKey> = .None
+    pub revert_key: Option<anvil.contracts.RequestKey> = .None
+    pub revert_kind: RevertKind = .RestoreOriginal
+    pub revert_to_turn_id: str = ""
+    pub snapshot_key: Option<anvil.contracts.RequestKey> = .None
+    pub approval_key: Option<anvil.contracts.RequestKey> = .None
+    pub candidate_turn_id: Option<str> = .None
+    pub candidate_resolved_model_id: Option<str> = .None
+    pub candidate_escalated_from_model_id: Option<str> = .None
+    pub client_message_id: Option<str> = .None
+    pub error: Option<str> = .None
+    pub trigger_key: Option<str> = .None
+    pub live: CandidateTurn = CandidateTurn {}
+    pub approvals: Vec<PendingApproval> = []
+    pub approval_in_flight: Option<str> = .None
+    /// Latest saved snapshot observed for the compared thread.
+    pub snapshot: Option<anvil.contracts.ThreadSnapshot> = .None
+    pub catalog: Option<anvil.contracts.ModelCatalog> = .None
+    /// Lead/chat projection: another turn is live on the compared thread.
+    pub thread_busy: bool = false
+    /// Last selected conversation observed from routed intents.
+    pub selected_thread: Option<str> = .None
+    pub next_request_id: u64 = 1
+    pub pending_open_thread: Option<str> = .None
+    pub pending_open_turn: Option<str> = .None
+    pub open_snapshot_key: Option<anvil.contracts.RequestKey> = .None
+    pub open_catalog_key: Option<anvil.contracts.RequestKey> = .None
+}
+
+pub fn initial() -> State {
+    State {}
+}
+
+// ---------------------------------------------------------------------------
+// Keys and formatting helpers
+// ---------------------------------------------------------------------------
+
+pub fn sanitize_key(value: str) -> str {
+    let safe = ""
+    let pending_dash = false
+    for i in 0..value.len() {
+        let b: u8 = std.text.byte(value, i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum {
+            if pending_dash && safe.len() > 0u64 {
+                safe.push_byte('-')
+            }
+            safe.push_byte(b)
+            pending_dash = false
+        } else {
+            pending_dash = true
+        }
+    }
+    safe
+}
+
+pub fn compare_model_key(model_id: str) -> str {
+    "compare-model-${sanitize_key(model_id)}"
+}
+
+pub fn compare_approval_card_key(approval_id: str) -> str {
+    "compare-approval-${sanitize_key(approval_id)}"
+}
+
+fn approval_decision_slug(decision: anvil.contracts.ToolApprovalDecision) -> str {
+    match decision {
+        .Approve => "approve"
+        .AlwaysAllowSession => "always-allow"
+        .Deny => "deny"
+    }
+}
+
+pub fn compare_approval_action_key(approval_id: str, decision: anvil.contracts.ToolApprovalDecision) -> str {
+    "compare-approval-${approval_decision_slug(decision)}-${sanitize_key(approval_id)}"
+}
+
+/// Encodes the two opaque IDs carried by an open activation (`thread`, then `turn`).
+pub fn open_value(thread_id: str, turn_id: str) -> str {
+    let out = ""
+    out.push_u64(thread_id.len())
+    out.push_byte(':')
+    out.push(thread_id)
+    out.push(turn_id)
+    out
+}
+
+fn parse_len_prefix(text: str) -> Option<u64> {
+    if text.len() == 0u64 || text.len() > 19u64 { return .None }
+    let value = 0u64
+    for i in 0..text.len() {
+        let b: u8 = std.text.byte(text, i)
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if value > 1_844_674_407_370_955_161u64 { return .None }
+        value = value * 10u64 + digit
+    }
+    .Some(value)
+}
+
+fn parse_open_value(value: str) -> Option<(str, str)> {
+    if value.len() < 3u64 { return .None }
+    let colon = 0u64
+    let found = false
+    for i in 0..value.len() {
+        if std.text.byte(value, i) == ':' {
+            colon = i
+            found = true
+            break
+        }
+    }
+    if !found { return .None }
+    let header: view str = value[0..colon]
+    let n = match parse_len_prefix(header) { .Some(v) => v, .None => return .None }
+    let start = colon + 1u64
+    if start > value.len() || n > value.len() - start {
+        return .None
+    }
+    let thread: view str = value[start..start + n]
+    let turn: view str = value[start + n..]
+    if thread.len() == 0u64 || turn.len() == 0u64 {
+        return .None
+    }
+    .Some((thread.to_owned(), turn.to_owned()))
+}
+
+pub fn format_count(value: u64) -> str {
+    let out = ""
+    if value == 0u64 {
+        out.push_byte('0')
+        return out
+    }
+    let divisor = 1u64
+    while divisor <= value / 1000u64 {
+        divisor *= 1000u64
+    }
+    out.push_u64(value / divisor)
+    let rest = divisor / 1000u64
+    while rest > 0u64 {
+        let group = (value / rest) % 1000u64
+        out.push_byte(',')
+        if group < 100u64 { out.push_byte('0') }
+        if group < 10u64 { out.push_byte('0') }
+        out.push_u64(group)
+        rest /= 1000u64
+    }
+    out
+}
+
+pub fn usage_label(usage: anvil.contracts.TokenUsage) -> str {
+    let label = "Tokens: ${format_count(usage.input_tokens)} in \u{2022} ${format_count(usage.output_tokens)} out"
+    if usage.reasoning_tokens is .Some(reasoning) {
+        if reasoning > 0u64 {
+            label.push(" \u{2022} ")
+            label.push(format_count(reasoning))
+            label.push(" reasoning")
+        }
+    }
+    label
+}
+
+pub fn status_label(status: anvil.contracts.TurnStatus) -> str {
+    match status {
+        .Running => "Streaming"
+        .Completed => "Completed"
+        .Interrupted => "Interrupted"
+        .Failed => "Failed"
+    }
+}
+
+fn ended_label(status: anvil.contracts.TurnStatus) -> str {
+    match status {
+        .Running => "running"
+        .Completed => "completed"
+        .Interrupted => "Interrupted"
+        .Failed => "Failed"
+    }
+}
+
+fn model_selection_from_wire(model_id: str) -> anvil.contracts.ModelSelection {
+    let trimmed = model_id.trim()
+    if trimmed == "auto" {
+        .Auto
+    } else {
+        .Provider(trimmed.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only projections used by the view and by other lanes
+// ---------------------------------------------------------------------------
+
+pub fn run_active(s: State) -> bool {
+    s.open && (s.start_key is .Some(_) || s.phase is .Starting | .Streaming)
+}
+
+pub fn operation_pending(s: State) -> bool {
+    if !s.open { return false }
+    if s.revert_key is .Some(_) || s.revert_request_id is .Some(_) { return true }
+    if s.outcome is .AwaitingSnapshot | .Restoring | .Adopting { return true }
+    if (s.phase is .Completed | .Failed)
+        && s.candidate_turn_id is .Some(_)
+        && s.outcome is .None {
+        return true
+    }
+    false
+}
+
+pub fn close_blocked_reason(s: State) -> Option<str> {
+    if !s.open { return .Some("Comparison is not open".clone()) }
+    if operation_pending(s) {
+        return .Some("Wait for the comparison result to finish reconciling".clone())
+    }
+    .None
+}
+
+pub fn saved_candidate(s: State) -> Option<anvil.contracts.TurnRecord> {
+    let thread = match s.thread_id { .Some(t) => t, .None => return .None }
+    let candidate_id = match s.candidate_turn_id { .Some(id) => id, .None => return .None }
+    match s.snapshot {
+        .Some(snap) => {
+            if snap.thread.id != thread { return .None }
+            for turn in snap.turns {
+                if turn.id == candidate_id { return .Some(turn.clone()) }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+fn active_leaf(s: State) -> Option<str> {
+    let thread = match s.thread_id { .Some(t) => t, .None => return .None }
+    match s.snapshot {
+        .Some(snap) => if snap.thread.id == thread { snap.thread.active_leaf_turn_id.clone() } else { .None }
+        .None => .None
+    }
+}
+
+fn snapshot_contains_turn(s: State, turn_id: str) -> bool {
+    match s.snapshot {
+        .Some(snap) => {
+            for turn in snap.turns {
+                if turn.id == turn_id { return true }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+pub fn candidate_model(s: State) -> Option<str> {
+    if s.live.active && s.live.resolved_model_id is .Some(m) {
+        let trimmed = m.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed.clone()) }
+    }
+    if s.candidate_resolved_model_id is .Some(m) {
+        let trimmed = m.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed.clone()) }
+    }
+    if saved_candidate(s) is .Some(turn) {
+        let trimmed = turn.model_id.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed.clone()) }
+    }
+    if s.model_id is .Some(m) {
+        let trimmed = m.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed.clone()) }
+    }
+    .None
+}
+
+pub fn candidate_escalation(s: State) -> Option<str> {
+    if s.live.active && s.live.escalated_from_model_id is .Some(m) {
+        let trimmed = m.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed.clone()) }
+    }
+    if s.candidate_escalated_from_model_id is .Some(m) {
+        let trimmed = m.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed.clone()) }
+    }
+    .None
+}
+
+pub fn candidate_usage(s: State) -> Option<anvil.contracts.TokenUsage> {
+    if s.live.active && s.live.usage is .Some(usage) {
+        return .Some(usage)
+    }
+    if saved_candidate(s) is .Some(turn) {
+        if turn.usage is .Some(usage) {
+            return .Some(usage)
+        }
+    }
+    .None
+}
+
+pub fn status_text(s: State) -> str {
+    let saved = saved_candidate(s)
+    let base = match s.phase {
+        .Idle => "Ready to run one candidate against the original prompt.".clone()
+        .Starting => "Starting candidate request\u{2026}".clone()
+        .Streaming => {
+            if s.live.active {
+                "Candidate ${status_label(s.live.status)} (streaming)."
+            } else {
+                "Candidate streaming\u{2026}".clone()
+            }
+        }
+        .Completed => {
+            if s.live.active {
+                "Candidate ${status_label(s.live.status)}."
+            } else if saved is .Some(turn) {
+                "Candidate ${status_label(turn.status)}."
+            } else {
+                "Candidate finished.".clone()
+            }
+        }
+        .Failed => {
+            if s.live.active {
+                "Candidate ${status_label(s.live.status)}."
+            } else if saved is .Some(turn) {
+                "Candidate ${status_label(turn.status)}."
+            } else {
+                "Candidate failed.".clone()
+            }
+        }
+    }
+    if s.phase is .Completed | .Failed {
+        match s.outcome {
+            .AwaitingSnapshot => return "${base} Waiting for the saved conversation to refresh\u{2026}"
+            .Restoring => return "${base} Restoring the original branch\u{2026}"
+            .Restored => return "${base} Original branch active; candidate branch preserved."
+            .RestoreFailed => return "${base} Original branch restore failed; retry restore."
+            .Adopting => return "${base} Adopting the candidate branch\u{2026}"
+            .Adopted => return "${base} Candidate branch active; original branch preserved."
+            .AdoptFailed => return "${base} Could not adopt the candidate branch; original branch preserved."
+            .None => {}
+        }
+    }
+    base
+}
+
+pub fn candidate_status_text(s: State) -> str {
+    let saved = saved_candidate(s)
+    if s.live.active {
+        if s.live.status is .Running && !s.live.completed_event {
+            return "Candidate streaming\u{2026}".clone()
+        }
+        return "Candidate ${status_label(s.live.status)}."
+    }
+    if saved is .Some(turn) {
+        return "Candidate ${status_label(turn.status)}."
+    }
+    match s.phase {
+        .Idle => "No candidate has run yet.".clone()
+        .Starting => "Starting candidate request\u{2026}".clone()
+        .Streaming => "Candidate streaming\u{2026}".clone()
+        .Completed => "Candidate finished.".clone()
+        .Failed => "Candidate failed.".clone()
+    }
+}
+
+pub fn open_blocked_reason(s: State, thread_id: str, turn_id: str) -> Option<str> {
+    if thread_id.trim().len() == 0u64 {
+        return .Some("Select this conversation before comparing its answer".clone())
+    }
+    if s.selected_thread is .Some(selected) && selected != thread_id {
+        return .Some("Select this conversation before comparing its answer".clone())
+    }
+    if turn_id.trim().len() == 0u64 {
+        return .Some("Only a completed saved answer can be compared".clone())
+    }
+    if run_active(s) {
+        return .Some("Wait for the current comparison candidate to finish".clone())
+    }
+    if operation_pending(s) {
+        return .Some("Wait for the comparison result to finish reconciling".clone())
+    }
+    if s.thread_busy {
+        return .Some("Wait for the active turn or pending change to finish before comparing".clone())
+    }
+    .None
+}
+
+pub fn run_blocked_reason(s: State) -> Option<str> {
+    if !s.open { return .Some("Comparison is not open".clone()) }
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return .Some("No conversation is selected for comparison".clone()) }
+    let original = match s.original { .Some(t) => t, .None => return .Some("The original answer is no longer available".clone()) }
+    if original.attachments.len() > 0u64 {
+        return .Some("Attachments linked to the original prompt cannot be reused by a comparison candidate".clone())
+    }
+    match s.model_id {
+        .Some(model) => if model.trim().len() == 0u64 {
+            return .Some("Select a candidate model first".clone())
+        }
+        .None => return .Some("Select a candidate model first".clone())
+    }
+    if run_active(s) {
+        return .Some("Wait for the current comparison candidate to finish".clone())
+    }
+    if s.phase is .Completed {
+        return .Some("Close the comparison before running another candidate".clone())
+    }
+    if s.phase is .Failed {
+        return .Some("Close and reopen the comparison to try another candidate".clone())
+    }
+    if operation_pending(s) {
+        return .Some("Wait for the comparison result to finish reconciling".clone())
+    }
+    if s.selected_thread is .Some(selected) && selected != thread {
+        return .Some("Select the original conversation before running a comparison".clone())
+    }
+    if s.thread_busy {
+        return .Some("Wait for the active turn or pending change to finish before running a comparison".clone())
+    }
+    .None
+}
+
+pub fn adopt_blocked_reason(s: State) -> Option<str> {
+    if !s.open { return .Some("Comparison is not open".clone()) }
+    if operation_pending(s) {
+        return .Some("Wait for the comparison result to finish reconciling".clone())
+    }
+    if s.phase != .Completed {
+        return .Some("Only a completed candidate can be adopted; the original branch remains available.".clone())
+    }
+    if s.outcome is .RestoreFailed {
+        return .Some("Retry restoring the original branch before adopting the candidate".clone())
+    }
+    let candidate_id = match s.candidate_turn_id { .Some(id) => id, .None => return .Some("No candidate result is available to adopt".clone()) }
+    let candidate = match saved_candidate(s) {
+        .Some(turn) => turn
+        .None => return .Some("Candidate result is not available in the saved snapshot".clone())
+    }
+    if candidate.status != .Completed {
+        return .Some("Only a completed candidate can be adopted; this candidate ended ${ended_label(candidate.status)}.".clone())
+    }
+    if active_leaf(s) is .Some(active) {
+        if active == candidate_id {
+            return .Some("Candidate branch is already active".clone())
+        }
+    }
+    .None
+}
+
+pub fn keep_blocked_reason(s: State) -> Option<str> {
+    if !s.open { return .Some("Comparison is not open".clone()) }
+    if operation_pending(s) {
+        return .Some("Wait for the comparison result to finish reconciling".clone())
+    }
+    if s.phase is .Idle | .Starting | .Streaming {
+        return .Some("Wait for the comparison candidate to finish".clone())
+    }
+    let prior = match s.prior_active_leaf {
+        .Some(p) => p.clone()
+        .None => return .Some("The original branch is not available".clone())
+    }
+    if active_leaf(s) is .Some(active) {
+        if active == prior && s.outcome is .Restored && s.error is .None {
+            return .Some("Original branch is already active".clone())
+        }
+    }
+    .None
+}
+
+pub fn branch_switch_blocked_reason(s: State, thread_id: str) -> Option<str> {
+    if !s.open { return .None }
+    if s.thread_id is .Some(t) && t != thread_id { return .None }
+    if run_active(s) {
+        return .Some("Wait for the comparison candidate to finish before switching branches".clone())
+    }
+    if operation_pending(s) {
+        return .Some("Wait for the comparison result to reconcile before switching branches".clone())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Opening, seeding and deterministic scenes
+// ---------------------------------------------------------------------------
+
+pub fn seed(mut s: State, snapshot: anvil.contracts.ThreadSnapshot, catalog: anvil.contracts.ModelCatalog) {
+    s.snapshot = .Some(snapshot.clone())
+    s.catalog = .Some(catalog.clone())
+}
+
+fn default_model_for(catalog: anvil.contracts.ModelCatalog, original_model: str) -> Option<str> {
+    for profile in catalog.models {
+        if profile.id != original_model {
+            return .Some(profile.id.clone())
+        }
+    }
+    .None
+}
+
+fn reset_comparison_fields(mut s: State) {
+    s.open = false
+    s.thread_id = .None
+    s.original_turn_id = .None
+    s.original = .None
+    s.prior_active_leaf = .None
+    s.model_id = .None
+    s.verify = false
+    s.phase = .Idle
+    s.outcome = .None
+    s.request_id = .None
+    s.revert_request_id = .None
+    s.snapshot_request_id = .None
+    s.start_key = .None
+    s.revert_key = .None
+    s.revert_kind = .RestoreOriginal
+    s.revert_to_turn_id = ""
+    s.snapshot_key = .None
+    s.approval_key = .None
+    s.candidate_turn_id = .None
+    s.candidate_resolved_model_id = .None
+    s.candidate_escalated_from_model_id = .None
+    s.client_message_id = .None
+    s.error = .None
+    s.trigger_key = .None
+    s.live = CandidateTurn {}
+    s.approvals = []
+    s.approval_in_flight = .None
+    s.pending_open_thread = .None
+    s.pending_open_turn = .None
+    s.open_snapshot_key = .None
+    s.open_catalog_key = .None
+}
+
+pub fn open_with_snapshot(
+    mut s: State,
+    snapshot: anvil.contracts.ThreadSnapshot,
+    catalog: anvil.contracts.ModelCatalog,
+    thread_id: str,
+    turn_id: str,
+    trigger_key: Option<str>,
+) -> bool {
+    if thread_id.trim().len() == 0u64 || turn_id.trim().len() == 0u64 { return false }
+    if snapshot.thread.id != thread_id { return false }
+    if open_blocked_reason(s, thread_id, turn_id) is .Some(_) { return false }
+    let original: Option<anvil.contracts.TurnRecord> = .None
+    for turn in snapshot.turns {
+        if turn.id == turn_id && turn.status == .Completed {
+            original = .Some(turn.clone())
+            break
+        }
+    }
+    let .Some(original) = original.clone() else {
+        return false
+    }
+    let prior = snapshot.thread.active_leaf_turn_id.clone()
+    let default_model = default_model_for(catalog.clone(), original.model_id.clone())
+    let next_session = s.session + 1u64
+    let next_request_id = s.next_request_id
+    let thread_busy = s.thread_busy
+    let selected_thread = s.selected_thread.clone()
+    let previous_catalog = s.catalog.clone()
+    let previous_snapshot = s.snapshot.clone()
+    reset_comparison_fields(mut s)
+    s.session = next_session
+    s.next_request_id = next_request_id
+    s.thread_busy = thread_busy
+    s.selected_thread = match selected_thread {
+        .Some(selected) => .Some(selected.clone())
+        .None => .Some(thread_id.clone())
+    }
+    s.catalog = .Some(catalog.clone())
+    s.snapshot = .Some(snapshot.clone())
+    // Keep previous caches only when the caller did not supply fresh values.
+    if s.catalog is .None { s.catalog = previous_catalog }
+    if s.snapshot is .None { s.snapshot = previous_snapshot }
+    s.open = true
+    s.thread_id = .Some(thread_id.clone())
+    s.original_turn_id = .Some(turn_id.clone())
+    s.original = .Some(original)
+    s.prior_active_leaf = prior
+    s.model_id = default_model
+    s.phase = .Idle
+    s.outcome = .None
+    s.trigger_key = trigger_key.clone()
+    true
+}
+
+/// Synchronous open from the lane's cached snapshot/catalog projections.
+pub fn open(mut s: State, thread_id: str, turn_id: str, trigger_key: Option<str>) -> bool {
+    let snapshot = match s.snapshot { .Some(snap) => snap.clone(), .None => return false }
+    let catalog = match s.catalog { .Some(cat) => cat.clone(), .None => return false }
+    open_with_snapshot(mut s, snapshot, catalog, thread_id, turn_id, trigger_key)
+}
+
+pub fn select_model(mut s: State, model_id: str) -> bool {
+    if !s.open || run_active(s) || operation_pending(s) { return false }
+    let trimmed = model_id.trim()
+    if trimmed.len() == 0u64 { return false }
+    let original_model = match s.original { .Some(turn) => turn.model_id.clone(), .None => return false }
+    if trimmed == original_model { return false }
+    if s.catalog is .Some(catalog) {
+        let exists = false
+        for profile in catalog.models {
+            if profile.id == trimmed {
+                exists = true
+                break
+            }
+        }
+        if !exists { return false }
+    }
+    if s.model_id is .Some(current) && current == trimmed { return false }
+    s.model_id = .Some(trimmed.clone())
+    s.error = .None
+    true
+}
+
+pub fn toggle_verify(mut s: State) -> bool {
+    if !s.open || run_active(s) || operation_pending(s) { return false }
+    s.verify = !s.verify
+    true
+}
+
+pub fn toggle_verify_quiet(mut s: State) -> bool { toggle_verify(mut s) }
+
+// ---------------------------------------------------------------------------
+// Request keys and dispatch
+// ---------------------------------------------------------------------------
+
+fn next_key(mut s: State, frame: anvil.contracts.FrameContext, thread: str, operation: str, entity: str) -> anvil.contracts.RequestKey {
+    let id = s.next_request_id
+    s.next_request_id = id + 1u64
+    anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope {
+            server: frame.scope.server.clone()
+            generation: frame.scope.generation
+            project_id: frame.scope.project_id.clone()
+            thread_id: .Some(thread.clone())
+            private: frame.scope.private
+        }
+        request_id: id
+        operation: operation.clone()
+        entity: entity.clone()
+    }
+}
+
+fn key_matches(key: Option<anvil.contracts.RequestKey>, request_id: u64, operation: str) -> bool {
+    match key {
+        .Some(k) => k.request_id == request_id && k.operation == operation
+        .None => false
+    }
+}
+
+fn same_session(msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> bool {
+    msg.key.scope.server == frame.scope.server && msg.key.scope.generation == frame.scope.generation
+}
+
+// ---------------------------------------------------------------------------
+// Closing and dismissal
+// ---------------------------------------------------------------------------
+
+fn bound_candidate_turn_id(s: State) -> Option<str> {
+    if s.candidate_turn_id is .Some(id) {
+        let trimmed = id.trim()
+        if trimmed.len() > 0u64 { return .Some(trimmed.clone()) }
+    }
+    if s.live.active && s.live.turn_id.trim().len() > 0u64 {
+        return .Some(s.live.turn_id.trim().clone())
+    }
+    .None
+}
+
+fn dismiss_impl(mut s: State, frame: anvil.contracts.FrameContext, forced: bool) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.open && s.pending_open_thread is .None { return effects }
+    if !forced && operation_pending(s) { return effects }
+    let thread_opt = s.thread_id.clone()
+    let original_id = s.original_turn_id.clone()
+    let phase = s.phase
+    let candidate_opt = bound_candidate_turn_id(s)
+    if phase is .Starting | .Streaming {
+        if thread_opt is .Some(thread) && candidate_opt is .Some(candidate_id) {
+            if candidate_id.len() > 0u64 && original_id != .Some(candidate_id.clone()) {
+                let key = next_key(mut s, frame, thread, "interrupt", thread)
+                effects.push(.Dispatch(anvil.contracts.Command {
+                    key: key
+                    owner: .Compare
+                    op: .Interrupt(anvil.contracts.InterruptTurnRequest { turn_id: .Some(candidate_id.clone()) })
+                }))
+            }
+        }
+    }
+    if s.start_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+    if s.revert_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+    if s.snapshot_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+    if s.approval_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+    if s.open_snapshot_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+    if s.open_catalog_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+    let trigger = match s.trigger_key.clone() {
+        .Some(key) => if key.trim().len() > 0u64 { key } else { COMPOSER_FOCUS_KEY.clone() }
+        .None => COMPOSER_FOCUS_KEY.clone()
+    }
+    if s.open && !forced {
+        effects.push(.Focus(trigger))
+    }
+    let next_session = s.session + 1u64
+    let next_request_id = s.next_request_id
+    let catalog = s.catalog.clone()
+    let snapshot = s.snapshot.clone()
+    let selected_thread = s.selected_thread.clone()
+    let thread_busy = s.thread_busy
+    reset_comparison_fields(mut s)
+    s.session = next_session
+    s.next_request_id = next_request_id
+    s.catalog = catalog
+    s.snapshot = snapshot
+    s.selected_thread = selected_thread
+    s.thread_busy = thread_busy
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Candidate run
+// ---------------------------------------------------------------------------
+
+fn start_candidate(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if run_blocked_reason(s) is .Some(_) { return effects }
+    let original = match s.original { .Some(turn) => turn.clone(), .None => return effects }
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return effects }
+    let model = match s.model_id { .Some(m) => m.trim().clone(), .None => return effects }
+    let parent_turn_id: anvil.contracts.ParentTurnId = match original.parent_turn_id {
+        .Some(parent) => .Turn(parent.clone())
+        .None => .Root
+    }
+    let key = next_key(mut s, frame, thread.clone(), "start", thread.clone())
+    let client_message_id = "desktop-compare-${key.request_id}"
+    let flags: Option<anvil.contracts.PartialExperimentFlags> = if s.verify {
+        .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+    } else {
+        .None
+    }
+    let request = anvil.contracts.StartTurnRequest {
+        input: original.user_text.clone()
+        parent_turn_id: parent_turn_id
+        client_message_id: .Some(client_message_id.clone())
+        model_id: .Some(model_selection_from_wire(model))
+        read_only_memory: .Some(true)
+        flags: flags
+        attachment_ids: .None
+    }
+    s.start_key = .Some(key.clone())
+    s.request_id = .Some(key.request_id)
+    s.phase = .Starting
+    s.outcome = .None
+    s.revert_key = .None
+    s.revert_request_id = .None
+    s.candidate_turn_id = .None
+    s.candidate_resolved_model_id = .None
+    s.candidate_escalated_from_model_id = .None
+    s.client_message_id = .Some(client_message_id)
+    s.error = .None
+    s.live = CandidateTurn { active: true }
+    s.approvals = []
+    s.approval_key = .None
+    s.approval_in_flight = .None
+    effects.push(.Dispatch(anvil.contracts.Command { key: key, owner: .Compare, op: .Start(request) }))
+    effects
+}
+
+fn dispatch_revert(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    kind: RevertKind,
+    to_turn_id: str,
+    mut effects: Vec<anvil.contracts.Effect>,
+) {
+    if !s.open || s.revert_key is .Some(_) { return }
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return }
+    if s.selected_thread is .Some(selected) && selected != thread { return }
+    if to_turn_id.trim().len() == 0u64 { return }
+    let key = next_key(mut s, frame, thread.clone(), "revert", thread)
+    let request = anvil.contracts.RevertThreadRequest { to_turn_id: .Some(to_turn_id.clone()) }
+    s.revert_key = .Some(key.clone())
+    s.revert_request_id = .Some(key.request_id)
+    s.revert_kind = kind
+    s.revert_to_turn_id = to_turn_id.clone()
+    s.outcome = match kind { .RestoreOriginal => .Restoring, .AdoptCandidate => .Adopting }
+    s.error = .None
+    effects.push(.Dispatch(anvil.contracts.Command { key: key, owner: .Compare, op: .Revert(request) }))
+}
+
+fn keep_original(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if keep_blocked_reason(s) is .Some(_) { return effects }
+    let prior = match s.prior_active_leaf { .Some(p) => p.clone(), .None => return effects }
+    if s.selected_thread is .Some(selected) && s.thread_id is .Some(thread) && selected != thread {
+        return effects
+    }
+    let active = active_leaf(s)
+    if active is .Some(current) && current == prior {
+        if s.outcome is .RestoreFailed | .AdoptFailed | .Adopted | .Restoring {
+            s.outcome = .Restored
+            s.error = .None
+        }
+        return effects
+    }
+    if !snapshot_contains_turn(s, prior) {
+        s.outcome = .RestoreFailed
+        s.error = .Some("Could not restore the original branch: the prior active leaf is no longer in the saved snapshot.".clone())
+        return effects
+    }
+    dispatch_revert(mut s, frame, .RestoreOriginal, prior, mut effects)
+    effects
+}
+
+fn adopt_candidate(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if adopt_blocked_reason(s) is .Some(_) { return effects }
+    let candidate_id = match s.candidate_turn_id { .Some(id) => id, .None => return effects }
+    if candidate_id.trim().len() == 0u64 { return effects }
+    let candidate = match saved_candidate(s) { .Some(turn) => turn, .None => return effects }
+    if candidate.status != .Completed { return effects }
+    let active = active_leaf(s)
+    if active is .Some(current) && current == candidate_id {
+        if s.outcome is .AdoptFailed {
+            s.outcome = .Adopted
+            s.error = .None
+        }
+        return effects
+    }
+    dispatch_revert(mut s, frame, .AdoptCandidate, candidate_id, mut effects)
+    effects
+}
+
+fn retry_restore(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.open || s.outcome != .RestoreFailed || operation_pending(s) { return effects }
+    if s.selected_thread is .Some(selected) && s.thread_id is .Some(thread) && selected != thread {
+        return effects
+    }
+    let prior = match s.prior_active_leaf { .Some(p) => p.clone(), .None => return effects }
+    if prior.trim().len() == 0u64 { return effects }
+    dispatch_revert(mut s, frame, .RestoreOriginal, prior, mut effects)
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Approval decisions
+// ---------------------------------------------------------------------------
+
+fn approval_index(s: State, approval_id: str) -> Option<u64> {
+    for i in 0..s.approvals.len() {
+        if s.approvals[i].approval_id == approval_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn remove_approval_at(mut s: State, index: u64) {
+    let removed = try {
+        let _ = s.approvals.remove(index)?
+        true
+    } catch {
+        std.NotFound {} => false
+    }
+    let _ = removed
+}
+
+fn decide_approval(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    approval_id: str,
+    decision: anvil.contracts.ToolApprovalDecision,
+) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !s.open || s.approval_key is .Some(_) { return effects }
+    let index = match approval_index(s, approval_id) { .Some(i) => i, .None => return effects }
+    if s.approvals[index].decision_pending { return effects }
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return effects }
+    let key = next_key(mut s, frame, thread.clone(), "approve", approval_id.clone())
+    let request = anvil.contracts.ResolveToolApprovalRequest { decision: decision }
+    s.approvals[index].decision_pending = true
+    s.approvals[index].error = .None
+    s.approval_key = .Some(key.clone())
+    s.approval_in_flight = .Some(approval_id.clone())
+    effects.push(.Dispatch(anvil.contracts.Command { key: key, owner: .Compare, op: .Approve(request) }))
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation against saved snapshots
+// ---------------------------------------------------------------------------
+
+fn saved_turn(s: State, turn_id: str) -> Option<anvil.contracts.TurnRecord> {
+    match s.snapshot {
+        .Some(snap) => {
+            for turn in snap.turns {
+                if turn.id == turn_id { return .Some(turn.clone()) }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+fn install_snapshot(mut s: State, snapshot: anvil.contracts.ThreadSnapshot) {
+    let thread_matches = s.thread_id is .Some(thread) && thread == snapshot.thread.id
+    s.snapshot = .Some(snapshot.clone())
+    if !thread_matches { return }
+    // Correlate by client message id when the stream turn id was not yet bound.
+    if s.candidate_turn_id is .None {
+        if s.client_message_id is .Some(client_id) {
+            for turn in snapshot.turns {
+                if turn.client_message_id == client_id && turn.thread_id == snapshot.thread.id {
+                    s.candidate_turn_id = .Some(turn.id.clone())
+                    if turn.status != .Running {
+                        s.live = CandidateTurn {}
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if s.candidate_turn_id is .Some(candidate_id) {
+        for turn in snapshot.turns {
+            if turn.id == candidate_id && turn.status != .Running {
+                // Saved terminal turn replaces the live candidate surface.
+                s.live = CandidateTurn {}
+                break
+            }
+        }
+    }
+}
+
+fn reconcile_comparison_snapshot(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    mut effects: Vec<anvil.contracts.Effect>,
+) {
+    if !s.open || s.revert_key is .Some(_) { return }
+    if s.selected_thread is .Some(selected) && s.thread_id is .Some(thread) && selected != thread {
+        return
+    }
+    if !(s.phase is .Completed | .Failed) { return }
+    if !(s.outcome is .None | .AwaitingSnapshot) { return }
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return }
+    let candidate_id = match s.candidate_turn_id { .Some(id) => id, .None => return }
+    let snapshot = match s.snapshot {
+        .Some(snap) => if snap.thread.id == thread { snap.clone() } else { return }
+        .None => return
+    }
+    let candidate: Option<anvil.contracts.TurnRecord> = .None
+    for turn in snapshot.turns {
+        if turn.id == candidate_id {
+            candidate = .Some(turn.clone())
+            break
+        }
+    }
+    let candidate = match candidate {
+        .Some(turn) => turn
+        .None => {
+            if s.outcome != .AwaitingSnapshot {
+                s.outcome = .AwaitingSnapshot
+            }
+            return
+        }
+    }
+    if s.phase is .Failed && candidate.status == .Completed {
+        s.phase = .Completed
+        s.error = .None
+    }
+    if s.phase is .Completed && candidate.status != .Completed {
+        s.phase = .Failed
+        s.error = .Some("The comparison candidate ended ${ended_label(candidate.status)}. Only a completed candidate can be adopted; the original branch remains restorable.")
+    }
+    if candidate.status == .Running {
+        // Never auto-revert a turn the server still reports as running.
+        s.outcome = .RestoreFailed
+        s.error = .Some("Could not restore the original branch automatically: the candidate turn is still running on the server. Wait for it to finish, then refresh, retry restore or keep the original branch.")
+        return
+    }
+    let prior = s.prior_active_leaf.clone()
+    let active = snapshot.thread.active_leaf_turn_id.clone()
+    let restore_needed = match (prior.clone(), active) {
+        (.Some(p), .Some(a)) => p != a && a == candidate_id
+        _ => false
+    }
+    if restore_needed {
+        if prior is .Some(p) {
+            dispatch_revert(mut s, frame, .RestoreOriginal, p.clone(), mut effects)
+            return
+        }
+    }
+    if s.outcome != .Restored {
+        s.outcome = .Restored
+    }
+}
+
+fn apply_revert_reply(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    kind: RevertKind,
+    to_turn_id: str,
+    snapshot: anvil.contracts.ThreadSnapshot,
+) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return effects }
+    if snapshot.thread.id != thread {
+        s.outcome = match kind { .RestoreOriginal => .RestoreFailed, .AdoptCandidate => .AdoptFailed }
+        s.error = .Some(match kind {
+            .RestoreOriginal => "Could not restore the original branch: unexpected server response. The original and candidate branches are preserved; retry restore."
+            .AdoptCandidate => "Could not adopt the candidate branch: unexpected server response. Both branches were preserved."
+        })
+        return effects
+    }
+    install_snapshot(mut s, snapshot)
+    let active = active_leaf(s)
+    match kind {
+        .RestoreOriginal => {
+            if active is .Some(current) && current == to_turn_id {
+                s.outcome = .Restored
+                s.error = .None
+            } else {
+                s.outcome = .AwaitingSnapshot
+                reconcile_comparison_snapshot(mut s, frame, mut effects)
+            }
+        }
+        .AdoptCandidate => {
+            if active is .Some(current) && current == to_turn_id {
+                s.outcome = .Adopted
+                s.error = .None
+            } else {
+                s.outcome = .AdoptFailed
+                s.error = .Some("Could not confirm the candidate branch after a newer snapshot arrived. Retry adopt or keep the original branch.".clone())
+            }
+        }
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Stream events
+// ---------------------------------------------------------------------------
+
+fn item_index(items: Vec<CandidateItem>, id: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn ensure_item(mut live: CandidateTurn, id: str, role: anvil.contracts.ItemDisplayRole, kind: anvil.contracts.TurnItemKind) -> u64 {
+    if item_index(live.items, id) is .Some(i) { return i }
+    let index = live.items.len()
+    live.items.push(CandidateItem { id: id.clone(), role: role, kind: kind })
+    index
+}
+
+fn apply_stream_event(mut s: State, event: anvil.contracts.TurnEvent) -> bool {
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return false }
+    match event {
+        .TurnStarted { thread_id, turn_id, resolved_model_id, escalated_from_model_id, route, .. } => {
+            if thread_id != thread { return false }
+            if !s.live.active { s.live = CandidateTurn { active: true } }
+            s.live.active = true
+            s.live.turn_id = turn_id.clone()
+            s.live.status = .Running
+            s.live.route = .Some(route.clone())
+            s.live.resolved_model_id = resolved_model_id.clone()
+            s.live.escalated_from_model_id = escalated_from_model_id.clone()
+            s.candidate_turn_id = .Some(turn_id.clone())
+            if resolved_model_id is .Some(model) {
+                s.candidate_resolved_model_id = .Some(model.clone())
+            }
+            if escalated_from_model_id is .Some(model) {
+                s.candidate_escalated_from_model_id = .Some(model.clone())
+            }
+            if s.phase is .Starting { s.phase = .Streaming }
+            true
+        }
+        .TurnStage { thread_id, stage, .. } => {
+            if thread_id != thread { return false }
+            if s.live.active { s.live.stage = .Some(stage) }
+            false
+        }
+        .ItemStarted { thread_id, item_id, role, item_kind, .. } => {
+            if thread_id != thread { return false }
+            if !s.live.active { s.live = CandidateTurn { active: true } }
+            let idx = ensure_item(mut s.live, item_id.clone(), role, item_kind)
+            s.live.items[idx].completed = false
+            true
+        }
+        .AgentMessageDelta { thread_id, item_id, delta, .. } => {
+            if thread_id != thread { return false }
+            if !s.live.active { s.live = CandidateTurn { active: true } }
+            let idx = ensure_item(mut s.live, item_id.clone(), .Bubble, .AgentMessage)
+            s.live.items[idx].text.push(delta.clone())
+            true
+        }
+        .AgentMessageReplace { thread_id, item_id, text, .. } => {
+            if thread_id != thread { return false }
+            if !s.live.active { s.live = CandidateTurn { active: true } }
+            let idx = ensure_item(mut s.live, item_id.clone(), .Bubble, .AgentMessage)
+            s.live.items[idx].text = text.clone()
+            true
+        }
+        .ReasoningSummaryDelta { thread_id, item_id, summary_index, delta, .. } => {
+            if thread_id != thread { return false }
+            if !s.live.active { s.live = CandidateTurn { active: true } }
+            let idx = ensure_item(mut s.live, item_id.clone(), .Work, .ReasoningSummary)
+            s.live.items[idx].summary_index = .Some(summary_index)
+            s.live.items[idx].text.push(delta.clone())
+            true
+        }
+        .ToolOutputDelta { thread_id, item_id, delta, .. } => {
+            if thread_id != thread { return false }
+            if !s.live.active { s.live = CandidateTurn { active: true } }
+            let idx = ensure_item(mut s.live, item_id.clone(), .Work, .ToolCall)
+            s.live.items[idx].text.push(delta.clone())
+            true
+        }
+        .ArtifactDelta { thread_id, item_id, artifact_id, mime_type, title, delta, .. } => {
+            if thread_id != thread { return false }
+            if !s.live.active { s.live = CandidateTurn { active: true } }
+            let idx = ensure_item(mut s.live, item_id.clone(), .Work, .Artifact)
+            s.live.items[idx].artifact_id = .Some(artifact_id.clone())
+            s.live.items[idx].mime_type = .Some(mime_type.clone())
+            s.live.items[idx].title = .Some(title.clone())
+            s.live.items[idx].text.push(delta.clone())
+            true
+        }
+        .ItemCompleted { thread_id, item_id, .. } => {
+            if thread_id != thread { return false }
+            if item_index(s.live.items, item_id) is .Some(idx) {
+                s.live.items[idx].completed = true
+            }
+            true
+        }
+        .SourceRegistered { thread_id, source, .. } => {
+            if thread_id != thread { return false }
+            let exists = false
+            for existing in s.live.sources {
+                if existing.id == source.id { exists = true; break }
+            }
+            if !exists { s.live.sources.push(source.clone()) }
+            true
+        }
+        .MemoryApplied { thread_id, citations, .. } => {
+            if thread_id != thread { return false }
+            s.live.memory_citations = citations.clone()
+            true
+        }
+        .AttemptRecorded { thread_id, attempt, .. } => {
+            if thread_id != thread { return false }
+            s.live.attempts.push(attempt.clone())
+            true
+        }
+        .Followups { thread_id, suggestions, .. } => {
+            if thread_id != thread { return false }
+            s.live.followups = suggestions.clone()
+            true
+        }
+        .ApprovalRequired { thread_id, item_id, approval_id, server, tool_name, args_preview, reason, .. } => {
+            if thread_id != thread { return false }
+            if approval_index(s, approval_id) is .None {
+                s.approvals.push(PendingApproval {
+                    approval_id: approval_id.clone()
+                    item_id: item_id.clone()
+                    server: server.clone()
+                    tool_name: tool_name.clone()
+                    args_preview: args_preview.clone()
+                    reason: reason.clone()
+                })
+            }
+            true
+        }
+        .ApprovalResolved { thread_id, approval_id, .. } => {
+            if thread_id != thread { return false }
+            if approval_index(s, approval_id) is .Some(idx) {
+                remove_approval_at(mut s, idx)
+            }
+            if s.approval_in_flight is .Some(id) && id == approval_id {
+                s.approval_in_flight = .None
+                s.approval_key = .None
+            }
+            true
+        }
+        .TurnCompleted { thread_id, status, usage, error, .. } => {
+            if thread_id != thread { return false }
+            if s.live.active {
+                s.live.status = match status {
+                    .Completed => .Completed
+                    .Interrupted => .Interrupted
+                    .Failed => .Failed
+                }
+                if usage is .Some(u) { s.live.usage = .Some(u.clone()) }
+                s.live.error = error.clone()
+                s.live.completed_event = true
+            }
+            true
+        }
+        .Unknown { .. } => false
+    }
+}
+
+fn start_failed_message(fault: anvil.contracts.Fault) -> str {
+    if fault.kind is .Http && fault.http_status is .Some(409) {
+        "Could not start the comparison candidate: the server reported a conflict (HTTP 409). Wait for the active turn to finish, then try again.".clone()
+    } else {
+        "Could not start the comparison candidate: ${fault.message}"
+    }
+}
+
+fn dispatch_completion_snapshot(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    mut effects: Vec<anvil.contracts.Effect>,
+) {
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return }
+    if s.snapshot_key is .Some(_) {
+        // Replace an older refresh rather than tracking two.
+        if s.snapshot_key is .Some(old) { effects.push(.Cancel(old.clone())) }
+        s.snapshot_key = .None
+        s.snapshot_request_id = .None
+    }
+    let key = next_key(mut s, frame, thread.clone(), "snapshot", thread)
+    s.snapshot_key = .Some(key.clone())
+    s.snapshot_request_id = .Some(key.request_id)
+    effects.push(.Dispatch(anvil.contracts.Command { key: key, owner: .Compare, op: .Snapshot }))
+}
+
+fn stream_closed(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    stream_error: Option<anvil.contracts.Fault>,
+    mut effects: Vec<anvil.contracts.Effect>,
+) {
+    if !s.open || s.start_key is .None { return }
+    let thread = match s.thread_id { .Some(t) => t.clone(), .None => return }
+    let saved_status: Option<anvil.contracts.TurnStatus> = match s.candidate_turn_id {
+        .Some(id) => match saved_turn(s, id) {
+            .Some(turn) => if turn.status != .Running { .Some(turn.status) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let live_status: Option<anvil.contracts.TurnStatus> = if s.live.active && s.live.completed_event {
+        .Some(s.live.status)
+    } else {
+        .None
+    }
+    let known_status: Option<anvil.contracts.TurnStatus> = match live_status {
+        .Some(st) => Option.Some(st)
+        .None => saved_status
+    }
+    if s.candidate_turn_id is .None && s.live.active && s.live.turn_id.trim().len() > 0u64 {
+        s.candidate_turn_id = .Some(s.live.turn_id.trim().clone())
+    }
+    s.start_key = .None
+    s.request_id = .None
+    if s.live.active {
+        if s.live.resolved_model_id.clone() is .Some(m) { s.candidate_resolved_model_id = .Some(m) }
+        if s.live.escalated_from_model_id.clone() is .Some(m) { s.candidate_escalated_from_model_id = .Some(m) }
+    }
+    match known_status {
+        .Some(anvil.contracts.TurnStatus.Completed) => {
+            s.phase = .Completed
+            s.error = .None
+        }
+        .Some(_) => {
+            s.phase = .Failed
+            s.error = .None
+        }
+        .None => {
+            let message = match stream_error {
+                .Some(fault) => fault.message
+                .None => match s.candidate_turn_id {
+                    .Some(id) => "event stream ended without a matching `turn/completed` for turn ${id}.".clone()
+                    .None => "event stream ended without a matching `turn/completed` event.".clone()
+                }
+            }
+            if s.live.active {
+                if s.live.status is .Running { s.live.status = .Failed }
+                s.live.stream_failed = true
+                s.error = .None
+            } else {
+                s.error = .Some(message)
+            }
+            s.phase = .Failed
+        }
+    }
+    if s.candidate_turn_id is .Some(_) {
+        s.outcome = .AwaitingSnapshot
+        s.revert_key = .None
+        s.revert_request_id = .None
+        dispatch_completion_snapshot(mut s, frame, mut effects)
+    } else {
+        s.outcome = .None
+        s.revert_key = .None
+        s.revert_request_id = .None
+    }
+    // The thread/stream correlation id is only needed while reconciling.
+    let _ = thread
+}
+
+// ---------------------------------------------------------------------------
+// Receive backend messages
+// ---------------------------------------------------------------------------
+
+pub fn receive(
+    mut s: State,
+    msg: anvil.contracts.BackendMsg,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if msg.owner != .Compare { return effects }
+    if !same_session(msg, frame) { return effects }
+    let request_id = msg.key.request_id
+    let scope_thread = msg.key.scope.thread_id.clone()
+    let reply = msg.reply
+    match reply {
+        .Models(catalog) => {
+            if key_matches(s.open_catalog_key.clone(), request_id, "models") {
+                s.open_catalog_key = .None
+                s.catalog = .Some(catalog.clone())
+                let pending_thread_opt = s.pending_open_thread.clone()
+                let pending_turn_opt = s.pending_open_turn.clone()
+                if pending_thread_opt is .Some(thread) && pending_turn_opt is .Some(turn) {
+                    if s.open_snapshot_key is .None {
+                        let snapshot_ready: Option<anvil.contracts.ThreadSnapshot> = match s.snapshot {
+                            .Some(snap) => if snap.thread.id == thread { .Some(snap.clone()) } else { .None }
+                            .None => .None
+                        }
+                        if snapshot_ready is .Some(snapshot_now) {
+                            let catalog_now = catalog.clone()
+                            let _ = open_with_snapshot(mut s, snapshot_now, catalog_now, thread.clone(), turn.clone(), .None)
+                        }
+                    }
+                }
+            }
+            effects
+        }
+        .Snapshot(snapshot) => {
+            // 1. Revert reply belongs to the dialog's restore/adopt.
+            if key_matches(s.revert_key.clone(), request_id, "revert") {
+                let kind = s.revert_kind;
+                let target = s.revert_to_turn_id.clone()
+                s.revert_key = .None
+                s.revert_request_id = .None
+                if !s.open || s.thread_id != .Some(snapshot.thread.id.clone()) {
+                    return effects
+                }
+                return apply_revert_reply(mut s, frame, kind, target, snapshot)
+            }
+            // 2. Completion refresh reply.
+            if key_matches(s.snapshot_key.clone(), request_id, "snapshot") {
+                s.snapshot_key = .None
+                s.snapshot_request_id = .None
+                if !s.open || s.thread_id != .Some(snapshot.thread.id.clone()) {
+                    return effects
+                }
+                let candidate_id = s.candidate_turn_id.clone()
+                let candidate_present = false
+                if candidate_id is .Some(id) {
+                    for turn in snapshot.turns {
+                        if turn.id == id { candidate_present = true; break }
+                    }
+                }
+                if !candidate_present && s.outcome is .AwaitingSnapshot {
+                    // A stream can die before the server persists its turn; settle instead of wedging.
+                    s.snapshot = .Some(snapshot.clone())
+                    s.outcome = .Restored
+                    s.error = .None
+                    return effects
+                }
+                install_snapshot(mut s, snapshot)
+                reconcile_comparison_snapshot(mut s, frame, mut effects)
+                return effects
+            }
+            // 3. Pending open load.
+            if key_matches(s.open_snapshot_key.clone(), request_id, "snapshot") {
+                s.open_snapshot_key = .None
+                let pending_thread_opt = s.pending_open_thread.clone()
+                let pending_turn_opt = s.pending_open_turn.clone()
+                let catalog_opt: Option<anvil.contracts.ModelCatalog> = match s.catalog { .Some(c) => .Some(c.clone()), .None => .None }
+                if pending_thread_opt is .Some(thread) && thread == snapshot.thread.id {
+                    if catalog_opt is .Some(catalog_now) && pending_turn_opt is .Some(turn) {
+                        let snapshot_now = snapshot.clone()
+                        let _ = open_with_snapshot(mut s, snapshot_now, catalog_now.clone(), thread.clone(), turn.clone(), .None)
+                    } else {
+                        s.snapshot = .Some(snapshot.clone())
+                    }
+                }
+                return effects
+            }
+            // 4. Any snapshot for the compared thread can retire a stream once it persists the turn.
+            if s.open && s.thread_id is .Some(thread) && thread == snapshot.thread.id {
+                let was_streaming = (s.phase is .Starting | .Streaming) && s.start_key is .Some(_)
+                install_snapshot(mut s, snapshot)
+                if was_streaming {
+                    let persisted_terminal = false
+                    if s.candidate_turn_id is .Some(id) {
+                        if saved_turn(s, id) is .Some(turn) {
+                            if turn.status != .Running { persisted_terminal = true }
+                        }
+                    }
+                    if persisted_terminal {
+                        if s.start_key is .Some(key) {
+                            effects.push(.Cancel(key.clone()))
+                        }
+                        s.start_key = .None
+                        s.request_id = .None
+                        let status = match s.candidate_turn_id {
+                            .Some(id) => match saved_turn(s, id) {
+                                .Some(turn) => turn.status
+                                .None => anvil.contracts.TurnStatus.Running
+                            }
+                            .None => anvil.contracts.TurnStatus.Running
+                        }
+                        if status == .Completed {
+                            s.phase = .Completed
+                            s.error = .None
+                        } else {
+                            s.phase = .Failed
+                            s.error = .None
+                        }
+                        s.outcome = .AwaitingSnapshot
+                        reconcile_comparison_snapshot(mut s, frame, mut effects)
+                    }
+                }
+            }
+            effects
+        }
+        .Accepted(seq) => {
+            if key_matches(s.start_key.clone(), request_id, "start") && s.phase is .Starting {
+                match scope_thread {
+                    .Some(t) => {
+                        if s.thread_id == .Some(t) {
+                            s.phase = .Streaming
+                            s.error = .None
+                            if !s.live.active { s.live = CandidateTurn { active: true } }
+                        } else if s.open {
+                            s.start_key = .None
+                            s.request_id = .None
+                            s.phase = .Idle
+                            s.error = .Some("Could not start the comparison candidate: the server accepted a turn on a different conversation.".clone())
+                            s.live = CandidateTurn {}
+                        }
+                    }
+                    .None => {
+                        s.start_key = .None
+                        s.request_id = .None
+                        s.phase = .Idle
+                        s.error = .Some("Could not start the comparison candidate: the server accepted a turn on a different conversation.".clone())
+                        s.live = CandidateTurn {}
+                    }
+                }
+            }
+            let _ = seq
+            effects
+        }
+        .Packet { seq, event } => {
+            if key_matches(s.start_key.clone(), request_id, "start") && s.open {
+                let changed = apply_stream_event(mut s, event)
+                if changed && s.phase is .Starting {
+                    s.phase = .Streaming
+                }
+            }
+            let _ = seq
+            effects
+        }
+        .Closed { error, .. } => {
+            if key_matches(s.start_key.clone(), request_id, "start") && s.open {
+                stream_closed(mut s, frame, error.clone(), mut effects)
+                return effects
+            }
+            effects
+        }
+        .Failed(fault) => {
+            if key_matches(s.start_key.clone(), request_id, "start") {
+                if s.phase is .Starting {
+                    s.start_key = .None
+                    s.request_id = .None
+                    s.phase = .Idle
+                    s.outcome = .None
+                    s.error = .Some(start_failed_message(fault))
+                    s.live = CandidateTurn {}
+                    s.candidate_turn_id = .None
+                    s.client_message_id = .None
+                    return effects
+                }
+                // Failure while streaming behaves like a truncated stream.
+                stream_closed(mut s, frame, .Some(fault.clone()), mut effects)
+                return effects
+            }
+            if key_matches(s.revert_key.clone(), request_id, "revert") {
+                let kind = s.revert_kind
+                let target = s.revert_to_turn_id.clone()
+                s.revert_key = .None
+                s.revert_request_id = .None
+                let _ = target
+                if !s.open { return effects }
+                let message = fault.message.clone()
+                match kind {
+                    .RestoreOriginal => {
+                        s.outcome = .RestoreFailed
+                        s.error = .Some("Could not restore the original branch: ${message}. The original and candidate branches are preserved; retry restore.")
+                    }
+                    .AdoptCandidate => {
+                        s.outcome = .AdoptFailed
+                        s.error = .Some("Could not adopt the candidate branch: ${message}. The original branch remains available.")
+                    }
+                }
+                return effects
+            }
+            if key_matches(s.snapshot_key.clone(), request_id, "snapshot") {
+                s.snapshot_key = .None
+                s.snapshot_request_id = .None
+                if s.open && s.outcome is .AwaitingSnapshot {
+                    s.outcome = .RestoreFailed
+                    s.error = .Some("Could not refresh the completed candidate snapshot: ${fault.message}. Retry restore to reconcile the original branch.")
+                }
+                return effects
+            }
+            if key_matches(s.approval_key.clone(), request_id, "approve") {
+                s.approval_key = .None
+                let id_opt = s.approval_in_flight.clone()
+                s.approval_in_flight = .None
+                if id_opt is .Some(id) {
+                    if approval_index(s, id) is .Some(idx) {
+                        s.approvals[idx].decision_pending = false
+                        s.approvals[idx].error = .Some("Approval failed: ${fault.message}")
+                    }
+                }
+            }
+            effects
+        }
+        .Flag(ok) => {
+            if key_matches(s.approval_key.clone(), request_id, "approve") {
+                s.approval_key = .None
+                let id_opt = s.approval_in_flight.clone()
+                s.approval_in_flight = .None
+                if id_opt is .Some(id) {
+                    if approval_index(s, id) is .Some(idx) {
+                        if ok {
+                            remove_approval_at(mut s, idx)
+                        } else {
+                            s.approvals[idx].decision_pending = false
+                            s.approvals[idx].error = .Some("The approval decision was not accepted. Try again.".clone())
+                        }
+                    }
+                }
+            }
+            effects
+        }
+        _ => effects
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Intents
+// ---------------------------------------------------------------------------
+
+pub fn update(
+    mut s: State,
+    intent: anvil.contracts.Intent,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    match intent {
+        .SelectThread(id) => {
+            let trimmed = id.trim()
+            if trimmed.len() == 0u64 {
+                if s.open {
+                    effects = dismiss_impl(mut s, frame, true)
+                }
+                s.selected_thread = .None
+                return effects
+            }
+            if s.open && s.thread_id is .Some(thread) && thread != trimmed {
+                effects = dismiss_impl(mut s, frame, true)
+            }
+            if s.pending_open_thread is .Some(thread) && thread != trimmed {
+                if s.open_snapshot_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+                if s.open_catalog_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+                s.open_snapshot_key = .None
+                s.open_catalog_key = .None
+                s.pending_open_thread = .None
+                s.pending_open_turn = .None
+            }
+            s.selected_thread = .Some(trimmed.clone())
+            effects
+        }
+        .Activate { owner, control, value } => {
+            if owner != .Compare { return effects }
+            if control == CONTROL_OPEN {
+                let parsed = parse_open_value(value.clone())
+                let (thread, turn) = match parsed { .Some((t, u)) => (t, u), .None => return effects }
+                if open_blocked_reason(s, thread, turn) is .Some(_) { return effects }
+                if s.snapshot is .Some(snap) && snap.thread.id == thread && s.catalog is .Some(_) {
+                    let _ = open(mut s, thread, turn, .None)
+                    return effects
+                }
+                if s.pending_open_thread is .Some(_) {
+                    if s.open_snapshot_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+                    if s.open_catalog_key is .Some(key) { effects.push(.Cancel(key.clone())) }
+                }
+                s.pending_open_thread = .Some(thread.clone())
+                s.pending_open_turn = .Some(turn)
+                let snap_key = next_key(mut s, frame, thread.clone(), "snapshot", thread.clone())
+                let cat_key = next_key(mut s, frame, thread.clone(), "models", thread)
+                s.open_snapshot_key = .Some(snap_key.clone())
+                s.open_catalog_key = .Some(cat_key.clone())
+                effects.push(.Dispatch(anvil.contracts.Command { key: snap_key, owner: .Compare, op: .Snapshot }))
+                effects.push(.Dispatch(anvil.contracts.Command { key: cat_key, owner: .Compare, op: .Models }))
+                effects
+            } else if control == CONTROL_CLOSE {
+                if close_blocked_reason(s) is .Some(_) { return effects }
+                dismiss_impl(mut s, frame, false)
+            } else if control == CONTROL_RUN {
+                start_candidate(mut s, frame)
+            } else if control == CONTROL_VERIFY {
+                let _ = toggle_verify(mut s)
+                effects
+            } else if control == CONTROL_SELECT_MODEL {
+                let _ = select_model(mut s, value.clone())
+                effects
+            } else if control == CONTROL_KEEP_ORIGINAL {
+                keep_original(mut s, frame)
+            } else if control == CONTROL_ADOPT_CANDIDATE {
+                adopt_candidate(mut s, frame)
+            } else if control == CONTROL_RETRY_RESTORE {
+                retry_restore(mut s, frame)
+            } else if control == CONTROL_APPROVAL_APPROVE {
+                decide_approval(mut s, frame, value.clone(), .Approve)
+            } else if control == CONTROL_APPROVAL_ALWAYS {
+                decide_approval(mut s, frame, value.clone(), .AlwaysAllowSession)
+            } else if control == CONTROL_APPROVAL_DENY {
+                decide_approval(mut s, frame, value.clone(), .Deny)
+            } else if control == CONTROL_SET_BUSY {
+                s.thread_busy = value.trim() == "1"
+                effects
+            } else {
+                effects
+            }
+        }
+        .Tick(_) | .Navigate(_) | .Submit(_) | .Steer(_) | .Stop(_) => effects
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic scenes (zero network, zero persistence)
+// ---------------------------------------------------------------------------
+
+fn scene_thread(id: str, title: str, active_leaf: Option<str>, updated_at: str) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone()
+        user_id: "local"
+        project_id: .Some("project-1")
+        title: title.clone()
+        memory_mode: .Full
+        active_leaf_turn_id: active_leaf.clone()
+        created_at: "2026-12-18T10:00:00.000Z"
+        updated_at: updated_at.clone()
+    }
+}
+
+fn scene_usage(input_tokens: u64, output_tokens: u64, reasoning: Option<u64>) -> anvil.contracts.TokenUsage {
+    let total = input_tokens + output_tokens
+    anvil.contracts.TokenUsage {
+        input_tokens: input_tokens
+        output_tokens: output_tokens
+        reasoning_tokens: reasoning
+        cached_input_tokens: .None
+        total_tokens: total
+        cost_usd: .None
+    }
+}
+
+fn scene_item(turn_id: str, id: str, seq: u64, kind: anvil.contracts.TurnItemKind, text: str) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone()
+        turn_id: turn_id.clone()
+        seq: seq
+        role: .Bubble
+        kind: kind
+        content: anvil.contracts.TurnItemContent { text: text.clone() }
+        created_at: "2026-12-18T10:00:00.000Z"
+    }
+}
+
+fn scene_turn(thread_id: str, id: str, parent: Option<str>, prompt: str, answer: str, model: str) -> anvil.contracts.TurnRecord {
+    anvil.contracts.TurnRecord {
+        id: id.clone()
+        thread_id: thread_id.clone()
+        parent_turn_id: parent.clone()
+        client_message_id: "client-${id}"
+        user_text: prompt.clone()
+        status: .Completed
+        route: .None
+        model_id: model.clone()
+        usage: .None
+        error: .None
+        created_at: "2026-12-18T10:00:00.000Z"
+        completed_at: .Some("2026-12-18T10:00:05.000Z")
+        items: [
+            scene_item(id, "item-${id}-user", 1u64, .UserMessage, prompt)
+            scene_item(id, "item-${id}-answer", 2u64, .AgentMessage, answer)
+        ]
+        sources: []
+    }
+}
+
+fn scene_profile(id: str, provider: str) -> anvil.contracts.ModelProfile {
+    anvil.contracts.ModelProfile {
+        id: id.clone()
+        provider: provider.clone()
+        tier: .Some(.Balanced)
+        context_window: 128000u64
+        effective_context_budget: 96000u64
+        capabilities: anvil.contracts.ModelCapabilities {
+            native_reasoning: true
+            strict_json_schema: false
+            parallel_tool_calls: false
+            vision: false
+        }
+        calibration: anvil.contracts.ModelCalibration {
+            verbosity_bias: .Balanced
+            needs_explicit_outline_on_deep: false
+            needs_critic_on_deep: false
+            recommended_temperature: 0.2
+            max_tool_schema_depth: 0u64
+            helper_max_output_tokens: .None
+        }
+    }
+}
+
+fn scene_catalog() -> anvil.contracts.ModelCatalog {
+    anvil.contracts.ModelCatalog {
+        default_model_id: "opencode-go/deepseek-v4.1-flash"
+        models: [
+            scene_profile("opencode-go/deepseek-v4.1-flash", "opencode-go")
+            scene_profile("opencode-go/glm-5", "opencode-go")
+            scene_profile("github-copilot/gpt-5.1", "github-copilot")
+        ]
+        skills: []
+    }
+}
+
+/// Deterministic streaming comparison scene: saved original visible beside a
+/// read-only-memory candidate with one actionable approval. No runtime calls.
+pub fn compare_scene() -> State {
+    let thread = scene_thread("thread-compare", "Comparison review", .Some("turn-compare-original"), "2026-12-18T13:00:00.000Z")
+    let root = scene_turn(
+        "thread-compare",
+        "turn-compare-root",
+        .None,
+        "Which local database should the desktop client use?",
+        "SQLite remains the simplest local choice before comparing two answers.",
+        "opencode-go/deepseek-v4.1-flash",
+    )
+    let original = scene_turn(
+        "thread-compare",
+        "turn-compare-original",
+        .Some("turn-compare-root"),
+        "Use bun:sqlite and focus the comparison on Windows.",
+        "**Original answer:** bun:sqlite keeps the comparison focused on Windows backup and WAL behavior.",
+        "opencode-go/deepseek-v4.1-flash",
+    )
+    original.usage = .Some(scene_usage(1280u64, 342u64, .Some(64u64)))
+    let catalog = scene_catalog()
+    let snapshot = anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: [root, original.clone()]
+        active_path_turn_ids: ["turn-compare-root".clone(), "turn-compare-original".clone()]
+    }
+    let live = CandidateTurn {
+        active: true
+        turn_id: "turn-compare-candidate"
+        status: .Running
+        resolved_model_id: .Some("github-copilot/gpt-5.1")
+        escalated_from_model_id: .Some("opencode-go/glm-5")
+        items: [
+            CandidateItem {
+                id: "itm-compare-candidate-answer"
+                role: .Bubble
+                kind: .AgentMessage
+                text: "The comparison candidate is streaming a Windows-focused bun:sqlite answer beside the saved original."
+            }
+        ]
+    }
+    State {
+        open: true
+        thread_id: .Some("thread-compare")
+        original_turn_id: .Some("turn-compare-original")
+        original: .Some(original)
+        prior_active_leaf: .Some("turn-compare-original")
+        model_id: .Some("opencode-go/glm-5")
+        phase: .Streaming
+        outcome: .None
+        session: 1u64
+        candidate_turn_id: .Some("turn-compare-candidate")
+        candidate_resolved_model_id: .Some("github-copilot/gpt-5.1")
+        candidate_escalated_from_model_id: .Some("opencode-go/glm-5")
+        client_message_id: .Some("msg-compare-candidate")
+        selected_thread: .Some("thread-compare")
+        catalog: .Some(catalog)
+        snapshot: .Some(snapshot)
+        live: live
+        approvals: [
+            PendingApproval {
+                approval_id: "apr_scene_compare"
+                item_id: "itm-compare-candidate-tool"
+                server: "filesystem"
+                tool_name: "write_file"
+                args_preview: "{\"path\":\"comparison.md\"}"
+                reason: "The candidate wants to write a comparison report."
+            }
+        ]
+    }
+}
+
+/// Deterministic post-comparison scene: original branch active, completed
+/// candidate branch preserved, explicit Keep original / Adopt candidate controls.
+pub fn adopt_scene() -> State {
+    let thread = scene_thread("thread-adopt", "Comparison result review", .Some("turn-adopt-original"), "2026-12-18T14:00:00.000Z")
+    let root = scene_turn(
+        "thread-adopt",
+        "turn-adopt-root",
+        .None,
+        "Which local database should the Windows desktop client use?",
+        "bun:sqlite remains the baseline for the local desktop client.",
+        "opencode-go/deepseek-v4.1-flash",
+    )
+    let original = scene_turn(
+        "thread-adopt",
+        "turn-adopt-original",
+        .Some("turn-adopt-root"),
+        "Compare bun:sqlite WAL behavior with a reviewed candidate.",
+        "**Original answer:** keep bun:sqlite WAL mode as the shipped default for Windows backup safety.",
+        "opencode-go/deepseek-v4.1-flash",
+    )
+    original.usage = .Some(scene_usage(1280u64, 342u64, .Some(64u64)))
+    let candidate = scene_turn(
+        "thread-adopt",
+        "turn-adopt-candidate",
+        .Some("turn-adopt-root"),
+        "Compare bun:sqlite WAL behavior with a reviewed candidate.",
+        "**Candidate answer:** completed comparison run with an alternative WAL checkpoint schedule.",
+        "github-copilot/gpt-5.1",
+    )
+    candidate.client_message_id = "desktop-adopt-candidate".clone()
+    candidate.usage = .Some(scene_usage(1234u64, 567u64, .Some(89u64)))
+    let catalog = scene_catalog()
+    let snapshot = anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: [root, original.clone(), candidate]
+        active_path_turn_ids: ["turn-adopt-root".clone(), "turn-adopt-original".clone()]
+    }
+    State {
+        open: true
+        thread_id: .Some("thread-adopt")
+        original_turn_id: .Some("turn-adopt-original")
+        original: .Some(original)
+        prior_active_leaf: .Some("turn-adopt-original")
+        model_id: .Some("opencode-go/glm-5")
+        phase: .Completed
+        outcome: .Restored
+        session: 1u64
+        candidate_turn_id: .Some("turn-adopt-candidate")
+        candidate_resolved_model_id: .Some("github-copilot/gpt-5.1")
+        candidate_escalated_from_model_id: .Some("opencode-go/glm-5")
+        client_message_id: .Some("desktop-adopt-candidate")
+        selected_thread: .Some("thread-adopt")
+        catalog: .Some(catalog)
+        snapshot: .Some(snapshot)
+    }
+}

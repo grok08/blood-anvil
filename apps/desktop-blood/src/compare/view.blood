@@ -1,0 +1,526 @@
+﻿namespace anvil.compare
+
+// Native view for the comparison split view (10.01 / 10.02).
+// Pure presentation over lane-local State: no host, file or network calls.
+
+fn activate(control: str, value: str) -> anvil.contracts.Intent {
+    .Activate { owner: .Compare, control: control.clone(), value: value.clone() }
+}
+
+fn action_button(
+    mut v: ui.View<anvil.contracts.Intent>,
+    dark: bool,
+    key: str,
+    label: str,
+    description: str,
+    enabled: bool,
+    primary: bool,
+    selected: bool,
+    control: str,
+    value: str,
+) {
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let font = ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    if enabled {
+        let bg = if primary { t.accent } else if selected { t.border } else { t.surface }
+        let fg = if primary { ui.Color.from_rgb(0xffffffu32, 1.0) } else { t.text }
+        let st = v.style(ui.Style {
+            bg: .Some(bg)
+            border_w: 1.0
+            border: .Some(t.border)
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 4.0)
+            font: font
+            color: .Some(fg)
+            hover_bg: .Some(if primary { bg } else { t.border })
+            pressed_bg: .Some(if primary { bg } else { t.border })
+        })
+        v.button_styled(key, label, st, activate(control, value))
+        v.describe_click_label(description)
+        if selected {
+            v.describe(ui.SELECTED, description)
+        } else {
+            v.describe(0u8, description)
+        }
+    } else {
+        let label_st = v.style(ui.Style { font: font, color: .Some(t.muted) })
+        let box_st = v.style(ui.Style {
+            bg: .Some(t.surface)
+            border_w: 1.0
+            border: .Some(t.border)
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 4.0)
+            opacity: 0.6
+        })
+        v.row(key, ui.Box { style: box_st, w: .Hug, h: .Fixed { pt: 28.0 }, align: .Center }) { mut v =>
+            v.text_box("label", label, .Hug, .Hug, label_st)
+        }
+        v.describe(ui.DISABLED, description)
+    }
+}
+
+fn render_original_items(
+    mut v: ui.View<anvil.contracts.Intent>,
+    original: anvil.contracts.TurnRecord,
+    dark: bool,
+) {
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let item_st = v.style(ui.Style {
+        font: ui.Font.body()
+        color: .Some(t.text)
+    })
+    let items = Vec.new<anvil.contracts.TurnItemRecord>()
+    for item in original.items {
+        if item.kind == .AgentMessage && item.content.text.len() > 0u64 {
+            items.push(item.clone())
+        }
+    }
+    items.sort_by { a, b => a.seq.cmp(b.seq) }
+    for item in items {
+        v.text_box("compare-original-${item.id}", item.content.text.clone(), .Fill, .Hug, item_st)
+    }
+}
+
+fn approval_card(
+    mut v: ui.View<anvil.contracts.Intent>,
+    approval: PendingApproval,
+    dark: bool,
+) {
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let card_key = compare_approval_card_key(approval.approval_id)
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.muted)
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+    let warn_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(t.muted)
+    })
+    let body_st = v.style(ui.Style { font: ui.Font.body(), color: .Some(t.text) })
+    let danger_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.accent) })
+    let busy = approval.decision_pending
+    let enabled = !busy
+    v.col(card_key.clone(), ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.describe_live_polite()
+        let heading_key = "${card_key}-heading"
+        v.text_box(heading_key, "Approval required \u{2022} ${approval.server} \u{2022} ${approval.tool_name}", .Fill, .Hug, warn_st)
+        let reason_key = "${card_key}-reason"
+        v.text_box(reason_key, approval.reason.clone(), .Fill, .Hug, body_st)
+        let args_key = "${card_key}-args"
+        v.text_box(args_key, approval.args_preview.clone(), .Fill, .Hug, body_st)
+        if busy {
+            let pending_key = "${card_key}-pending"
+            v.text_box(pending_key, "Submitting decision\u{2026}", .Fill, .Hug, warn_st)
+        }
+        if approval.error is .Some(message) {
+            let error_key = "${card_key}-error"
+            v.text_box(error_key, message.clone(), .Fill, .Hug, danger_st)
+        }
+        v.row("${card_key}-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            action_button(
+                mut v, dark,
+                compare_approval_action_key(approval.approval_id, .Approve),
+                "Approve", "Available candidate approval decision",
+                enabled, false, false, CONTROL_APPROVAL_APPROVE, approval.approval_id.clone(),
+            )
+            action_button(
+                mut v, dark,
+                compare_approval_action_key(approval.approval_id, .AlwaysAllowSession),
+                "Always allow in thread", "Available candidate approval decision",
+                enabled, false, false, CONTROL_APPROVAL_ALWAYS, approval.approval_id.clone(),
+            )
+            action_button(
+                mut v, dark,
+                compare_approval_action_key(approval.approval_id, .Deny),
+                "Deny", "Available candidate approval decision",
+                enabled, false, false, CONTROL_APPROVAL_DENY, approval.approval_id.clone(),
+            )
+        }
+    }
+}
+
+fn render_result(
+    mut v: ui.View<anvil.contracts.Intent>,
+    s: State,
+    dark: bool,
+) {
+    if !(s.phase is .Completed | .Failed) { return }
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let section_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let status_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let warn_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let active = active_leaf(s)
+    let prior = s.prior_active_leaf.clone()
+    let candidate_id = s.candidate_turn_id.clone()
+    let saved = saved_candidate(s)
+    let original_active = match (prior, active.clone()) {
+        (.Some(p), .Some(a)) => p == a
+        _ => false
+    }
+    let candidate_active = match (candidate_id, active.clone()) {
+        (.Some(c), .Some(a)) => c == a
+        _ => false
+    }
+    let original_model = match s.original {
+        .Some(turn) => if turn.model_id.trim().len() > 0u64 { turn.model_id.clone() } else { "unknown model".clone() }
+        .None => "unknown model".clone()
+    }
+    let candidate_model_text = "unknown model".clone()
+    if candidate_model(s) is .Some(m) { candidate_model_text = m }
+    let saved_status: Option<str> = match saved {
+        .Some(turn) => .Some(status_label(turn.status))
+        .None => .None
+    }
+    let state_message = match s.outcome {
+        .AwaitingSnapshot => "Candidate finished. Waiting for the saved conversation to refresh before restoring the original branch."
+        .Restoring => "Restoring the original branch; conflicting actions are paused."
+        .Restored => "Original branch is active. The candidate branch is preserved in the saved conversation."
+        .RestoreFailed => "The original branch could not be restored. Both branches are preserved; retry restore."
+        .Adopting => "Adopting the candidate branch; conflicting actions are paused."
+        .Adopted => "Candidate branch is active. The original branch is preserved in the saved conversation."
+        .AdoptFailed => "The candidate branch could not be adopted. The original branch remains available."
+        .None => "The candidate result has not been reconciled with the saved conversation yet."
+    }
+    let original_line = "Original branch \u{2022} "
+    original_line.push(if original_active { "Active" } else { "Preserved" })
+    original_line.push(" \u{2022} Model: ")
+    original_line.push(original_model)
+    let candidate_line = ""
+    candidate_line.push("Candidate branch \u{2022} ")
+    candidate_line.push(if candidate_active { "Active" } else { "Preserved" })
+    candidate_line.push(" \u{2022} ")
+    if saved_status is .Some(label) {
+        candidate_line.push(label)
+    } else if s.outcome is .AwaitingSnapshot | .Restoring | .Adopting {
+        candidate_line.push("Refreshing")
+    } else {
+        candidate_line.push("Pending")
+    }
+    candidate_line.push(" \u{2022} Model: ")
+    candidate_line.push(candidate_model_text.clone())
+    let failed_candidate = s.phase is .Failed || match saved {
+        .Some(turn) => turn.status != .Completed
+        .None => false
+    }
+    let pending = operation_pending(s)
+    let failed_and_settled = failed_candidate && !(s.outcome is .AwaitingSnapshot | .Restoring | .Adopting)
+    let keep_blocked = keep_blocked_reason(s)
+    let adopt_blocked = adopt_blocked_reason(s)
+    v.col(COMPARE_RESULT_KEY, ui.Box { style: section_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text_box(COMPARE_RESULT_HEADING_KEY, "Comparison result", .Fill, .Hug, heading_st)
+        v.describe_heading()
+        v.describe_live_polite()
+        v.text_box(COMPARE_BRANCH_STATE_KEY, state_message.clone(), .Fill, .Hug, status_st)
+        v.text_box(COMPARE_ORIGINAL_BRANCH_KEY, original_line, .Fill, .Hug, status_st)
+        v.text_box(COMPARE_CANDIDATE_BRANCH_KEY, candidate_line.clone(), .Fill, .Hug, status_st)
+        if failed_and_settled {
+            let ended = "without completing"
+            if saved is .Some(turn) {
+                if turn.status != .Completed { ended = ended_label(turn.status) }
+            }
+            let unavailable = "Only a completed candidate can be adopted; this candidate ended ${ended}. The original branch can still be kept."
+            v.text_box(COMPARE_ADOPT_UNAVAILABLE_KEY, unavailable, .Fill, .Hug, warn_st)
+        }
+        v.row("compare-result-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            let keep_desc = match keep_blocked.clone() {
+                .Some(reason) => reason
+                .None => "Restore and keep the original active branch; the candidate branch is preserved.".clone()
+            }
+            action_button(
+                mut v, dark, COMPARE_KEEP_ORIGINAL_KEY, "Keep original", keep_desc,
+                keep_blocked is .None, false, false, CONTROL_KEEP_ORIGINAL, "",
+            )
+            let adopt_desc = match adopt_blocked.clone() {
+                .Some(reason) => reason
+                .None => "Make the successful candidate the active branch; the original branch is preserved.".clone()
+            }
+            action_button(
+                mut v, dark, COMPARE_ADOPT_CANDIDATE_KEY, "Adopt candidate", adopt_desc,
+                adopt_blocked is .None, adopt_blocked is .None, false, CONTROL_ADOPT_CANDIDATE, "",
+            )
+            if s.outcome is .RestoreFailed {
+                let retry_desc = if pending {
+                    "Wait for the comparison result to finish reconciling".clone()
+                } else {
+                    "Retry restoring the original branch without losing the candidate or original answer.".clone()
+                }
+                action_button(
+                    mut v, dark, COMPARE_RETRY_RESTORE_KEY, "Retry restore", retry_desc,
+                    !pending, false, false, CONTROL_RETRY_RESTORE, "",
+                )
+            }
+        }
+    }
+}
+
+fn render_candidate(
+    mut v: ui.View<anvil.contracts.Intent>,
+    s: State,
+    dark: bool,
+) {
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let section_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let status_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let body_st = v.style(ui.Style { font: ui.Font.body(), color: .Some(t.text) })
+    let danger_st = v.style(ui.Style { font: ui.Font.body(), color: .Some(t.accent) })
+    let saved = saved_candidate(s)
+    let saved_terminal = match saved {
+        .Some(turn) => turn.status != .Running
+        .None => false
+    }
+    let use_live = s.live.active && !saved_terminal
+    v.col(COMPARE_CANDIDATE_KEY, ui.Box { style: section_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.text_box(COMPARE_CANDIDATE_HEADING_KEY, "Candidate answer", .Fill, .Hug, heading_st)
+        v.describe_heading()
+        v.describe_live_polite()
+        v.text_box(COMPARE_CANDIDATE_STATUS_KEY, candidate_status_text(s), .Fill, .Hug, status_st)
+        if candidate_model(s) is .Some(model) {
+            v.text_box(COMPARE_CANDIDATE_MODEL_KEY, "Model: ${model}", .Fill, .Hug, meta_st)
+        }
+        if candidate_escalation(s) is .Some(escalated) {
+            v.text_box(COMPARE_CANDIDATE_ESCALATION_KEY, "Escalated from ${escalated}", .Fill, .Hug, meta_st)
+        }
+        if candidate_usage(s) is .Some(usage) {
+            v.text_box(COMPARE_CANDIDATE_USAGE_KEY, usage_label(usage), .Fill, .Hug, meta_st)
+        }
+        if use_live {
+            if s.live.error is .Some(error) {
+                let line = "Error (${error.code}): ${error.message}"
+                v.text_box(COMPARE_CANDIDATE_ERROR_KEY, line, .Fill, .Hug, danger_st)
+                v.describe_live_polite()
+            }
+            for item in s.live.items {
+                if item.kind is .AgentMessage && item.text.len() > 0u64 {
+                    let key = "compare-candidate-${sanitize_key(item.id)}"
+                    v.text_box(key, item.text.clone(), .Fill, .Hug, body_st)
+                } else if item.kind is .Error && item.text.len() > 0u64 {
+                    let key = "compare-candidate-error-item-${sanitize_key(item.id)}"
+                    v.text_box(key, item.text.clone(), .Fill, .Hug, danger_st)
+                    v.describe_live_polite()
+                }
+            }
+        } else if saved is .Some(turn) {
+            if turn.error is .Some(error) {
+                let line = "Error (${error.code}): ${error.message}"
+                v.text_box(COMPARE_CANDIDATE_ERROR_KEY, line, .Fill, .Hug, danger_st)
+                v.describe_live_polite()
+            }
+            let items = Vec.new<anvil.contracts.TurnItemRecord>()
+            for item in turn.items {
+                if item.kind == .AgentMessage && item.content.text.len() > 0u64 {
+                    items.push(item.clone())
+                }
+            }
+            items.sort_by { a, b => a.seq.cmp(b.seq) }
+            for item in items {
+                let key = "compare-candidate-${sanitize_key(item.id)}"
+                v.text_box(key, item.content.text.clone(), .Fill, .Hug, body_st)
+            }
+        }
+        for i in 0..s.approvals.len() {
+            approval_card(mut v, s.approvals[i].clone(), dark)
+        }
+    }
+}
+
+pub fn view(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    if !s.open { return }
+    let dark = frame.dark
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let root_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+    })
+    let header_st = v.style(ui.Style {
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.all(12.0)
+    })
+    let content_st = v.style(ui.Style { pad: ui.Insets.all(12.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let subtitle_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let status_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let error_st = v.style(ui.Style { font: ui.Font.body(), color: .Some(t.accent) })
+    let section_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.all(10.0)
+    })
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(t.text) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let body_st = v.style(ui.Style { font: ui.Font.body(), color: .Some(t.text) })
+    let notice_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.muted)
+        radius: 6.0
+        pad: ui.Insets.all(8.0)
+    })
+    let notice_copy_st = v.style(ui.Style { font: ui.Font.body(), color: .Some(t.text) })
+    let note_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+
+    v.col(COMPARE_DIALOG_KEY, ui.Box { style: root_st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.describe_dialog()
+        v.describe_pane_title("Compare models")
+        v.key(ui.KeyIn.Escape, ui.Mods {}, activate(CONTROL_CLOSE, ""))
+        // Header
+        v.col("compare-header", ui.Box { style: header_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.row("compare-title-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text_box(COMPARE_TITLE_KEY, "Compare models", .Fill, .Hug, title_st)
+                v.describe_heading()
+                let close_blocked = close_blocked_reason(s)
+                let close_desc = match close_blocked.clone() {
+                    .Some(_) => "Wait for the comparison result to finish reconciling before closing".clone()
+                    .None => "Close the comparison and restore focus to the answer action".clone()
+                }
+                action_button(
+                    mut v, dark, COMPARE_CLOSE_KEY, "Close", close_desc,
+                    close_blocked is .None, false, false, CONTROL_CLOSE, "",
+                )
+            }
+            v.text_box("compare-subtitle", "Compare a saved answer with one candidate in a split view. The original answer stays visible while the candidate streams.", .Fill, .Hug, subtitle_st)
+        }
+        // Scrollable body
+        v.scroll("compare-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            v.col("compare-content", ui.Box { style: content_st, w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.text_box(COMPARE_STATUS_KEY, status_text(s), .Fill, .Hug, status_st)
+                v.describe_live_polite()
+                if s.error is .Some(error) {
+                    v.text_box(COMPARE_ERROR_KEY, error.clone(), .Fill, .Hug, error_st)
+                    v.describe_live_polite()
+                }
+                render_result(mut v, s, dark)
+                // Original answer stays visible while a candidate streams or reconciles.
+                if s.original is .Some(original) {
+                    v.col(COMPARE_ORIGINAL_KEY, ui.Box { style: section_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                        v.describe_live_polite()
+                        v.text_box(COMPARE_ORIGINAL_HEADING_KEY, "Original answer", .Fill, .Hug, heading_st)
+                        v.describe_heading()
+                        if original.model_id.trim().len() > 0u64 {
+                            v.text_box(COMPARE_ORIGINAL_MODEL_KEY, "Model: ${original.model_id}", .Fill, .Hug, meta_st)
+                        }
+                        if original.usage is .Some(usage) {
+                            v.text_box(COMPARE_ORIGINAL_USAGE_KEY, usage_label(usage), .Fill, .Hug, meta_st)
+                        }
+                        v.text_box(COMPARE_ORIGINAL_PROMPT_KEY, "Prompt: ${original.user_text}", .Fill, .Hug, meta_st)
+                        render_original_items(mut v, original.clone(), dark)
+                    }
+                    if original.attachments.len() > 0u64 {
+                        let count = original.attachments.len()
+                        let plural = if count == 1u64 { "" } else { "s" }
+                        let copy = "The original prompt included ${count} attachment${plural}. Attachments are linked to the original turn and cannot be reused, so a comparison candidate cannot be run for this answer."
+                        let names = ""
+                        for i in 0..original.attachments.len() {
+                            if i > 0u64 { names.push(", ") }
+                            names.push(original.attachments[i].filename.clone())
+                        }
+                        let notice_text = "Attachments: ${names}"
+                        v.col(COMPARE_ATTACHMENTS_NOTICE_KEY, ui.Box { style: notice_st, w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.describe_live_polite()
+                            v.text_box("compare-attachments-notice-copy", copy, .Fill, .Hug, notice_copy_st)
+                            v.text_box("compare-attachments-notice-names", notice_text, .Fill, .Hug, meta_st)
+                        }
+                    }
+                } else {
+                    v.text_box("compare-original-missing", "The original answer is not available.", .Fill, .Hug, status_st)
+                    v.describe_live_polite()
+                }
+                // Candidate model chooser
+                let controls_locked = run_active(s) || s.phase is .Completed | .Failed
+                let original_model = match s.original { .Some(turn) => turn.model_id.clone(), .None => "".clone() }
+                v.col(COMPARE_MODELS_KEY, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text_box("compare-models-heading", "Candidate model", .Fill, .Hug, meta_st)
+                    let profile_count = 0u64
+                    if s.catalog is .Some(catalog) {
+                        for profile in catalog.models {
+                            if profile.id != original_model {
+                                profile_count += 1u64
+                            }
+                        }
+                        if profile_count == 0u64 {
+                            v.text_box(COMPARE_MODELS_EMPTY_KEY, "No candidate models are available in the catalog.", .Fill, .Hug, meta_st)
+                        } else {
+                            for profile in catalog.models {
+                                if profile.id != original_model {
+                                    let model_id = profile.id.clone()
+                                    let selected = s.model_id is .Some(current) && current == model_id
+                                    let desc = if selected {
+                                        if controls_locked {
+                                            "Selected candidate model ${model_id}.".clone()
+                                        } else {
+                                            "Selected candidate model ${model_id}. Press to keep it selected.".clone()
+                                        }
+                                    } else if controls_locked {
+                                        "Candidate model ${model_id} is unavailable while the current comparison is active or finished.".clone()
+                                    } else {
+                                        "Select ${model_id} as the comparison candidate model".clone()
+                                    }
+                                    let label = if selected { "Candidate model ${model_id} (selected)" } else { "Candidate model ${model_id}" }
+                                    action_button(
+                                        mut v, dark, compare_model_key(model_id),
+                                        label, desc,
+                                        !controls_locked, false, selected, CONTROL_SELECT_MODEL, model_id,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    if profile_count == 0u64 && s.catalog is .None {
+                        v.text_box(COMPARE_MODELS_EMPTY_KEY, "No candidate models are available in the catalog.", .Fill, .Hug, meta_st)
+                    }
+                }
+                // Verify and Run controls
+                let verify_text = if s.verify { "Verify: On" } else { "Verify: Off" }
+                let verify_desc = if s.verify {
+                    "Verify is enabled for the comparison candidate. Press to disable it."
+                } else {
+                    "Verify is disabled for the comparison candidate. Press to enable selective verification."
+                }
+                let blocked = run_blocked_reason(s)
+                let run_desc = match blocked.clone() {
+                    .Some(reason) => reason
+                    .None => "Run this prompt once against the selected candidate model with read-only memory".clone()
+                }
+                let run_label = if run_active(s) { "Running candidate\u{2026}" } else { "Run candidate" }
+                v.row("compare-controls", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    action_button(
+                        mut v, dark, COMPARE_VERIFY_KEY, verify_text, verify_desc,
+                        !controls_locked, false, s.verify, CONTROL_VERIFY, "",
+                    )
+                    action_button(
+                        mut v, dark, COMPARE_RUN_KEY, run_label, run_desc,
+                        blocked is .None, true, false, CONTROL_RUN, "",
+                    )
+                }
+                render_candidate(mut v, s, dark)
+                v.text_box(COMPARE_NOTE_KEY, "The candidate runs from the original parent and prompt with read-only memory. Completing it restores the original branch; Keep original and Adopt candidate stay explicit.", .Fill, .Hug, note_st)
+            }
+        }
+    }
+}
