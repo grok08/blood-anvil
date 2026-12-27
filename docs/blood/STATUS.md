@@ -88,12 +88,12 @@ while the turn ran, completed answer, sidebar entry and clean exit. Captures are
 in `target/blood-check/runs/e2e/`. `tests/lead/app.blood` passed 2/2.
 
 Checked on the composed source: `bun test` 166 passed, 1 skipped, 0 failed, and
-typecheck passed. Not confirmed at this checkpoint: full `verify.ps1` and the
-repeat harness run had not reported.
+typecheck passed. `verify.ps1` passed check, test (548 passed, 248 executed,
+300 cached, 0 failed) and build, and the repeat harness run passed.
 
 ### Next steps
 
-1. Rerun `verify.ps1` and the native harness.
+1. Review and record the host, shell, rich, compare and artifacts rows.
 2. Exercise stop, steer, approval, a second turn and reopening a saved thread
    in the live window.
 3. Wire answers, history, memory, files, artifacts, services, preferences and
