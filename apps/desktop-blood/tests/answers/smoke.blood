@@ -1,0 +1,20 @@
+namespace anvil.tests.answers
+
+test "answers lane initial state and citation parse compile" {
+    let s = anvil.answers.initial()
+    assert s.turns.len() == 0
+    assert anvil.answers.parse_canonical_source_id("1") is .Some(1)
+    assert anvil.answers.parse_canonical_source_id("01") is .None
+    let links = anvil.answers.linkify_valid_citations("See [1] and [2].", [
+        anvil.contracts.SourceRecord {
+            id: 1
+            url: "https://example.com/one"
+            title: "One"
+            domain: "example.com"
+            snippet: "Snippet one"
+            extracted_chars: 1200
+            kind: .Web
+        }
+    ])
+    assert links == "See [1](anvil-cite:1) and [2]."
+}

@@ -1,0 +1,967 @@
+namespace anvil.answers
+
+// Lane-local answer state, snapshot/event ingestion, stable keys and read-only
+// projections. No host or network calls and no reference to another lane's
+// mutable state.
+
+pub const CTRL_CITE: str = "cite"
+pub const CTRL_ANSWER_LINK: str = "answer-link"
+pub const CTRL_SOURCES_TOGGLE: str = "sources-toggle"
+pub const CTRL_SOURCES_CLOSE: str = "sources-close"
+pub const CTRL_SOURCES_ESCAPE: str = "sources-escape"
+pub const CTRL_SOURCE_OPEN: str = "source-open"
+pub const CTRL_WORK_TOGGLE: str = "work-toggle"
+pub const CTRL_ANSWER_COPY: str = "answer-copy"
+pub const CTRL_ANSWER_EXPORT: str = "answer-export"
+pub const CTRL_ANSWER_RETRY: str = "answer-retry"
+pub const CTRL_FOLLOWUP: str = "followup"
+pub const CTRL_APPROVAL: str = "approval"
+
+pub const EXTERNAL_URL_CONTROL: str = "open-external-url"
+pub const EXPORT_CONTROL: str = "save-export"
+
+pub const COPY_FEEDBACK_SECS: f64 = 1.8
+
+pub struct SummaryEntry {
+    pub item_id: str = ""
+    pub summary_index: u64 = 0u64
+    pub has_index: bool = true
+    pub ordinal: u64 = 0u64
+    pub text: str = ""
+}
+
+pub struct WorkItem {
+    pub id: str = ""
+    pub seq: u64 = 0u64
+    pub role: anvil.contracts.ItemDisplayRole = .Bubble
+    pub kind: Option<anvil.contracts.TurnItemKind> = .None
+    pub text: str = ""
+    pub tool_output: str = ""
+    pub summaries: Vec<SummaryEntry> = []
+    pub completed: bool = false
+}
+
+pub struct anvil.contracts.ApprovalItem {
+    pub approval_id: str = ""
+    pub item_id: str = ""
+    pub server: str = ""
+    pub tool_name: str = ""
+    pub args_preview: str = ""
+    pub reason: str = ""
+}
+
+pub struct ApprovalError {
+    pub approval_id: str = ""
+    pub message: str = ""
+    pub expired: bool = false
+}
+
+pub struct TurnAnswer {
+    pub thread_id: str = ""
+    pub turn_id: str = ""
+    pub user_text: str = ""
+    pub is_live: bool = false
+    pub status: anvil.contracts.TurnStatus = .Completed
+    pub model_id: Option<str> = .None
+    pub requested_model_id: Option<str> = .None
+    pub escalated_from_model_id: Option<str> = .None
+    pub route: Option<anvil.contracts.RouteDecision> = .None
+    pub stage: Option<anvil.contracts.TurnStage> = .None
+    pub stage_detail: Option<str> = .None
+    pub usage: Option<anvil.contracts.TokenUsage> = .None
+    pub error: Option<anvil.contracts.TurnError> = .None
+    pub items: Vec<WorkItem> = []
+    pub sources: Vec<anvil.contracts.SourceRecord> = []
+    pub memory_citations: Vec<anvil.contracts.MemoryCitation> = []
+    pub attachments: Vec<anvil.contracts.AttachmentRecord> = []
+    pub attempts: Vec<anvil.contracts.AttemptRecord> = []
+    pub approvals: Vec<anvil.contracts.ApprovalItem> = []
+    pub approval_errors: Vec<ApprovalError> = []
+    pub resolving_approval_ids: Vec<str> = []
+    pub followups: Vec<str> = []
+    pub work_open: Option<bool> = .None
+    pub auto_collapsed: bool = false
+    pub terminal_applied: bool = false
+}
+
+pub struct SourcesState {
+    pub open: bool = false
+    pub thread_id: Option<str> = .None
+    pub turn_id: Option<str> = .None
+    pub highlighted_source_id: Option<u32> = .None
+    pub trigger_key: Option<str> = .None
+}
+
+pub struct PendingSubmission {
+    pub kind: str = ""
+    pub thread_id: str = ""
+    pub turn_id: str = ""
+    pub text: str = ""
+}
+
+pub struct State {
+    pub selected_thread_id: Option<str> = .None
+    pub active_path_turn_ids: Vec<str> = []
+    pub turns: Vec<TurnAnswer> = []
+    pub sources: SourcesState = SourcesState {}
+    pub active_thread_id: Option<str> = .None
+    pub active_turn_id: Option<str> = .None
+    pub pending_submission: Option<PendingSubmission> = .None
+    pub pending_prompt: Option<str> = .None
+    pub pending_requested_model: Option<str> = .None
+    pub copied_turn_id: Option<str> = .None
+    pub copied_until: f64 = 0.0
+    pub next_request_id: u64 = 1u64
+    pub last_error: Option<anvil.contracts.Fault> = .None
+}
+
+pub fn initial() -> State {
+    State {}
+}
+
+// ---------------------------------------------------------------------------
+// Stable lane keys
+// ---------------------------------------------------------------------------
+
+pub fn root_key() -> str { "answers-root" }
+pub fn turn_section_key(thread_id: str, turn_id: str) -> str { "answers-turn:${thread_id}:${turn_id}" }
+pub fn user_text_key(thread_id: str, turn_id: str) -> str { "answers-user:${thread_id}:${turn_id}" }
+pub fn work_section_key(thread_id: str, turn_id: str) -> str { "answers-work:${thread_id}:${turn_id}" }
+pub fn work_toggle_key(thread_id: str, turn_id: str) -> str { "answers-work-toggle:${thread_id}:${turn_id}" }
+pub fn work_body_key(thread_id: str, turn_id: str) -> str { "answers-work-body:${thread_id}:${turn_id}" }
+pub fn work_label_key(thread_id: str, turn_id: str) -> str { "answers-work-label:${thread_id}:${turn_id}" }
+pub fn work_status_key(thread_id: str, turn_id: str) -> str { "answers-work-status:${thread_id}:${turn_id}" }
+pub fn work_detail_key(thread_id: str, turn_id: str) -> str { "answers-work-detail:${thread_id}:${turn_id}" }
+pub fn work_effort_key(thread_id: str, turn_id: str) -> str { "answers-work-effort:${thread_id}:${turn_id}" }
+pub fn work_skill_key(thread_id: str, turn_id: str) -> str { "answers-work-skill:${thread_id}:${turn_id}" }
+pub fn work_summary_key(thread_id: str, turn_id: str, item_id: str, summary_index: u64, has_index: bool, ordinal: u64) -> str {
+    let index = if has_index { "${summary_index}" } else { "none-${ordinal}" }
+    "answers-work-summary:${thread_id}:${turn_id}:${item_id}:${index}"
+}
+pub fn work_tool_key(thread_id: str, turn_id: str, item_id: str) -> str { "answers-work-tool:${thread_id}:${turn_id}:${item_id}" }
+pub fn work_item_key(thread_id: str, turn_id: str, item_id: str) -> str { "answers-work-item:${thread_id}:${turn_id}:${item_id}" }
+pub fn work_attempt_key(thread_id: str, turn_id: str, index: u64) -> str { "answers-work-attempt:${thread_id}:${turn_id}:${index}" }
+pub fn work_failure_key(thread_id: str, turn_id: str, suffix: str) -> str { "answers-work-failure:${thread_id}:${turn_id}:${suffix}" }
+
+pub fn answer_item_key(thread_id: str, turn_id: str, item_id: str) -> str { "answers-item:${thread_id}:${turn_id}:${item_id}" }
+pub fn citation_node_key(thread_id: str, turn_id: str, item_id: str, ordinal: u64, destination: str) -> str {
+    "answers-cite:${thread_id}:${turn_id}:${item_id}:${ordinal}:${destination}"
+}
+pub fn external_link_key(thread_id: str, turn_id: str, item_id: str, ordinal: u64) -> str {
+    "answers-link:${thread_id}:${turn_id}:${item_id}:${ordinal}"
+}
+pub fn answer_error_key(thread_id: str, turn_id: str) -> str { "answers-error:${thread_id}:${turn_id}" }
+pub fn answer_status_line_key(thread_id: str, turn_id: str) -> str { "answers-status-line:${thread_id}:${turn_id}" }
+pub fn interrupted_text_key(thread_id: str, turn_id: str) -> str { "answers-interrupted:${thread_id}:${turn_id}" }
+
+pub fn sources_toggle_key(thread_id: str, turn_id: str) -> str { "answers-sources-toggle:${thread_id}:${turn_id}" }
+pub fn sources_panel_key(thread_id: str, turn_id: str) -> str { "answers-sources-panel:${thread_id}:${turn_id}" }
+pub fn sources_close_key(thread_id: str, turn_id: str) -> str { "answers-sources-close:${thread_id}:${turn_id}" }
+pub fn source_row_key(thread_id: str, turn_id: str, source_id: u32) -> str { "answers-source:${thread_id}:${turn_id}:${source_id}" }
+pub fn source_number_key(thread_id: str, turn_id: str, source_id: u32) -> str { "answers-source-number:${thread_id}:${turn_id}:${source_id}" }
+pub fn source_title_key(thread_id: str, turn_id: str, source_id: u32) -> str { "answers-source-title:${thread_id}:${turn_id}:${source_id}" }
+pub fn source_domain_key(thread_id: str, turn_id: str, source_id: u32) -> str { "answers-source-domain:${thread_id}:${turn_id}:${source_id}" }
+pub fn source_snippet_key(thread_id: str, turn_id: str, source_id: u32) -> str { "answers-source-snippet:${thread_id}:${turn_id}:${source_id}" }
+pub fn source_cited_key(thread_id: str, turn_id: str, source_id: u32) -> str { "answers-source-cited:${thread_id}:${turn_id}:${source_id}" }
+pub fn source_open_key(thread_id: str, turn_id: str, source_id: u32) -> str { "answers-source-open:${thread_id}:${turn_id}:${source_id}" }
+
+pub fn action_row_key(thread_id: str, turn_id: str) -> str { "answers-actions:${thread_id}:${turn_id}" }
+pub fn copy_key(thread_id: str, turn_id: str) -> str { "answers-copy:${thread_id}:${turn_id}" }
+pub fn export_key(thread_id: str, turn_id: str) -> str { "answers-export:${thread_id}:${turn_id}" }
+pub fn model_key(thread_id: str, turn_id: str) -> str { "answers-model:${thread_id}:${turn_id}" }
+pub fn escalation_key(thread_id: str, turn_id: str) -> str { "answers-escalation:${thread_id}:${turn_id}" }
+pub fn usage_key(thread_id: str, turn_id: str) -> str { "answers-usage:${thread_id}:${turn_id}" }
+pub fn action_status_key(thread_id: str, turn_id: str) -> str { "answers-action-status:${thread_id}:${turn_id}" }
+pub fn retry_key(thread_id: str, turn_id: str) -> str { "answers-retry:${thread_id}:${turn_id}" }
+pub fn followups_group_key(thread_id: str, turn_id: str) -> str { "answers-followups:${thread_id}:${turn_id}" }
+pub fn followup_key(thread_id: str, turn_id: str, index: u64) -> str { "answers-followup:${thread_id}:${turn_id}:${index}" }
+pub fn approval_card_key(thread_id: str, turn_id: str, approval_id: str) -> str { "answers-approval:${thread_id}:${turn_id}:${approval_id}" }
+pub fn approval_action_key(thread_id: str, turn_id: str, approval_id: str, decision: str) -> str {
+    "answers-approval-${decision}:${thread_id}:${turn_id}:${approval_id}"
+}
+pub fn approval_status_key(thread_id: str, turn_id: str, approval_id: str) -> str {
+    "answers-approval-status:${thread_id}:${turn_id}:${approval_id}"
+}
+pub fn approval_error_key(thread_id: str, turn_id: str, approval_id: str) -> str {
+    "answers-approval-error:${thread_id}:${turn_id}:${approval_id}"
+}
+
+// ---------------------------------------------------------------------------
+// Encoding helper for Activate control values (opaque IDs separated by LF)
+// ---------------------------------------------------------------------------
+
+pub fn encode_value(parts: [str]) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str("\n") }
+        out.push_str(parts[i])
+    }
+    out.finish()
+}
+
+pub fn decode_value(value: str) -> Vec<str> {
+    value.split("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Turn lookup and projections
+// ---------------------------------------------------------------------------
+
+pub fn find_turn_index(s: State, thread_id: str, turn_id: str) -> Option<u64> {
+    for i in 0..s.turns.len() {
+        if s.turns[i].thread_id == thread_id && s.turns[i].turn_id == turn_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_turn_index_by_id(s: State, turn_id: str) -> Option<u64> {
+    for i in 0..s.turns.len() {
+        if s.turns[i].turn_id == turn_id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn turn_copy(s: State, turn_id: str) -> Option<TurnAnswer> {
+    let .Some(index) = find_turn_index_by_id(s, turn_id) else { return .None }
+    .Some(s.turns[index].clone())
+}
+
+fn ordered_indices(items: Vec<WorkItem>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..items.len() {
+        let seq = items[i].seq
+        let at = out.len()
+        for j in 0..out.len() {
+            if items[out[j]].seq > seq {
+                at = j
+                break
+            }
+        }
+        let next: Vec<u64> = []
+        for j in 0..out.len() {
+            if j == at { next.push(i) }
+            next.push(out[j])
+        }
+        if at == out.len() { next.push(i) }
+        out = move next
+    }
+    out
+}
+
+pub fn ordered_items(turn: TurnAnswer) -> Vec<WorkItem> {
+    let source = ordered_indices(turn.items)
+    let out: Vec<WorkItem> = []
+    for index in source {
+        out.push(turn.items[index].clone())
+    }
+    out
+}
+
+/// Exact raw answer text for copy and export; never includes citation link
+/// syntax generated for display and never mutates stored text.
+pub fn answer_text(turn: TurnAnswer) -> str {
+    let out = std.text.Builder.new()
+    let order = ordered_indices(turn.items)
+    for index in order {
+        let item = turn.items[index]
+        if item.kind is .Some(.AgentMessage) {
+            out.push_str(item.text)
+        }
+    }
+    out.finish()
+}
+
+pub fn answer_text_for(s: State, turn_id: str) -> Option<str> {
+    let .Some(index) = find_turn_index_by_id(s, turn_id) else { return .None }
+    .Some(answer_text(s.turns[index]))
+}
+
+pub fn export_answer_markdown(s: State, turn_id: str) -> Option<str> {
+    answer_text_for(s, turn_id)
+}
+
+pub fn is_streaming(turn: TurnAnswer) -> bool {
+    turn.status == anvil.contracts.TurnStatus.Running
+}
+
+pub fn effective_work_open(turn: TurnAnswer) -> bool {
+    match turn.work_open {
+        .Some(value) => value
+        .None => !(turn.is_live && turn.status != anvil.contracts.TurnStatus.Running)
+    }
+}
+
+pub fn work_has_details(turn: TurnAnswer) -> bool {
+    if turn.attempts.len() > 0 { return true }
+    for item in turn.items {
+        if item.summaries.len() > 0 { return true }
+        if item.tool_output.len() > 0 { return true }
+        if item.text.len() > 0 && is_work_kind(item.kind) && !(item.kind is .Some(.ReasoningSummary)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn work_visible(turn: TurnAnswer) -> bool {
+    is_streaming(turn) || work_has_details(turn)
+}
+
+pub fn is_work_kind(kind: Option<anvil.contracts.TurnItemKind>) -> bool {
+    match kind {
+        .Some(.ReasoningSummary) | .Some(.WebSearch) | .Some(.ToolCall)
+        | .Some(.CodeExecution) | .Some(.Plan) | .Some(.Error) => true
+        _ => false
+    }
+}
+
+pub fn summary_entries(turn: TurnAnswer) -> Vec<SummaryEntry> {
+    let collected: Vec<SummaryEntry> = []
+    let order = ordered_indices(turn.items)
+    for index in order {
+        let item = turn.items[index]
+        for entry in item.summaries {
+            if entry.text.trim().len() > 0 {
+                collected.push(SummaryEntry {
+                    item_id: entry.item_id.clone(),
+                    summary_index: entry.summary_index,
+                    has_index: entry.has_index,
+                    ordinal: entry.ordinal,
+                    text: entry.text.clone(),
+                })
+            }
+        }
+    }
+    let sorted: Vec<SummaryEntry> = []
+    for entry in collected {
+        let at = sorted.len()
+        for j in 0..sorted.len() {
+            if summary_before(entry, sorted[j]) {
+                at = j
+                break
+            }
+        }
+        let next: Vec<SummaryEntry> = []
+        for j in 0..sorted.len() {
+            if j == at { next.push(entry.clone()) }
+            next.push(sorted[j].clone())
+        }
+        if at == sorted.len() { next.push(entry.clone()) }
+        sorted = move next
+    }
+    sorted
+}
+
+fn summary_before(a: SummaryEntry, b: SummaryEntry) -> bool {
+    let ka = if a.has_index { a.summary_index } else { 4_294_967_295u64 }
+    let kb = if b.has_index { b.summary_index } else { 4_294_967_295u64 }
+    if ka != kb { return ka < kb }
+    if a.ordinal != b.ordinal { return a.ordinal < b.ordinal }
+    a.summary_index < b.summary_index
+}
+
+pub fn stage_label(stage: anvil.contracts.TurnStage) -> str {
+    match stage {
+        .Routing => "Routing query"
+        .CuratingMemory => "Curating context"
+        .Searching => "Searching sources"
+        .ReadingSources => "Reading sources"
+        .RunningCode => "Running code"
+        .Drafting => "Thinking"
+        .Verifying => "Verifying answer"
+    }
+}
+
+pub fn effort_label(effort: anvil.contracts.EffortTier) -> str {
+    match effort {
+        .Instant => "instant"
+        .Grounded => "grounded"
+        .Deep => "deep"
+    }
+}
+
+pub fn subsystem_label(subsystem: anvil.contracts.AttemptSubsystem) -> str {
+    match subsystem {
+        .Search => "search"
+        .Fetch => "fetch"
+        .Sandbox => "sandbox"
+        .Skill => "skill"
+        .Model => "model"
+        .Memory => "memory"
+        .Mcp => "mcp"
+    }
+}
+
+pub fn outcome_label(outcome: anvil.contracts.AttemptOutcome) -> str {
+    match outcome {
+        .Succeeded => "Succeeded"
+        .Skipped => "Skipped"
+        .Failed => "Failed"
+    }
+}
+
+pub fn item_kind_label(kind: Option<anvil.contracts.TurnItemKind>) -> str {
+    match kind {
+        .Some(.ReasoningSummary) => "Reasoning summary"
+        .Some(.WebSearch) => "Web search"
+        .Some(.ToolCall) => "Tool call"
+        .Some(.CodeExecution) => "Code execution"
+        .Some(.Plan) => "Plan"
+        .Some(.Error) => "Error"
+        .Some(.Artifact) => "Artifact"
+        .Some(.AgentMessage) => "Answer"
+        .Some(.UserMessage) => "Prompt"
+        .None => "Tool output"
+    }
+}
+
+pub fn tool_entry_label(kind: Option<anvil.contracts.TurnItemKind>) -> str {
+    match kind {
+        .Some(.ToolCall) => "Tool output"
+        .Some(.CodeExecution) => "Code execution output"
+        .Some(.WebSearch) => "Web search output"
+        .Some(.Error) => "Error output"
+        .Some(.Plan) => "Plan output"
+        _ => "Tool output"
+    }
+}
+
+pub fn work_header_label(turn: TurnAnswer) -> str {
+    if is_streaming(turn) {
+        if turn.stage is .Some(stage) { return "${stage_label(stage)}…" }
+        if summary_entries(turn).len() > 0 { return "Thinking…" }
+        return "Working…"
+    }
+    if summary_entries(turn).len() == 0 { "Work details" } else { "Thought process" }
+}
+
+pub fn status_word(status: anvil.contracts.TurnStatus) -> str {
+    match status {
+        .Running => "Running"
+        .Completed => "Completed"
+        .Failed => "Failed"
+        .Interrupted => "Interrupted"
+    }
+}
+
+pub fn action_status_word(status: anvil.contracts.TurnStatus) -> str {
+    match status {
+        .Running => "Responding"
+        .Completed => "Completed"
+        .Failed => "Failed"
+        .Interrupted => "Interrupted"
+    }
+}
+
+pub fn format_count(value: u64) -> str {
+    let raw = std.text.Builder.new()
+    raw.push_u64(value)
+    let text = raw.finish()
+    let out = std.text.Builder.new()
+    let n = text.len()
+    for i in 0..n {
+        if i > 0 && (n - i) % 3u64 == 0u64 { out.push_str(",") }
+        out.push_str(text[i..i + 1u64].clone())
+    }
+    out.finish()
+}
+
+pub fn usage_label(usage: anvil.contracts.TokenUsage) -> str {
+    let label = "Tokens: ${format_count(usage.input_tokens)} in · ${format_count(usage.output_tokens)} out"
+    match usage.reasoning_tokens {
+        .Some(reasoning) if reasoning > 0u64 => {
+            "${label} · ${format_count(reasoning)} reasoning"
+        }
+        _ => label
+    }
+}
+
+pub fn format_duration(duration_ms: f64) -> str {
+    let whole = duration_ms.to_i64().to_f64()
+    let diff = duration_ms - whole
+    if diff > -0.000001f64 && diff < 0.000001f64 {
+        std.text.fmt_f64_fixed(duration_ms, 0u64)
+    } else {
+        std.text.fmt_f64_fixed(duration_ms, 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot and live event ingestion
+// ---------------------------------------------------------------------------
+
+pub fn accept_turn(mut s: State, thread_id: str, prompt: str, requested_model_id: Option<str>) {
+    if s.selected_thread_id is .None { s.selected_thread_id = .Some(thread_id.clone()) }
+    s.pending_prompt = .Some(prompt.clone())
+    s.pending_requested_model = requested_model_id.clone()
+    s.pending_submission = .None
+}
+
+pub fn clear_pending_submission(mut s: State) {
+    s.pending_submission = .None
+}
+
+pub fn set_active_turn(mut s: State, thread_id: str, turn_id: Option<str>) {
+    match turn_id {
+        .Some(id) => {
+            s.active_thread_id = .Some(thread_id.clone())
+            s.active_turn_id = .Some(id.clone())
+        }
+        .None => {
+            s.active_thread_id = .None
+            s.active_turn_id = .None
+        }
+    }
+}
+
+pub fn select_thread(mut s: State, thread_id: str) {
+    let same = match s.selected_thread_id {
+        .Some(current) => current == thread_id,
+        .None => false,
+    }
+    if same { return }
+    s.selected_thread_id = .Some(thread_id.clone())
+    s.turns = []
+    s.active_path_turn_ids = []
+    s.sources = SourcesState {}
+    s.active_thread_id = .None
+    s.active_turn_id = .None
+    s.pending_submission = .None
+    s.copied_turn_id = .None
+    s.copied_until = 0.0
+}
+
+pub fn clear_sources(mut s: State) {
+    s.sources = SourcesState {}
+}
+
+pub fn load_snapshot(mut s: State, snapshot: anvil.contracts.ThreadSnapshot) {
+    let thread_id = snapshot.thread.id.clone()
+    let changed_thread = match s.selected_thread_id {
+        .Some(current) => current != thread_id,
+        .None => true,
+    }
+    s.selected_thread_id = .Some(thread_id.clone())
+    s.turns = []
+    s.active_path_turn_ids = []
+    for path_id in snapshot.active_path_turn_ids {
+        s.active_path_turn_ids.push(path_id.clone())
+    }
+    for record in snapshot.turns {
+        let saved_items = record.items.clone()
+        let turn = TurnAnswer {
+            thread_id: record.thread_id.clone()
+            turn_id: record.id.clone()
+            user_text: record.user_text.clone()
+            is_live: false
+            status: record.status
+            model_id: if record.model_id.trim().len() > 0 { .Some(record.model_id.clone()) } else { .None }
+            route: record.route.clone()
+            usage: record.usage.clone()
+            error: record.error.clone()
+            sources: record.sources.clone()
+            memory_citations: record.memory_citations.clone()
+            attachments: record.attachments.clone()
+            terminal_applied: record.status != .Running
+        }
+        if turn.user_text.len() == 0 {
+            for item in record.items {
+                if item.kind is .UserMessage && item.content.text.len() > 0 {
+                    turn.user_text = item.content.text.clone()
+                    break
+                }
+            }
+        }
+        for item in saved_items {
+            let kind: Option<anvil.contracts.TurnItemKind> = .Some(item.kind)
+            let text = if item.kind is .ReasoningSummary { "".clone() } else { item.content.text.clone() }
+            let item_id = item.id.clone()
+            let seq = item.seq
+            let role = item.role
+            let work = WorkItem {
+                id: item_id.clone()
+                seq: seq
+                role: role
+                kind: kind
+                text: text
+                tool_output: ""
+            }
+            if item.kind is .ReasoningSummary {
+                let has_index = item.content.summary_index is .Some(_)
+                let summary_index = match item.content.summary_index {
+                    .Some(value) => value
+                    .None => 0u64
+                }
+                work.summaries.push(SummaryEntry {
+                    item_id: item_id.clone()
+                    summary_index: summary_index
+                    has_index: has_index
+                    ordinal: seq
+                    text: item.content.text.clone()
+                })
+            }
+            turn.items.push(work)
+        }
+        s.turns.push(turn)
+    }
+    if changed_thread || !sources_still_valid(s) {
+        s.sources = SourcesState {}
+    }
+    s.active_turn_id = .None
+    s.active_thread_id = .None
+    s.pending_submission = .None
+    if changed_thread {
+        s.copied_turn_id = .None
+        s.copied_until = 0.0
+    }
+}
+
+fn sources_still_valid(s: State) -> bool {
+    if !s.sources.open { return true }
+    let thread_id = match s.sources.thread_id {
+        .Some(id) => id
+        .None => return false
+    }
+    let turn_id = match s.sources.turn_id {
+        .Some(id) => id
+        .None => return false
+    }
+    if s.selected_thread_id is .Some(selected) && selected != thread_id { return false }
+    let .Some(index) = find_turn_index(s, thread_id, turn_id) else { return false }
+    match s.sources.highlighted_source_id {
+        .Some(id) => source_present(s.turns[index].sources, id)
+        .None => true
+    }
+}
+
+fn event_thread_allowed(s: State, thread_id: str) -> bool {
+    match s.selected_thread_id {
+        .Some(selected) => selected == thread_id,
+        .None => true,
+    }
+}
+
+fn ensure_turn_index(mut s: State, thread_id: str, turn_id: str) -> u64 {
+    match find_turn_index(s, thread_id, turn_id) {
+        .Some(index) => index
+        .None => {
+            let prompt = match s.pending_prompt {
+                .Some(text) => text.clone()
+                .None => ""
+            }
+            let requested = s.pending_requested_model.clone()
+            let turn = TurnAnswer {
+                thread_id: thread_id.clone()
+                turn_id: turn_id.clone()
+                user_text: prompt
+                is_live: true
+                status: .Running
+                requested_model_id: requested
+            }
+            s.turns.push(turn)
+            if s.pending_prompt is .Some(_) {
+                s.pending_prompt = .None
+                s.pending_requested_model = .None
+            }
+            s.turns.len() - 1u64
+        }
+    }
+}
+
+fn ensure_item_index(mut s: State, turn_index: u64, item_id: str) -> u64 {
+    for i in 0..s.turns[turn_index].items.len() {
+        if s.turns[turn_index].items[i].id == item_id { return i }
+    }
+    let order = s.turns[turn_index].items.len()
+    s.turns[turn_index].items.push(WorkItem {
+        id: item_id.clone()
+        seq: order
+        role: .Work
+        kind: .None
+    })
+    s.turns[turn_index].items.len() - 1u64
+}
+
+pub fn apply_event(mut s: State, event: anvil.contracts.TurnEvent) -> bool {
+    let owned_event = event.clone()
+    match move owned_event {
+        .TurnStarted { thread_id, turn_id, client_message_id: _, resolved_model_id, escalated_from_model_id, route } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            if s.selected_thread_id is .None { s.selected_thread_id = .Some(thread_id.clone()) }
+            let index = ensure_turn_index(mut s, thread_id, turn_id)
+            s.turns[index].is_live = true
+            s.turns[index].status = .Running
+            s.turns[index].terminal_applied = false
+            s.turns[index].model_id = resolved_model_id.clone()
+            s.turns[index].escalated_from_model_id = escalated_from_model_id.clone()
+            s.turns[index].route = .Some(route.clone())
+            s.turns[index].stage = .None
+            s.turns[index].stage_detail = .None
+            let already = match s.active_turn_id {
+                .Some(id) => id == turn_id
+                .None => false
+            }
+            if !already {
+                let present = s.active_path_turn_ids.contains(turn_id)
+                if !present { s.active_path_turn_ids.push(turn_id.clone()) }
+            }
+            s.active_thread_id = .Some(thread_id.clone())
+            s.active_turn_id = .Some(turn_id.clone())
+            if s.pending_submission is .Some(pending) {
+                if pending.thread_id == thread_id { s.pending_submission = .None }
+            }
+            if s.sources.open {
+                let same_turn = match s.sources.turn_id { .Some(id) => id == turn_id, .None => false }
+                if !same_turn { s.sources = SourcesState {} }
+            }
+        }
+        .TurnStage { thread_id, turn_id, stage, detail } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let index = ensure_turn_index(mut s, thread_id, turn_id)
+            s.turns[index].stage = .Some(stage)
+            s.turns[index].stage_detail = detail.clone()
+        }
+        .ItemStarted { thread_id, turn_id, item_id, role, item_kind } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            let item_index = ensure_item_index(mut s, turn_index, item_id)
+            s.turns[turn_index].items[item_index].role = role
+            s.turns[turn_index].items[item_index].kind = .Some(item_kind)
+        }
+        .AgentMessageDelta { thread_id, turn_id, item_id, delta } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            let item_index = ensure_item_index(mut s, turn_index, item_id)
+            s.turns[turn_index].items[item_index].kind = .Some(.AgentMessage)
+            s.turns[turn_index].items[item_index].text.push(delta)
+        }
+        .AgentMessageReplace { thread_id, turn_id, item_id, text } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            let item_index = ensure_item_index(mut s, turn_index, item_id)
+            s.turns[turn_index].items[item_index].kind = .Some(.AgentMessage)
+            s.turns[turn_index].items[item_index].text = text.clone()
+        }
+        .ReasoningSummaryDelta { thread_id, turn_id, item_id, summary_index, delta } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            let item_index = ensure_item_index(mut s, turn_index, item_id)
+            if s.turns[turn_index].items[item_index].kind is .None {
+                s.turns[turn_index].items[item_index].kind = .Some(.ReasoningSummary)
+            }
+            let found: Option<u64> = .None
+            for j in 0..s.turns[turn_index].items[item_index].summaries.len() {
+                let entry = s.turns[turn_index].items[item_index].summaries[j]
+                if entry.has_index && entry.summary_index == summary_index {
+                    found = .Some(j)
+                    break
+                }
+            }
+            if found is .Some(existing) {
+                s.turns[turn_index].items[item_index].summaries[existing].text.push(delta)
+            } else {
+                let ordinal = s.turns[turn_index].items[item_index].seq
+                s.turns[turn_index].items[item_index].summaries.push(SummaryEntry {
+                    item_id: item_id.clone()
+                    summary_index: summary_index
+                    has_index: true
+                    ordinal: ordinal
+                    text: delta.clone()
+                })
+            }
+        }
+        .ToolOutputDelta { thread_id, turn_id, item_id, delta } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            let item_index = ensure_item_index(mut s, turn_index, item_id)
+            s.turns[turn_index].items[item_index].tool_output.push(delta)
+        }
+        .ArtifactDelta { thread_id, .. } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+        }
+        .ItemCompleted { thread_id, turn_id, item_id } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            let item_index = ensure_item_index(mut s, turn_index, item_id)
+            s.turns[turn_index].items[item_index].completed = true
+        }
+        .SourceRegistered { thread_id, turn_id, source } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            let found: Option<u64> = .None
+            for j in 0..s.turns[turn_index].sources.len() {
+                if s.turns[turn_index].sources[j].id == source.id {
+                    found = .Some(j)
+                    break
+                }
+            }
+            if found is .Some(existing) {
+                s.turns[turn_index].sources[existing] = source.clone()
+            } else {
+                s.turns[turn_index].sources.push(source.clone())
+            }
+        }
+        .MemoryApplied { thread_id, turn_id, citations } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            s.turns[turn_index].memory_citations = citations.clone()
+        }
+        .AttemptRecorded { thread_id, turn_id, attempt } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            s.turns[turn_index].attempts.push(attempt.clone())
+        }
+        .Followups { thread_id, turn_id, suggestions } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            s.turns[turn_index].followups = suggestions.clone()
+        }
+        .ApprovalRequired { thread_id, turn_id, item_id, approval_id, server, tool_name, args_preview, reason } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            let already = false
+            for i in 0..s.turns[turn_index].approvals.len() {
+                if s.turns[turn_index].approvals[i].approval_id == approval_id { already = true; break }
+            }
+            if !already {
+                s.turns[turn_index].approvals.push(anvil.contracts.ApprovalItem {
+                    approval_id: approval_id.clone()
+                    item_id: item_id.clone()
+                    server: server.clone()
+                    tool_name: tool_name.clone()
+                    args_preview: args_preview.clone()
+                    reason: reason.clone()
+                })
+            }
+        }
+        .ApprovalResolved { thread_id, turn_id, approval_id, decision: _decision } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            remove_approval(mut s, turn_index, approval_id)
+        }
+        .TurnCompleted { thread_id, turn_id, status, usage, error } => {
+            if !event_thread_allowed(s, thread_id) { return false }
+            let turn_index = ensure_turn_index(mut s, thread_id, turn_id)
+            if s.turns[turn_index].terminal_applied { return false }
+            s.turns[turn_index].terminal_applied = true
+            s.turns[turn_index].status = match status {
+                .Completed => .Completed
+                .Interrupted => .Interrupted
+                .Failed => .Failed
+            }
+            s.turns[turn_index].usage = usage.clone()
+            s.turns[turn_index].error = error.clone()
+            if s.turns[turn_index].is_live && !s.turns[turn_index].auto_collapsed {
+                s.turns[turn_index].auto_collapsed = true
+                s.turns[turn_index].work_open = .Some(false)
+            }
+            s.turns[turn_index].approvals = []
+            s.turns[turn_index].resolving_approval_ids = []
+            s.turns[turn_index].approval_errors = []
+            if s.active_turn_id is .Some(active) && active == turn_id {
+                s.active_turn_id = .None
+                s.active_thread_id = .None
+            }
+            if s.pending_submission is .Some(pending) && pending.thread_id == thread_id {
+                s.pending_submission = .None
+            }
+        }
+        .Unknown { .. } => { return false }
+    }
+    true
+}
+
+fn remove_approval(mut s: State, turn_index: u64, approval_id: str) {
+    let next: Vec<anvil.contracts.ApprovalItem> = []
+    for item in s.turns[turn_index].approvals {
+        if item.approval_id != approval_id { next.push(item.clone()) }
+    }
+    s.turns[turn_index].approvals = move next
+    let ids: Vec<str> = []
+    for id in s.turns[turn_index].resolving_approval_ids {
+        if id != approval_id { ids.push(id.clone()) }
+    }
+    s.turns[turn_index].resolving_approval_ids = move ids
+    let errors: Vec<ApprovalError> = []
+    for err in s.turns[turn_index].approval_errors {
+        if err.approval_id != approval_id { errors.push(err.clone()) }
+    }
+    s.turns[turn_index].approval_errors = move errors
+}
+
+pub fn set_approval_error(mut s: State, thread_id: str, turn_id: str, approval_id: str, message: str, expired: bool) {
+    let .Some(index) = find_turn_index(s, thread_id, turn_id) else { return }
+    let ids: Vec<str> = []
+    for id in s.turns[index].resolving_approval_ids {
+        if id != approval_id { ids.push(id.clone()) }
+    }
+    s.turns[index].resolving_approval_ids = move ids
+    let errors: Vec<ApprovalError> = []
+    for err in s.turns[index].approval_errors {
+        if err.approval_id != approval_id { errors.push(err.clone()) }
+    }
+    errors.push(ApprovalError {
+        approval_id: approval_id.clone()
+        message: message.clone()
+        expired: expired
+    })
+    s.turns[index].approval_errors = move errors
+}
+
+pub fn clear_approval_error(mut s: State, thread_id: str, turn_id: str, approval_id: str) {
+    let .Some(index) = find_turn_index(s, thread_id, turn_id) else { return }
+    let errors: Vec<ApprovalError> = []
+    for err in s.turns[index].approval_errors {
+        if err.approval_id != approval_id { errors.push(err.clone()) }
+    }
+    s.turns[index].approval_errors = move errors
+}
+
+pub fn is_approval_resolving(turn: TurnAnswer, approval_id: str) -> bool {
+    turn.resolving_approval_ids.contains(approval_id)
+}
+
+pub fn approval_error_for(turn: TurnAnswer, approval_id: str) -> Option<ApprovalError> {
+    for err in turn.approval_errors {
+        if err.approval_id == approval_id { return .Some(err.clone()) }
+    }
+    .None
+}
+
+/// Ordered turns visible in the current conversation: active path order when
+/// available, otherwise stored order.
+pub fn visible_turns(s: State) -> Vec<TurnAnswer> {
+    let out: Vec<TurnAnswer> = []
+    if s.active_path_turn_ids.len() > 0 {
+        for id in s.active_path_turn_ids {
+            if find_turn_index_by_id(s, id) is .Some(index) {
+                out.push(s.turns[index].clone())
+            }
+        }
+        if out.len() > 0 { return out }
+    }
+    for turn in s.turns { out.push(turn.clone()) }
+    out
+}
+
+pub fn retry_allowed(s: State, turn: TurnAnswer) -> bool {
+    if turn.status != .Interrupted && turn.status != .Failed { return false }
+    if is_streaming(turn) { return false }
+    if turn.user_text.trim().len() == 0 { return false }
+    if s.pending_submission is .Some(_) { return false }
+    if s.active_turn_id is .Some(_) { return false }
+    match s.selected_thread_id {
+        .Some(selected) => selected == turn.thread_id
+        .None => false
+    }
+}
+
+pub fn copy_feedback_active(s: State, turn: TurnAnswer, now_seconds: f64) -> bool {
+    if now_seconds >= s.copied_until { return false }
+    match s.copied_turn_id {
+        .Some(id) => id == turn.turn_id
+        .None => false
+    }
+}

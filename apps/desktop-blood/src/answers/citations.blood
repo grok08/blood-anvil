@@ -1,0 +1,712 @@
+namespace anvil.answers
+
+// Validated citation parsing, turn-local source resolution, strict external URL
+// validation and prose splitting for native answer rendering. Pure functions;
+// no host calls leave this file.
+
+pub const CITATION_DESTINATION_PREFIX: str = "anvil-cite:"
+pub const MAX_EXTERNAL_URL_LEN: u64 = 2048
+pub const MAX_URL_AUTHORITY_LEN: u64 = 255
+
+/// One rendered piece of answer prose. Citations always carry an exact local
+/// destination; callers recheck it against the current turn's source map at
+/// click time instead of trusting a source captured at render time.
+pub enum ProsePart {
+    Text(str)
+    Citation { destination: str, label: str, marker: bool }
+    ExternalLink { label: str, url: str }
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha_num(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || is_digit_byte(b)
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    is_digit_byte(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Parses a canonical positive numeric source ID: ASCII decimal digits, no
+/// leading zero, no sign/whitespace/trailing text, and within `u32`.
+pub fn parse_canonical_source_id(text: str) -> Option<u32> {
+    let n = text.len()
+    if n == 0 || n > 10 { return .None }
+    let first = text.byte(0)
+    if !is_digit_byte(first) || first == '0' { return .None }
+    let value: u64 = 0
+    for i in 0..n {
+        let b = text.byte(i)
+        if !is_digit_byte(b) { return .None }
+        value = value * 10u64 + (b - '0').to_u64()
+    }
+    if value > 4_294_967_295u64 { return .None }
+    .Some(value.to_u32())
+}
+
+/// Parses exactly `anvil-cite:<canonical-id>` with no trailing text.
+pub fn parse_citation_destination(destination: str) -> Option<u32> {
+    if !destination.starts_with(CITATION_DESTINATION_PREFIX) { return .None }
+    let rest = destination[CITATION_DESTINATION_PREFIX.len()..].clone()
+    parse_canonical_source_id(rest)
+}
+
+/// Last matching source record wins, matching map construction during rewriting.
+pub fn find_source_index(sources: [anvil.contracts.SourceRecord], id: u32) -> Option<u64> {
+    let n = sources.len()
+    if n == 0 { return .None }
+    for offset in 0..n {
+        let index = n - 1u64 - offset
+        if sources[index].id == id { return .Some(index) }
+    }
+    .None
+}
+
+pub fn source_present(sources: [anvil.contracts.SourceRecord], id: u32) -> bool {
+    find_source_index(sources, id) is .Some(_)
+}
+
+/// Returns the current source record for a canonical local destination only.
+pub fn resolve_citation_destination(destination: str, sources: [anvil.contracts.SourceRecord]) -> Option<u32> {
+    let .Some(id) = parse_citation_destination(destination) else { return .None }
+    if source_present(sources, id) { .Some(id) } else { .None }
+}
+
+/// Returns a copy of the source currently mapped to `id` (last matching record wins).
+pub fn source_for_id(sources: [anvil.contracts.SourceRecord], id: u32) -> Option<anvil.contracts.SourceRecord> {
+    let .Some(index) = find_source_index(sources, id) else { return .None }
+    .Some(sources[index].clone())
+}
+
+/// Distinct sources ordered by numeric ID, last matching record winning.
+pub fn sorted_unique_sources(sources: [anvil.contracts.SourceRecord]) -> Vec<anvil.contracts.SourceRecord> {
+    let ordered: Vec<anvil.contracts.SourceRecord> = []
+    for source in sources {
+        let found: Option<u64> = .None
+        for i in 0..ordered.len() {
+            if ordered[i].id == source.id {
+                found = .Some(i)
+                break
+            }
+        }
+        if found is .Some(existing) {
+            ordered[existing] = source.clone()
+        } else {
+            let at = ordered.len()
+            for i in 0..ordered.len() {
+                if source.id < ordered[i].id {
+                    at = i
+                    break
+                }
+            }
+            let next: Vec<anvil.contracts.SourceRecord> = []
+            for i in 0..ordered.len() {
+                if i == at { next.push(source.clone()) }
+                next.push(ordered[i].clone())
+            }
+            if at == ordered.len() { next.push(source.clone()) }
+            ordered = move next
+        }
+    }
+    ordered
+}
+
+priv fn is_authority_unsafe(b: u8) -> bool {
+    b <= 32u8 || b == 127u8 || b == '"' || b == '\'' || b == '<' || b == '>' || b == '\\'
+        || b == '^' || b == '`' || b == '{' || b == '|' || b == '}'
+}
+
+priv fn is_hostname(host: str) -> bool {
+    if host.len() == 0 || host.len() > MAX_URL_AUTHORITY_LEN { return false }
+    if host.starts_with(".") || host.ends_with(".") || host.contains("..") { return false }
+    let labels = host.split(".")
+    for label in labels {
+        if label.len() == 0 || label.len() > 63 { return false }
+        let first = label.byte(0)
+        let last = label.byte(label.len() - 1)
+        if first == '-' || last == '-' { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !is_ascii_alpha_num(b) && b != '-' { return false }
+        }
+    }
+    true
+}
+
+priv fn is_ipv6_literal(host: str) -> bool {
+    if host.len() < 3 || !host.starts_with("[") || !host.ends_with("]") { return false }
+    let inner = host[1u64..host.len() - 1u64].clone()
+    if inner.len() == 0 { return false }
+    let has_colon = false
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == ':' { has_colon = true }
+        else if !is_ascii_hex(b) && b != '.' { return false }
+    }
+    has_colon
+}
+
+/// Strictly validates an external HTTP(S) target, returning the canonical URL
+/// text unchanged when it is safe for the host's explicit external-open action.
+pub fn validate_external_url(url: str) -> Option<str> {
+    let n = url.len()
+    if n == 0 || n > MAX_EXTERNAL_URL_LEN || !std.text.is_ascii(url) { return .None }
+    for i in 0..n {
+        if is_authority_unsafe(url.byte(i)) { return .None }
+    }
+    let rest: str = if url.starts_with("https://") {
+        url[8u64..].clone()
+    } else if url.starts_with("http://") {
+        url[7u64..].clone()
+    } else {
+        return .None
+    }
+    if rest.len() == 0 { return .None }
+    let authority_end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            authority_end = i
+            break
+        }
+    }
+    if authority_end == 0 || authority_end > MAX_URL_AUTHORITY_LEN { return .None }
+    let authority = rest[0u64..authority_end].clone()
+    if authority.contains("@") { return .None }
+    let host: str = ""
+    let port: str = ""
+    let has_port = false
+    if authority.starts_with("[") {
+        let close: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == ']' { close = .Some(i); break }
+        }
+        if close is .None { return .None }
+        let .Some(close_at) = close else { return .None }
+        let candidate = authority[0u64..=close_at].clone()
+        if !is_ipv6_literal(candidate) { return .None }
+        host = candidate
+        let remainder = authority[close_at + 1u64..].clone()
+        if remainder.len() != 0 {
+            if !remainder.starts_with(":") { return .None }
+            has_port = true
+            port = remainder[1u64..].clone()
+        }
+    } else {
+        let colons = 0u64
+        let colon_at = 0u64
+        for i in 0..authority.len() {
+            if authority.byte(i) == ':' {
+                colons += 1u64
+                colon_at = i
+            }
+        }
+        if colons > 1 { return .None }
+        if colons == 1 {
+            host = authority[0u64..colon_at].clone()
+            has_port = true
+            port = authority[colon_at + 1u64..].clone()
+        } else {
+            host = authority.clone()
+        }
+        if !is_hostname(host) { return .None }
+    }
+    if has_port {
+        if port.len() == 0 || port.len() > 5 { return .None }
+        let parsed: u64 = 0
+        for i in 0..port.len() {
+            let b = port.byte(i)
+            if !is_digit_byte(b) { return .None }
+            parsed = parsed * 10u64 + (b - '0').to_u64()
+        }
+        if parsed == 0 || parsed > 65_535u64 { return .None }
+    }
+    let tail = rest[authority_end..].clone()
+    if tail.len() != 0 && !tail.starts_with("/") && !tail.starts_with("?") && !tail.starts_with("#") {
+        return .None
+    }
+    .Some(url.clone())
+}
+
+pub fn is_valid_external_url(url: str) -> bool {
+    validate_external_url(url) is .Some(_)
+}
+
+priv fn is_identifier_or_call_byte(b: u8) -> bool {
+    is_ascii_alpha_num(b) || b == '_' || b == '$' || b == ')'
+}
+
+priv fn prev_is_identifier_char(markdown: str, index: u64) -> bool {
+    if index == 0 { return false }
+    is_identifier_or_call_byte(markdown.byte(index - 1u64))
+}
+
+priv fn is_escaped(markdown: str, index: u64) -> bool {
+    let slashes = 0u64
+    let cursor = index
+    while cursor > 0 && markdown.byte(cursor - 1u64) == '\\' {
+        slashes += 1u64
+        cursor -= 1u64
+    }
+    slashes % 2u64 == 1u64
+}
+
+priv fn run_length(text: str, start: u64, byte: u8) -> u64 {
+    let run = 0u64
+    while start + run < text.len() && text.byte(start + run) == byte {
+        run += 1u64
+    }
+    run
+}
+
+priv fn rest_of_line_is_whitespace(text: str, start: u64) -> bool {
+    let at = start
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == '\n' { return true }
+        if b == ' ' || b == '\t' || b == '\r' { at += 1u64 } else { return false }
+    }
+    true
+}
+
+/// Finds the exclusive end of a complete Markdown inline link/image beginning
+/// at `start` (`[`). Returns `.None` unless the label's matching `]` is
+/// immediately followed by `(` and the destination/title parentheses close.
+priv fn inline_link_end(markdown: str, start: u64) -> Option<u64> {
+    let n = markdown.len()
+    if start >= n || markdown.byte(start) != '[' { return .None }
+    let index = start + 1u64
+    let label_depth = 1u64
+    while index < n && label_depth > 0 {
+        let b = markdown.byte(index)
+        if b == '\\' {
+            index += 2u64
+        } else if b == '`' {
+            let run = run_length(markdown, index, '`')
+            let search = index + run
+            let close: Option<u64> = .None
+            while search < n {
+                if markdown.byte(search) == '`' {
+                    let other = run_length(markdown, search, '`')
+                    if other == run {
+                        close = .Some(search + other)
+                        break
+                    }
+                    search += other
+                } else {
+                    search += 1u64
+                }
+            }
+            if close is .Some(found) { index = found } else { index += run }
+        } else if b == '[' {
+            label_depth += 1u64
+            index += 1u64
+        } else if b == ']' {
+            label_depth -= 1u64
+            if label_depth == 0u64 {
+                if index + 1u64 >= n || markdown.byte(index + 1u64) != '(' { return .None }
+                index += 2u64
+            } else {
+                index += 1u64
+            }
+        } else {
+            index += 1u64
+        }
+    }
+    if label_depth != 0u64 { return .None }
+    if index < 2u64 { return .None }
+    let open_paren = index - 2u64
+    let paren_depth = 1u64
+    let in_angle = false
+    let quote: u8 = 0u8
+    let in_quote = false
+    while index < n {
+        let b = markdown.byte(index)
+        if b == '\\' {
+            index += 2u64
+        } else if in_quote {
+            if b == quote { in_quote = false }
+            index += 1u64
+        } else if in_angle {
+            if b == '>' { in_angle = false }
+            index += 1u64
+        } else {
+            let title_quote = (b == '"' || b == '\'') && paren_depth == 1u64
+                && (index == open_paren + 1u64 || markdown.byte(index - 1u64) == ' '
+                    || markdown.byte(index - 1u64) == '\t'
+                    || markdown.byte(index - 1u64) == '\r' || markdown.byte(index - 1u64) == '\n')
+            if title_quote {
+                quote = b
+                in_quote = true
+                index += 1u64
+            } else if b == '<' {
+                in_angle = true
+                index += 1u64
+            } else if b == '(' {
+                paren_depth += 1u64
+                index += 1u64
+            } else if b == ')' {
+                paren_depth -= 1u64
+                if paren_depth == 0u64 { return .Some(index + 1u64) }
+                index += 1u64
+            } else {
+                index += 1u64
+            }
+        }
+    }
+    .None
+}
+
+priv fn push_range(mut out: std.text.Builder, text: str, from: u64, to: u64) {
+    if to <= from { return }
+    out.push_str_range(text, from, to - from)
+}
+
+/// Rewrites complete validated inline `[n]` markers into local
+/// `[n](anvil-cite:n)` links. Existing links, fenced/inline code, identifier
+/// indexing, escaped markers, unknown and non-canonical markers stay untouched.
+/// The raw answer string is never changed; recompute from accumulated text as
+/// chunks arrive so split markers complete naturally.
+pub fn linkify_valid_citations(markdown: str, sources: [anvil.contracts.SourceRecord]) -> str {
+    let n = markdown.len()
+    if n == 0 || sources.len() == 0 { return markdown.clone() }
+    let out = std.text.Builder.new()
+    let changed = false
+    loop (
+        i: u64 = 0u64,
+        at_line_start: bool = true,
+        leading_spaces: u64 = 0u64,
+        fence_on: bool = false,
+        fence_char: u8 = 0u8,
+        fence_len: u64 = 0u64,
+        inline_ticks: u64 = 0u64
+    ) {
+        if i >= n { break }
+        let b = markdown.byte(i)
+        if b == '\n' {
+            out.push_str("\n")
+            continue(i + 1u64, true, 0u64, fence_on, fence_char, fence_len, inline_ticks)
+        }
+        let next_at = i
+        let next_line_start = at_line_start
+        let next_leading = leading_spaces
+        let next_fence = fence_on
+        let next_fence_char = fence_char
+        let next_fence_len = fence_len
+        let next_ticks = inline_ticks
+        let handled = false
+        if at_line_start {
+            if b == ' ' && leading_spaces < 3u64 {
+                out.push_str(" ")
+                handled = true
+                next_at = i + 1u64
+                next_line_start = true
+                next_leading = leading_spaces + 1u64
+            } else if b == '\r' && (i + 1u64 >= n || markdown.byte(i + 1u64) == '\n') {
+                out.push_str("\r")
+                handled = true
+                next_at = i + 1u64
+                next_line_start = true
+                next_leading = leading_spaces
+            } else {
+                if b == '`' || b == '~' {
+                    let run = run_length(markdown, i, b)
+                    if run >= 3u64 {
+                        if !fence_on {
+                            handled = true
+                            next_fence = true
+                            next_fence_char = b
+                            next_fence_len = run
+                            next_ticks = 0u64
+                            next_line_start = false
+                            next_leading = 0u64
+                            next_at = i + run
+                            push_range(mut out, markdown, i, i + run)
+                        } else if fence_char == b && run >= fence_len && rest_of_line_is_whitespace(markdown, i + run) {
+                            handled = true
+                            next_fence = false
+                            next_fence_char = 0u8
+                            next_fence_len = 0u64
+                            next_line_start = false
+                            next_leading = 0u64
+                            next_at = i + run
+                            push_range(mut out, markdown, i, i + run)
+                        }
+                    }
+                }
+                if !handled {
+                    next_line_start = false
+                    next_leading = 0u64
+                }
+            }
+        }
+        if handled {
+            continue(next_at, next_line_start, next_leading, next_fence, next_fence_char, next_fence_len, next_ticks)
+        }
+        if fence_on {
+            let d = std.text.decode_char(markdown, i)
+            out.push_char(d.c)
+            continue(i + d.len, false, 0u64, true, fence_char, fence_len, inline_ticks)
+        }
+        next_line_start = false
+        next_leading = 0u64
+        next_fence = fence_on
+        next_ticks = inline_ticks
+        let took = false
+        if b == '`' {
+            let run = run_length(markdown, i, '`')
+            if inline_ticks == 0 {
+                next_ticks = run
+            } else if inline_ticks == run {
+                next_ticks = 0u64
+            }
+            push_range(mut out, markdown, i, i + run)
+            next_at = i + run
+            took = true
+        }
+        if !took && inline_ticks == 0 && b == '[' {
+            let link_end = inline_link_end(markdown, i)
+            if link_end is .Some(end) {
+                push_range(mut out, markdown, i, end)
+                next_at = end
+                took = true
+            }
+        }
+        if !took && inline_ticks == 0 && b == '[' && !is_escaped(markdown, i) && !prev_is_identifier_char(markdown, i) {
+            let digits_end = i + 1u64
+            while digits_end < n && is_digit_byte(markdown.byte(digits_end)) {
+                digits_end += 1u64
+            }
+            if digits_end > i + 1u64 && digits_end < n && markdown.byte(digits_end) == ']'
+                && (digits_end + 1u64 >= n || markdown.byte(digits_end + 1u64) != '(') {
+                let digits = markdown[i + 1u64..digits_end].clone()
+                let parsed = parse_canonical_source_id(digits)
+                if parsed is .Some(id) && source_present(sources, id) {
+                    out.push_str("[")
+                    for k in i + 1u64..digits_end { out.push_byte(markdown.byte(k)) }
+                    out.push_str("](")
+                    out.push_str(CITATION_DESTINATION_PREFIX)
+                    for k in i + 1u64..digits_end { out.push_byte(markdown.byte(k)) }
+                    out.push_str(")")
+                    changed = true
+                    next_at = digits_end + 1u64
+                    took = true
+                }
+            }
+        }
+        if took {
+            continue(next_at, next_line_start, next_leading, next_fence, next_fence_char, next_fence_len, next_ticks)
+        }
+        let d = std.text.decode_char(markdown, i)
+        out.push_char(d.c)
+        continue(i + d.len, false, 0u64, fence_on, fence_char, fence_len, inline_ticks)
+    }
+    if !changed { return markdown.clone() }
+    out.finish()
+}
+
+priv fn label_text(markdown: str, start: u64, end: u64) -> str {
+    if end <= start { return "".clone() }
+    markdown[start..end].clone()
+}
+
+priv fn parse_link_destination(markdown: str, name_start: u64, link_end: u64) -> str {
+    let open = 0u64
+    for i in name_start..link_end {
+        if markdown.byte(i) == '(' {
+            open = i + 1u64
+            break
+        }
+    }
+    if open == 0u64 || link_end <= open { return "".clone() }
+    let close = link_end - 1u64
+    let at = open
+    while at < close && (markdown.byte(at) == ' ' || markdown.byte(at) == '\t' || markdown.byte(at) == '\r' || markdown.byte(at) == '\n') {
+        at += 1u64
+    }
+    if at < close && markdown.byte(at) == '<' {
+        let from = at + 1u64
+        let to = from
+        while to < close && markdown.byte(to) != '>' { to += 1u64 }
+        return markdown[from..to].clone()
+    }
+    let to = at
+    while to < close {
+        let b = markdown.byte(to)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { break }
+        to += 1u64
+    }
+    markdown[at..to].clone()
+}
+
+/// Splits accumulated raw answer prose into display segments while applying the
+/// same code/link/citation rules as `linkify_valid_citations`. Existing unsafe
+/// or unknown-scheme links render only their inert label text.
+pub fn prose_parts(markdown: str, sources: [anvil.contracts.SourceRecord]) -> Vec<ProsePart> {
+    let parts: Vec<ProsePart> = []
+    let text_buf = std.text.Builder.new()
+    let n = markdown.len()
+    if n == 0 { return parts }
+    loop (
+        i: u64 = 0u64,
+        at_line_start: bool = true,
+        leading_spaces: u64 = 0u64,
+        fence_on: bool = false,
+        fence_char: u8 = 0u8,
+        fence_len: u64 = 0u64,
+        inline_ticks: u64 = 0u64
+    ) {
+        if i >= n { break }
+        let b = markdown.byte(i)
+        if b == '\n' {
+            text_buf.push_str("\n")
+            continue(i + 1u64, true, 0u64, fence_on, fence_char, fence_len, inline_ticks)
+        }
+        let next_at = i
+        let next_line_start = at_line_start
+        let next_leading = leading_spaces
+        let next_fence = fence_on
+        let next_fence_char = fence_char
+        let next_fence_len = fence_len
+        let next_ticks = inline_ticks
+        let handled = false
+        if at_line_start {
+            if b == ' ' && leading_spaces < 3u64 {
+                text_buf.push_str(" ")
+                handled = true
+                next_at = i + 1u64
+                next_line_start = true
+                next_leading = leading_spaces + 1u64
+            } else if b == '\r' && (i + 1u64 >= n || markdown.byte(i + 1u64) == '\n') {
+                text_buf.push_str("\r")
+                handled = true
+                next_at = i + 1u64
+                next_line_start = true
+                next_leading = leading_spaces
+            } else {
+                if b == '`' || b == '~' {
+                    let run = run_length(markdown, i, b)
+                    if run >= 3u64 {
+                        if !fence_on {
+                            handled = true
+                            next_fence = true
+                            next_fence_char = b
+                            next_fence_len = run
+                            next_ticks = 0u64
+                            next_line_start = false
+                            next_leading = 0u64
+                            next_at = i + run
+                            push_range(mut text_buf, markdown, i, i + run)
+                        } else if fence_char == b && run >= fence_len && rest_of_line_is_whitespace(markdown, i + run) {
+                            handled = true
+                            next_fence = false
+                            next_fence_char = 0u8
+                            next_fence_len = 0u64
+                            next_line_start = false
+                            next_leading = 0u64
+                            next_at = i + run
+                            push_range(mut text_buf, markdown, i, i + run)
+                        }
+                    }
+                }
+                if !handled {
+                    next_line_start = false
+                    next_leading = 0u64
+                }
+            }
+        }
+        if handled {
+            continue(next_at, next_line_start, next_leading, next_fence, next_fence_char, next_fence_len, next_ticks)
+        }
+        if fence_on {
+            let d = std.text.decode_char(markdown, i)
+            text_buf.push_char(d.c)
+            continue(i + d.len, false, 0u64, true, fence_char, fence_len, inline_ticks)
+        }
+        next_line_start = false
+        next_leading = 0u64
+        next_fence = fence_on
+        next_ticks = inline_ticks
+        let took = false
+        if b == '`' {
+            let run = run_length(markdown, i, '`')
+            if inline_ticks == 0 {
+                next_ticks = run
+            } else if inline_ticks == run {
+                next_ticks = 0u64
+            }
+            push_range(mut text_buf, markdown, i, i + run)
+            next_at = i + run
+            took = true
+        }
+        if !took && inline_ticks == 0 && b == '[' && !is_escaped(markdown, i) {
+            let link_end = inline_link_end(markdown, i)
+            if link_end is .Some(end) {
+                let close = 0u64
+                for k in i + 1u64..end {
+                    if markdown.byte(k) == ']' && k + 1u64 < end && markdown.byte(k + 1u64) == '(' {
+                        let nested = 0u64
+                        for q in i + 1u64..k { if markdown.byte(q) == '[' { nested += 1u64 } }
+                        if nested == 0u64 { close = k; break }
+                    }
+                }
+                let label = if close > i { label_text(markdown, i + 1u64, close) } else { "".clone() }
+                let dest = if close > i { parse_link_destination(markdown, close + 1u64, end) } else { "".clone() }
+                if dest.starts_with(CITATION_DESTINATION_PREFIX) {
+                    if text_buf.len() > 0u64 {
+                        let finished = text_buf.finish()
+                        parts.push(.Text(finished))
+                        text_buf = std.text.Builder.new()
+                    }
+                    parts.push(.Citation { destination: dest, label: label, marker: false })
+                } else if validate_external_url(dest) is .Some(valid) {
+                    if text_buf.len() > 0u64 {
+                        let finished = text_buf.finish()
+                        parts.push(.Text(finished))
+                        text_buf = std.text.Builder.new()
+                    }
+                    parts.push(.ExternalLink { label: label, url: valid })
+                } else if label.len() > 0 {
+                    text_buf.push_str(label)
+                }
+                next_at = end
+                took = true
+            }
+        }
+        if !took && inline_ticks == 0 && b == '[' && !is_escaped(markdown, i) && !prev_is_identifier_char(markdown, i) {
+            let digits_end = i + 1u64
+            while digits_end < n && is_digit_byte(markdown.byte(digits_end)) {
+                digits_end += 1u64
+            }
+            if digits_end > i + 1u64 && digits_end < n && markdown.byte(digits_end) == ']'
+                && (digits_end + 1u64 >= n || markdown.byte(digits_end + 1u64) != '(') {
+                let digits = markdown[i + 1u64..digits_end].clone()
+                let parsed = parse_canonical_source_id(digits)
+                if parsed is .Some(id) && source_present(sources, id) {
+                    if text_buf.len() > 0u64 {
+                        let finished = text_buf.finish()
+                        parts.push(.Text(finished))
+                        text_buf = std.text.Builder.new()
+                    }
+                    let destination = "${CITATION_DESTINATION_PREFIX}${digits}"
+                    parts.push(.Citation { destination: destination, label: digits.clone(), marker: true })
+                    next_at = digits_end + 1u64
+                    took = true
+                }
+            }
+        }
+        if took {
+            continue(next_at, next_line_start, next_leading, next_fence, next_fence_char, next_fence_len, next_ticks)
+        }
+        let d = std.text.decode_char(markdown, i)
+        text_buf.push_char(d.c)
+        continue(i + d.len, false, 0u64, fence_on, fence_char, fence_len, inline_ticks)
+    }
+    if text_buf.len() > 0u64 {
+        let finished = text_buf.finish()
+        parts.push(.Text(finished))
+    }
+    parts
+}

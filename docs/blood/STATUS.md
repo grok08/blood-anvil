@@ -39,10 +39,10 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 03.06 | chat | pending | — |
 | 03.07 | chat | pending | — |
 | 04.01 | rich | pending | — |
-| 04.02 | answers | pending | — |
-| 04.03 | answers | pending | — |
-| 04.04 | answers | pending | — |
-| 04.05 | answers | pending | — |
+| 04.02 | answers | review | 18 isolated passes across lane, integrated replay pending |
+| 04.03 | answers | review | 18 isolated passes across lane, integrated replay pending |
+| 04.04 | answers | review | 18 isolated passes across lane, integrated replay pending |
+| 04.05 | answers | review | 18 isolated passes across lane, integrated replay pending |
 | 05.01 | history | pending | — |
 | 05.02 | history | pending | — |
 | 05.03 | history | pending | — |
@@ -97,7 +97,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Repairing | source submitted | test exit 2 | pending | pointer selection and draft persistence |
 | 7 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Afea97c4a-55f2-43df-877c-b297c2ee826e | chat | Repairing | partial | Bun 5 passed, Blood check failed | pending | compiler errors |
 | 8 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A94a3b34e-42b0-498c-8b54-0b51183b8ae8 | rich | Repairing | partial | check exit 1 | pending | diagnostics requested |
-| 9 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A5dc1a5cc-2886-4638-8c25-6acf90c110cc | answers | Repairing | partial | test exit 2 | pending | diagnostics requested |
+| 9 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A5dc1a5cc-2886-4638-8c25-6acf90c110cc | answers | Under review | source submitted | 18 isolated passes | pending | rich, host and chat routing |
 | 10 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2c1a7feb-6aea-4fa3-8750-af6f549895f0 | history | Repairing | submitted | exit 1 | pending | diagnostics sent |
 | 11 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A091d9364-6f53-456a-868a-629bf0d9b0b5 | memory | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 12 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A0663b4b5-1c97-45b6-9a04-78630e2eed41 | files | Repairing | partial | test exit 2 | pending | diagnostics requested |
@@ -214,3 +214,10 @@ Services standalone check 84a8488ff38b4dc8aae14d7bb57db69e exited 0.
 [Services handoff](../../apps/desktop-blood/reports/services/README.md)
 covers pending Models quota/catalog routing, refresh_catalog, host open_url,
 focus restoration and mcp, mcp-settings, copilot and quota scene registration.
+
+### Answers source checkpoint
+
+Snapshot bbaecc18339e449eb2fb23a10df3a8a2 executed and passed all 18 tests.
+Source, contracts and test hashes matched. Fixtures are inline. See the
+[answers handoff](../../apps/desktop-blood/reports/answers/README.md) for
+rich text, external navigation, export, focus, approval and chat routing.

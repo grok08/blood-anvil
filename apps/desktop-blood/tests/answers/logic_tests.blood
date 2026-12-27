@@ -1,0 +1,759 @@
+namespace anvil.tests.answers.logic
+
+fn opt_eq(o: Option<str>, expected: str) -> bool {
+    match o { .Some(value) => value == expected, .None => false }
+}
+
+fn source_title(o: Option<anvil.contracts.SourceRecord>) -> str {
+    match o { .Some(value) => value.title.clone(), .None => "" }
+}
+
+fn pending_kind(o: Option<anvil.answers.PendingSubmission>) -> str {
+    match o { .Some(value) => value.kind.clone(), .None => "" }
+}
+
+fn approval_error_matches(o: Option<anvil.answers.ApprovalError>) -> bool {
+    match o { .Some(value) => value.expired && value.message == "Approval expired", .None => false }
+}
+fn frame(now: f64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 1u64 }
+        now_seconds: now
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+fn source(id: u32, url: str, title: str, domain: str, snippet: str) -> anvil.contracts.SourceRecord {
+    anvil.contracts.SourceRecord {
+        id: id
+        url: url.clone()
+        title: title.clone()
+        domain: domain.clone()
+        published_at: .Some("2026-12-17".clone())
+        snippet: snippet.clone()
+        extracted_chars: 1200
+        kind: .Web
+    }
+}
+
+fn thread_summary(id: str, active_leaf: Option<str>) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone()
+        user_id: "local".clone()
+        project_id: .None
+        title: "Answers test thread".clone()
+        memory_mode: .Full
+        active_leaf_turn_id: active_leaf.clone()
+        created_at: "2026-12-16T10:00:00.000Z".clone()
+        updated_at: "2026-12-16T10:00:00.000Z".clone()
+    }
+}
+
+fn item_record(
+    id: str,
+    turn_id: str,
+    seq: u64,
+    role: anvil.contracts.ItemDisplayRole,
+    kind: anvil.contracts.TurnItemKind,
+    text: str,
+    summary_index: Option<u64>
+) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone()
+        turn_id: turn_id.clone()
+        seq: seq
+        role: role
+        kind: kind
+        content: anvil.contracts.TurnItemContent {
+            text: text.clone()
+            summary_index: summary_index
+        }
+        created_at: "2026-12-16T10:00:00.000Z".clone()
+    }
+}
+
+fn turn_record(
+    thread_id: str,
+    turn_id: str,
+    prompt: str,
+    answer: str,
+    sources: [anvil.contracts.SourceRecord]
+) -> anvil.contracts.TurnRecord {
+    let source_list: Vec<anvil.contracts.SourceRecord> = []
+    for source_item in sources { source_list.push(source_item.clone()) }
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(item_record("item-${turn_id}-user", turn_id, 1u64, .Bubble, .UserMessage, prompt, .None))
+    items.push(item_record("item-${turn_id}-answer", turn_id, 2u64, .Bubble, .AgentMessage, answer, .None))
+    anvil.contracts.TurnRecord {
+        id: turn_id.clone()
+        thread_id: thread_id.clone()
+        parent_turn_id: .None
+        client_message_id: "client-${turn_id}"
+        user_text: prompt.clone()
+        status: .Completed
+        route: .None
+        model_id: "opencode-go/deepseek-v4.1-flash".clone()
+        usage: .None
+        error: .None
+        created_at: "2026-12-16T10:00:00.000Z".clone()
+        completed_at: .Some("2026-12-16T10:00:05.000Z".clone())
+        items: move items
+        sources: move source_list
+    }
+}
+
+fn snapshot_for(thread_id: str, turns: [anvil.contracts.TurnRecord]) -> anvil.contracts.ThreadSnapshot {
+    let path: Vec<str> = []
+    let copied: Vec<anvil.contracts.TurnRecord> = []
+    for turn in turns {
+        path.push(turn.id.clone())
+        copied.push(turn.clone())
+    }
+    let leaf: Option<str> = .None
+    if turns.len() > 0 { leaf = .Some(turns[turns.len() - 1u64].id.clone()) }
+    anvil.contracts.ThreadSnapshot {
+        thread: thread_summary(thread_id, leaf)
+        turns: move copied
+        active_path_turn_ids: move path
+    }
+}
+
+fn route() -> anvil.contracts.RouteDecision {
+    anvil.contracts.RouteDecision {
+        task_type: .DeepResearch
+        effort: .Deep
+        answer_shape: .StructuredGuide
+        needs_web_search: true
+        search_queries: []
+        needs_code_sandbox: true
+        memory_depth: .FullCurated
+        candidate_skill_names: []
+        should_clarify: false
+    }
+}
+
+fn saved_live_state(thread_id: str) -> anvil.answers.State {
+    let s = anvil.answers.initial()
+    anvil.answers.select_thread(mut s, thread_id)
+    s
+}
+
+fn ev_turn_started(thread: str, turn: str, model: Option<str>, escalated: Option<str>) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.TurnStarted {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        client_message_id: "msg-${turn}"
+        resolved_model_id: model.clone()
+        escalated_from_model_id: escalated.clone()
+        route: route()
+    }
+}
+
+test "answer link routes citations to current turn sources and validates externals" {
+    let s = anvil.answers.initial()
+    let thread = "thread-sources"
+    let answer = "First [1] and [3]. Forged [99](anvil-cite:99) unsafe [js](javascript:alert(1)) external [docs](https://docs.example.com/guide)."
+    let sources: Vec<anvil.contracts.SourceRecord> = []
+    sources.push(source(1, "https://shared.example/report", "Alpha", "shared.example", "Alpha snippet"))
+    sources.push(source(3, "https://shared.example/report", "Beta", "shared.example", "Beta snippet"))
+    sources.push(source(2, "http://", "Broken", "invalid.example", "Broken snippet"))
+    anvil.answers.load_snapshot(mut s, snapshot_for(thread, [turn_record(thread, "turn-1", "Question", answer, sources)]))
+    let item_id = "item-turn-1-answer"
+    let destination = "anvil-cite:3"
+    let trigger = anvil.answers.citation_node_key(thread, "turn-1", item_id, 0u64, destination)
+    let value = anvil.answers.encode_value([thread.clone(), "turn-1".clone(), item_id.clone(), destination.clone(), trigger.clone()])
+    let effects = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_CITE.clone()
+        value: value
+    }, frame(0.0))
+    assert effects.len() == 0
+    assert s.sources.open
+    assert s.sources.highlighted_source_id is .Some(3)
+    assert opt_eq(s.sources.trigger_key, trigger)
+
+    let value1 = anvil.answers.encode_value([thread.clone(), "turn-1".clone(), item_id.clone(), "anvil-cite:1".clone(), "cite-one".clone()])
+    let _ = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_CITE.clone()
+        value: value1
+    }, frame(0.0))
+    assert s.sources.highlighted_source_id is .Some(1)
+    assert opt_eq(s.sources.trigger_key, "cite-one")
+
+    for forged in ["anvil-cite:99", "anvil-cite:0", "anvil-cite:01", "https://shared.example/report", "javascript:alert(1)"] {
+        let before = s.sources.highlighted_source_id
+        let forged_value = anvil.answers.encode_value([thread.clone(), "turn-1".clone(), item_id.clone(), forged.clone(), "forged".clone()])
+        let out = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+            owner: .Answers
+            control: anvil.answers.CTRL_CITE.clone()
+            value: forged_value
+        }, frame(0.0))
+        assert out.len() == 0
+        assert s.sources.highlighted_source_id == before
+    }
+
+    let open_value = anvil.answers.encode_value([thread.clone(), "turn-1".clone(), "1".clone()])
+    let open_effects = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_SOURCE_OPEN.clone()
+        value: open_value
+    }, frame(0.0))
+    assert open_effects.len() == 1u64
+    match open_effects[0] {
+        .Route(.Activate { owner: .Host, control, value }) => {
+            assert control == anvil.answers.EXTERNAL_URL_CONTROL
+            assert value == "https://shared.example/report"
+        }
+        _ => assert false
+    }
+
+    let invalid_open = anvil.answers.encode_value([thread.clone(), "turn-1".clone(), "2".clone()])
+    assert anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_SOURCE_OPEN.clone()
+        value: invalid_open
+    }, frame(0.0)).len() == 0
+    for dest in ["javascript:alert(1)", "file:///etc/hosts", "unknown:thing", "http://", "https://exa mple.com"] {
+        let link_value = anvil.answers.encode_value([thread.clone(), "turn-1".clone(), item_id.clone(), dest.clone(), "link".clone()])
+        assert anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+            owner: .Answers
+            control: anvil.answers.CTRL_ANSWER_LINK.clone()
+            value: link_value
+        }, frame(0.0)).len() == 0
+    }
+    let external_value = anvil.answers.encode_value([thread.clone(), "turn-1".clone(), item_id.clone(), "https://docs.example.com/guide".clone(), "link".clone()])
+    let link_effects = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_ANSWER_LINK.clone()
+        value: external_value
+    }, frame(0.0))
+    assert link_effects.len() == 1u64
+    match link_effects[0] {
+        .Route(.Activate { owner: .Host, control, value }) => {
+            assert control == anvil.answers.EXTERNAL_URL_CONTROL
+            assert value == "https://docs.example.com/guide"
+        }
+        _ => assert false
+    }
+
+    let close_effects = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_SOURCES_CLOSE.clone()
+        value: ""
+    }, frame(0.0))
+    assert close_effects.len() == 1u64
+    match close_effects[0] {
+        .Focus(key) => assert key == "cite-one"
+        _ => assert false
+    }
+    assert !s.sources.open
+    assert s.sources.highlighted_source_id is .None
+}
+
+test "sources drawer clears on turn change and toggle restores focus" {
+    let s = anvil.answers.initial()
+    let thread = "thread-turn-change"
+    let turn_a = turn_record(thread, "turn-a", "A", "See [1].", [source(1, "https://a.example/source", "A Source", "a.example", "A snippet")])
+    let turn_b = turn_record(thread, "turn-b", "B", "See [1].", [source(1, "https://b.example/source", "B Source", "b.example", "B snippet")])
+    anvil.answers.load_snapshot(mut s, snapshot_for(thread, [turn_a.clone(), turn_b.clone()]))
+    let trigger = "toggle-trigger"
+    let value = anvil.answers.encode_value([thread.clone(), "turn-a".clone(), trigger.clone()])
+    let _ = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_SOURCES_TOGGLE.clone()
+        value: value.clone()
+    }, frame(0.0))
+    assert s.sources.open
+    assert opt_eq(s.sources.turn_id, "turn-a")
+    assert s.sources.highlighted_source_id is .None
+    let close = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_SOURCES_TOGGLE.clone()
+        value: value.clone()
+    }, frame(0.0))
+    assert close.len() == 1u64
+    match close[0] { .Focus(key) => assert key == trigger, _ => assert false }
+    assert !s.sources.open
+
+    let cite_b = anvil.answers.encode_value([thread.clone(), "turn-b".clone(), "item-turn-b-answer".clone(), "anvil-cite:1".clone(), "cite-b".clone()])
+    let _ = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_CITE.clone()
+        value: cite_b
+    }, frame(0.0))
+    assert s.sources.highlighted_source_id is .Some(1)
+    assert source_title(anvil.answers.source_for_id(s.turns[1].sources, 1)) == "B Source"
+
+    let cite_a = anvil.answers.encode_value([thread.clone(), "turn-a".clone(), "item-turn-a-answer".clone(), "anvil-cite:1".clone(), "cite-a".clone()])
+    let _ = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_CITE.clone()
+        value: cite_a
+    }, frame(0.0))
+    assert source_title(anvil.answers.source_for_id(s.turns[0].sources, 1)) == "A Source"
+
+    anvil.answers.select_thread(mut s, "other-thread")
+    assert !s.sources.open
+    assert s.sources.highlighted_source_id is .None
+    assert s.sources.trigger_key is .None
+}
+
+test "work timeline stages summaries tools attempts and one-time collapse" {
+    let s = saved_live_state("thread-work")
+    anvil.answers.accept_turn(mut s, "thread-work", "Show the work behind this answer.", .None)
+    assert anvil.answers.apply_event(mut s, ev_turn_started("thread-work", "turn-work", .Some("opencode-go/deepseek-v4.1-flash"), .None))
+    assert s.turns.len() == 1u64
+    assert s.turns[0].status == .Running
+    assert anvil.answers.is_streaming(s.turns[0].clone())
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.TurnStage {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        stage: .Searching
+        detail: .Some("Looking up sources")
+    })
+    assert anvil.answers.work_header_label(s.turns[0].clone()) == "Searching sources…"
+    assert anvil.answers.effective_work_open(s.turns[0].clone())
+
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ItemStarted {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        item_id: "itm-reason"
+        role: .Work
+        item_kind: .ReasoningSummary
+    })
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ReasoningSummaryDelta {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        item_id: "itm-reason"
+        summary_index: 2u64
+        delta: "Third summary."
+    })
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ReasoningSummaryDelta {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        item_id: "itm-reason"
+        summary_index: 0u64
+        delta: "First summary."
+    })
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ReasoningSummaryDelta {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        item_id: "itm-reason"
+        summary_index: 1u64
+        delta: "Second summary."
+    })
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ReasoningSummaryDelta {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        item_id: "itm-reason"
+        summary_index: 0u64
+        delta: " More first."
+    })
+    let summaries = anvil.answers.summary_entries(s.turns[0].clone())
+    assert summaries.len() == 3u64
+    assert summaries[0].summary_index == 0u64 && summaries[0].text == "First summary. More first."
+    assert summaries[1].summary_index == 1u64 && summaries[1].text == "Second summary."
+    assert summaries[2].summary_index == 2u64 && summaries[2].text == "Third summary."
+
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ItemStarted {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        item_id: "itm-tool"
+        role: .Work
+        item_kind: .ToolCall
+    })
+    for i in 0..24u64 {
+        assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ToolOutputDelta {
+            thread_id: "thread-work"
+            turn_id: "turn-work"
+            item_id: "itm-tool"
+            delta: "line-${i}: value\n"
+        })
+    }
+    let tool = anvil.answers.ordered_items(s.turns[0].clone())[1].clone()
+    assert tool.tool_output.contains("line-23: value")
+    assert tool.tool_output.split("\n").len() >= 25u64
+
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.AttemptRecorded {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        attempt: anvil.contracts.AttemptRecord { subsystem: .Search, target: "local index", outcome: .Succeeded, duration_ms: 12.5 }
+    })
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.AttemptRecorded {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        attempt: anvil.contracts.AttemptRecord { subsystem: .Fetch, target: "cached manual", outcome: .Skipped, reason: .Some("Already cached locally"), duration_ms: 0.0 }
+    })
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.AttemptRecorded {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        attempt: anvil.contracts.AttemptRecord { subsystem: .Sandbox, target: "code check", outcome: .Failed, reason: .Some("Command timed out after 2 retries"), duration_ms: 245.0 }
+    })
+    assert anvil.answers.outcome_label(.Succeeded) == "Succeeded"
+    assert anvil.answers.outcome_label(.Skipped) == "Skipped"
+    assert anvil.answers.outcome_label(.Failed) == "Failed"
+
+    let turn_value = anvil.answers.encode_value(["thread-work".clone(), "turn-work".clone()])
+    let _ = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_WORK_TOGGLE.clone()
+        value: turn_value.clone()
+    }, frame(0.0))
+    assert !anvil.answers.effective_work_open(s.turns[0].clone())
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.TurnStage {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        stage: .RunningCode
+        detail: .Some("Check")
+    })
+    assert !anvil.answers.effective_work_open(s.turns[0].clone())
+    let _ = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_WORK_TOGGLE.clone()
+        value: turn_value.clone()
+    }, frame(0.0))
+    assert anvil.answers.effective_work_open(s.turns[0].clone())
+
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.TurnCompleted {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        status: .Completed
+        usage: .Some(anvil.contracts.TokenUsage { input_tokens: 1280u64, output_tokens: 342u64, reasoning_tokens: .Some(64u64), total_tokens: 1622u64 })
+        error: .None
+    })
+    assert !anvil.answers.is_streaming(s.turns[0].clone())
+    assert !anvil.answers.effective_work_open(s.turns[0].clone())
+    assert s.turns[0].auto_collapsed
+    assert s.active_turn_id is .None
+    assert !anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.TurnCompleted {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        status: .Completed
+        usage: .None
+        error: .None
+    })
+    let _ = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_WORK_TOGGLE.clone()
+        value: turn_value.clone()
+    }, frame(0.0))
+    assert anvil.answers.effective_work_open(s.turns[0].clone())
+    let _ = anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.TurnStage {
+        thread_id: "thread-work"
+        turn_id: "turn-work"
+        stage: .Verifying
+        detail: .Some("Check")
+    })
+    assert anvil.answers.effective_work_open(s.turns[0].clone())
+    assert anvil.answers.usage_label(s.turns[0].usage ?? anvil.contracts.TokenUsage { input_tokens: 0u64, output_tokens: 0u64, total_tokens: 0u64 }) == "Tokens: 1,280 in · 342 out · 64 reasoning"
+}
+
+test "saved work shows persisted fields only and defaults expanded with error visible" {
+    let s = anvil.answers.initial()
+    let thread = "thread-saved-work"
+    let turn_id = "turn-saved-work"
+    let record = turn_record(thread, turn_id, "Saved prompt", "Persisted answer text.", [])
+    record.status = .Failed
+    record.route = .Some(route())
+    record.error = .Some(anvil.contracts.TurnError { code: "provider_error", message: "Model failed after retries.", retryable: true })
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(item_record("item-user", turn_id, 1u64, .Bubble, .UserMessage, "Saved prompt", .None))
+    items.push(item_record("item-reason-2", turn_id, 2u64, .Work, .ReasoningSummary, "Second persisted summary.", .Some(1u64)))
+    items.push(item_record("item-reason-1", turn_id, 3u64, .Work, .ReasoningSummary, "First persisted summary.", .Some(0u64)))
+    items.push(item_record("item-tool", turn_id, 4u64, .Work, .ToolCall, "persisted tool output line", .None))
+    items.push(item_record("item-error", turn_id, 5u64, .Work, .Error, "persisted work error", .None))
+    items.push(item_record("item-answer", turn_id, 6u64, .Bubble, .AgentMessage, "Persisted answer text.", .None))
+    record.items = move items
+    anvil.answers.load_snapshot(mut s, snapshot_for(thread, [record]))
+    let turn = s.turns[0].clone()
+    assert anvil.answers.answer_text(turn.clone()) == "Persisted answer text."
+    assert anvil.answers.work_visible(turn.clone())
+    assert anvil.answers.effective_work_open(turn.clone())
+    let summaries = anvil.answers.summary_entries(turn.clone())
+    assert summaries.len() == 2u64
+    assert summaries[0].summary_index == 0u64 && summaries[0].text == "First persisted summary."
+    assert summaries[1].summary_index == 1u64 && summaries[1].text == "Second persisted summary."
+    assert turn.attempts.len() == 0u64
+    assert turn.stage is .None
+    assert turn.escalated_from_model_id is .None
+    assert turn.followups.len() == 0u64
+    let value = anvil.answers.encode_value([thread.clone(), turn_id.clone()])
+    let _ = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_WORK_TOGGLE.clone()
+        value: value
+    }, frame(0.0))
+    assert !anvil.answers.effective_work_open(s.turns[0].clone())
+}
+
+test "answer actions copy export escalation retry followups and absent optional data" {
+    let s = anvil.answers.initial()
+    let thread = "thread-actions"
+    let turn_id = "turn-actions"
+    let record = turn_record(thread, turn_id, "Original prompt", "Raw **answer** [1].", [])
+    record.model_id = "".clone()
+    record.usage = .None
+    anvil.answers.load_snapshot(mut s, snapshot_for(thread, [record]))
+    let turn = s.turns[0].clone()
+    assert turn.model_id is .None
+    assert turn.usage is .None
+    assert turn.escalated_from_model_id is .None
+    assert !anvil.answers.retry_allowed(s, turn.clone())
+
+    let value = anvil.answers.encode_value([thread.clone(), turn_id.clone()])
+    let copy = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_ANSWER_COPY.clone()
+        value: value.clone()
+    }, frame(10.0))
+    assert copy.len() == 1u64
+    match copy[0] { .Copy(text) => assert text == "Raw **answer** [1].", _ => assert false }
+    assert anvil.answers.copy_feedback_active(s, s.turns[0].clone(), 10.5)
+    assert !anvil.answers.copy_feedback_active(s, s.turns[0].clone(), 12.0)
+
+    let export = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_ANSWER_EXPORT.clone()
+        value: value.clone()
+    }, frame(10.0))
+    assert export.len() == 1u64
+    match export[0] {
+        .Route(.Activate { owner: .Host, control, value: raw }) => {
+            assert control == anvil.answers.EXPORT_CONTROL
+            assert raw == "Raw **answer** [1]."
+        }
+        _ => assert false
+    }
+
+    let live = anvil.answers.initial()
+    anvil.answers.select_thread(mut live, "thread-live")
+    anvil.answers.accept_turn(mut live, "thread-live", "Escalation prompt", .None)
+    assert anvil.answers.apply_event(mut live, ev_turn_started("thread-live", "turn-live", .Some("github-copilot/gpt-5.1"), .Some("opencode-go/glm-5")))
+    assert opt_eq(live.turns[0].model_id, "github-copilot/gpt-5.1")
+    assert opt_eq(live.turns[0].escalated_from_model_id, "opencode-go/glm-5")
+    assert anvil.answers.copy_feedback_active(live, live.turns[0].clone(), 0.0) == false
+
+    assert anvil.answers.apply_event(mut live, anvil.contracts.TurnEvent.ItemStarted {
+        thread_id: "thread-live"
+        turn_id: "turn-live"
+        item_id: "itm-live-answer"
+        role: .Bubble
+        item_kind: .AgentMessage
+    })
+    assert anvil.answers.apply_event(mut live, anvil.contracts.TurnEvent.AgentMessageDelta {
+        thread_id: "thread-live"
+        turn_id: "turn-live"
+        item_id: "itm-live-answer"
+        delta: "Provisional answer."
+    })
+    let live_value = anvil.answers.encode_value(["thread-live".clone(), "turn-live".clone(), "itm-live-answer".clone(), "cite".clone(), "trig".clone()])
+    assert anvil.answers.update(mut live, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_ANSWER_COPY.clone()
+        value: live_value
+    }, frame(0.0)).len() == 0
+    let corrected = "Corrected **answer** with [docs](https://anvil.example.com/docs)."
+    assert anvil.answers.apply_event(mut live, anvil.contracts.TurnEvent.AgentMessageReplace {
+        thread_id: "thread-live"
+        turn_id: "turn-live"
+        item_id: "itm-live-answer"
+        text: corrected.clone()
+    })
+    assert anvil.answers.apply_event(mut live, anvil.contracts.TurnEvent.TurnCompleted {
+        thread_id: "thread-live"
+        turn_id: "turn-live"
+        status: .Completed
+        usage: .None
+        error: .None
+    })
+    let live_copy = anvil.answers.update(mut live, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_ANSWER_COPY.clone()
+        value: anvil.answers.encode_value(["thread-live".clone(), "turn-live".clone()])
+    }, frame(1.0))
+    assert live_copy.len() == 1u64
+    match live_copy[0] { .Copy(text) => assert text == corrected, _ => assert false }
+
+    let retry_thread = "thread-retry"
+    let retry_record = turn_record(retry_thread, "turn-failed", "Retry this prompt", "Partial interrupted answer", [])
+    retry_record.status = .Interrupted
+    anvil.answers.load_snapshot(mut s, snapshot_for(retry_thread, [retry_record]))
+    assert anvil.answers.retry_allowed(s, s.turns[0].clone())
+    let retry = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_ANSWER_RETRY.clone()
+        value: anvil.answers.encode_value([retry_thread.clone(), "turn-failed".clone()])
+    }, frame(0.0))
+    assert retry.len() == 1u64
+    match retry[0] {
+        .Route(.Submit(request)) => assert request.input == "Retry this prompt"
+        _ => assert false
+    }
+    assert pending_kind(s.pending_submission) == "retry"
+    assert anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_ANSWER_RETRY.clone()
+        value: anvil.answers.encode_value([retry_thread.clone(), "turn-failed".clone()])
+    }, frame(0.0)).len() == 0
+    anvil.answers.clear_pending_submission(mut s)
+    anvil.answers.set_active_turn(mut s, retry_thread, .Some("turn-new".clone()))
+    assert !anvil.answers.retry_allowed(s, s.turns[0].clone())
+    assert anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_ANSWER_RETRY.clone()
+        value: anvil.answers.encode_value([retry_thread.clone(), "turn-failed".clone()])
+    }, frame(0.0)).len() == 0
+}
+
+test "follow-ups route through submit and steer once and preserve guard on active turns" {
+    let s = anvil.answers.initial()
+    let thread = "thread-followups"
+    let turn_id = "turn-followups"
+    let record = turn_record(thread, turn_id, "Follow-up prompt", "Answer before follow-up choices.", [])
+    anvil.answers.load_snapshot(mut s, snapshot_for(thread, [record]))
+    let suggestions: Vec<str> = []
+    suggestions.push("Explain the second step")
+    suggestions.push("Draft a short summary")
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.Followups {
+        thread_id: thread.clone()
+        turn_id: turn_id.clone()
+        suggestions: move suggestions
+    })
+    let submit_value = anvil.answers.encode_value([thread.clone(), turn_id.clone(), "0"])
+    let submit = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_FOLLOWUP.clone()
+        value: submit_value.clone()
+    }, frame(0.0))
+    assert submit.len() == 1u64
+    match submit[0] {
+        .Route(.Submit(request)) => assert request.input == "Explain the second step"
+        _ => assert false
+    }
+    assert pending_kind(s.pending_submission) == "followup"
+    assert anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_FOLLOWUP.clone()
+        value: anvil.answers.encode_value([thread.clone(), turn_id.clone(), "1"])
+    }, frame(0.0)).len() == 0
+
+    anvil.answers.clear_pending_submission(mut s)
+    anvil.answers.set_active_turn(mut s, thread, .Some("turn-new-active".clone()))
+    let steer_value = anvil.answers.encode_value([thread.clone(), turn_id.clone(), "1"])
+    let steer = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_FOLLOWUP.clone()
+        value: steer_value.clone()
+    }, frame(0.0))
+    assert steer.len() == 1u64
+    match steer[0] {
+        .Route(.Steer(request)) => {
+            assert request.expected_turn_id == "turn-new-active"
+            assert request.input == "Draft a short summary"
+        }
+        _ => assert false
+    }
+    assert pending_kind(s.pending_submission) == "followup"
+    assert anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_FOLLOWUP.clone()
+        value: steer_value
+    }, frame(0.0)).len() == 0
+    anvil.answers.clear_pending_submission(mut s)
+    anvil.answers.set_active_turn(mut s, "other-thread", .Some("turn-other".clone()))
+    assert anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_FOLLOWUP.clone()
+        value: anvil.answers.encode_value([thread.clone(), turn_id.clone(), "0"])
+    }, frame(0.0)).len() == 0
+}
+
+test "approvals dispatch once resolve on reply and expire with visible errors" {
+    let s = saved_live_state("thread-approval")
+    anvil.answers.accept_turn(mut s, "thread-approval", "Update notes.", .None)
+    let _ = anvil.answers.apply_event(mut s, ev_turn_started("thread-approval", "turn-approval", .None, .None))
+    assert anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ApprovalRequired {
+        thread_id: "thread-approval"
+        turn_id: "turn-approval"
+        item_id: "itm-approval"
+        approval_id: "apr_1"
+        server: "filesystem"
+        tool_name: "write_file"
+        args_preview: "{\"path\":\"notes.md\"}"
+        reason: "Writes outside the workspace"
+    })
+    assert s.turns[0].approvals.len() == 1u64
+    let approve_value = anvil.answers.encode_value(["thread-approval".clone(), "turn-approval".clone(), "apr_1".clone(), "approve".clone()])
+    let dispatched = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_APPROVAL.clone()
+        value: approve_value.clone()
+    }, frame(0.0))
+    assert dispatched.len() == 1u64
+    match dispatched[0] {
+        .Dispatch(command) => {
+            assert command.owner == .Answers
+            assert command.key.request_id == 1u64
+            assert command.key.entity == "apr_1"
+            match command.op {
+                .Approve(request) => assert request.decision == .Approve
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert anvil.answers.is_approval_resolving(s.turns[0].clone(), "apr_1")
+    assert anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_APPROVAL.clone()
+        value: approve_value.clone()
+    }, frame(0.0)).len() == 0
+    let key = anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 1u64, thread_id: .Some("thread-approval") }
+        request_id: 1u64
+        operation: "resolve-approval".clone()
+        entity: "apr_1".clone()
+    }
+    let _ = anvil.answers.receive(mut s, anvil.contracts.BackendMsg {
+        key: key.clone()
+        owner: .Answers
+        reply: .Flag(true)
+    }, frame(0.0))
+    assert s.turns[0].approvals.len() == 0u64
+    assert !anvil.answers.is_approval_resolving(s.turns[0].clone(), "apr_1")
+
+    let _ = anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ApprovalRequired {
+        thread_id: "thread-approval"
+        turn_id: "turn-approval"
+        item_id: "itm-approval-2"
+        approval_id: "apr_2"
+        server: "shell"
+        tool_name: "run"
+        args_preview: "{}"
+        reason: "Runs a command"
+    })
+    let deny_value = anvil.answers.encode_value(["thread-approval".clone(), "turn-approval".clone(), "apr_2".clone(), "deny".clone()])
+    let deny = anvil.answers.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Answers
+        control: anvil.answers.CTRL_APPROVAL.clone()
+        value: deny_value
+    }, frame(0.0))
+    assert deny.len() == 1u64
+    let fail_key = anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 1u64, thread_id: .Some("thread-approval") }
+        request_id: 2u64
+        operation: "resolve-approval".clone()
+        entity: "apr_2".clone()
+    }
+    let _ = anvil.answers.receive(mut s, anvil.contracts.BackendMsg {
+        key: fail_key
+        owner: .Answers
+        reply: .Failed(anvil.contracts.Fault { kind: .Http, message: "Approval expired", http_status: .Some(404u16) })
+    }, frame(0.0))
+    assert s.turns[0].approvals.len() == 0u64
+    assert approval_error_matches(anvil.answers.approval_error_for(s.turns[0].clone(), "apr_2"))
+    assert s.turns[0].approval_errors.len() == 1u64
+}

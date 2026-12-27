@@ -1,0 +1,193 @@
+namespace anvil.tests.answers.citations
+
+fn opt_source_title(o: Option<anvil.contracts.SourceRecord>) -> str {
+    match o { .Some(value) => value.title.clone(), .None => "" }
+}
+
+fn opt_source_url(o: Option<anvil.contracts.SourceRecord>) -> str {
+    match o { .Some(value) => value.url.clone(), .None => "" }
+}
+
+fn validated_eq(url: str) -> bool {
+    match anvil.answers.validate_external_url(url) {
+        .Some(value) => value == url
+        .None => false
+    }
+}
+fn src(id: u32, url: str, title: str) -> anvil.contracts.SourceRecord {
+    anvil.contracts.SourceRecord {
+        id: id
+        url: url.clone()
+        title: title.clone()
+        domain: "example.com".clone()
+        published_at: .Some("2026-12-17".clone())
+        snippet: "Snippet for source ${id}"
+        extracted_chars: 1200
+        kind: .Web
+    }
+}
+
+fn sample_sources() -> Vec<anvil.contracts.SourceRecord> {
+    let out: Vec<anvil.contracts.SourceRecord> = []
+    out.push(src(1, "https://bun.com/blog/bun-v1.4", "Bun 1.4"))
+    out.push(src(2, "https://tc39.es/ecma262/2026/", "ECMAScript 2026"))
+    out.push(src(3, "https://bun.com/blog/bun-v1.4", "Bun 1.4 duplicate URL"))
+    out.push(src(10, "https://example.com/ten", "Source ten"))
+    out.push(src(1000, "https://example.com/thousand", "Source thousand"))
+    out
+}
+
+test "adjacent citations rewrite independently and preserve raw answer" {
+    let sources = sample_sources()
+    let raw = "Bun shipped fast [1][2].\n"
+    let linked = anvil.answers.linkify_valid_citations(raw, sources)
+    assert raw == "Bun shipped fast [1][2].\n"
+    assert linked == "Bun shipped fast [1](anvil-cite:1)[2](anvil-cite:2).\n"
+    assert anvil.answers.CITATION_DESTINATION_PREFIX == "anvil-cite:"
+    assert !linked.contains("https://")
+    assert anvil.answers.linkify_valid_citations(linked, sources) == linked
+}
+
+test "duplicate urls map by id and click time rechecks current turn map" {
+    let shared = "https://bun.com/blog/bun-v1.4"
+    let sources: Vec<anvil.contracts.SourceRecord> = []
+    sources.push(src(1, shared, "first entry"))
+    sources.push(src(3, shared, "second entry"))
+    let linked = anvil.answers.linkify_valid_citations("Both [1] and [3], but not [2].", sources)
+    assert linked == "Both [1](anvil-cite:1) and [3](anvil-cite:3), but not [2]."
+    assert anvil.answers.resolve_citation_destination("anvil-cite:1", sources) is .Some(1)
+    assert anvil.answers.resolve_citation_destination("anvil-cite:3", sources) is .Some(3)
+    let first = anvil.answers.source_for_id(sources, 1)
+    let second = anvil.answers.source_for_id(sources, 3)
+    assert opt_source_title(first) == "first entry"
+    assert opt_source_title(second) == "second entry" && opt_source_url(second) == shared
+
+    let turn_b: Vec<anvil.contracts.SourceRecord> = []
+    turn_b.push(src(1, "https://b.example/one", "Turn B One"))
+    assert anvil.answers.resolve_citation_destination("anvil-cite:1", turn_b) is .Some(1)
+    assert anvil.answers.resolve_citation_destination("anvil-cite:2", turn_b) is .None
+    let no_sources: Vec<anvil.contracts.SourceRecord> = []
+    assert anvil.answers.resolve_citation_destination("anvil-cite:1", no_sources) is .None
+}
+
+test "canonical ids reject malformed forms and forged destinations" {
+    assert anvil.answers.parse_canonical_source_id("1") is .Some(1)
+    assert anvil.answers.parse_canonical_source_id("42") is .Some(42)
+    assert anvil.answers.parse_canonical_source_id("4294967295") is .Some(4294967295)
+    for invalid in ["", "0", "01", "001", "+1", "-1", " 1", "1 ", "1.0", "1e0", "abc", "١", "4294967296", "1a"] {
+        assert anvil.answers.parse_canonical_source_id(invalid) is .None
+    }
+    assert anvil.answers.parse_citation_destination("anvil-cite:2") is .Some(2)
+    for invalid in [
+        "anvil-cite:0", "anvil-cite:02", "anvil-cite:+2", "anvil-cite:-2",
+        "anvil-cite: 2", "anvil-cite:2 ", "anvil-cite:", "anvil-cite:2?x=1",
+        "ANVIL-CITE:2", "https://example.com/2", "anvil-cite:4294967296"
+    ] {
+        assert anvil.answers.parse_citation_destination(invalid) is .None
+    }
+    let sources = sample_sources()
+    for forged in [
+        "anvil-cite:99", "anvil-cite:0", "anvil-cite:01", "anvil-cite:1?source=2",
+        "anvil-cite:1#fragment", "https://bun.com/blog/bun-v1.4", "javascript:alert(1)"
+    ] {
+        assert anvil.answers.resolve_citation_destination(forged, sources) is .None
+    }
+    let raw = "Known [1] [10] [1000]. Unknown [99] [4294967296]. Noncanonical [0] [01] [+1] [-1] [ 1 ] [1.0] [1e0] [١] [] [abc]."
+    let expected = "Known [1](anvil-cite:1) [10](anvil-cite:10) [1000](anvil-cite:1000). Unknown [99] [4294967296]. Noncanonical [0] [01] [+1] [-1] [ 1 ] [1.0] [1e0] [١] [] [abc]."
+    assert anvil.answers.linkify_valid_citations(raw, sources) == expected
+}
+
+test "identifiers indexing escapes fenced and inline code stay untouched" {
+    let sources = sample_sources()
+    let raw = "items[1], arr[1], value[2], $[1], call()[1], _private[1], item_1[1], but [1] and [2] link."
+    assert anvil.answers.linkify_valid_citations(raw, sources) ==
+        "items[1], arr[1], value[2], $[1], call()[1], _private[1], item_1[1], but [1](anvil-cite:1) and [2](anvil-cite:2) link."
+
+    let escaped = r"Escaped \[1], \[2] and escaped slash \\[1], triple \\\[2], plus [1]."
+    let escaped_expected = r"Escaped \[1], \[2] and escaped slash \\[1](anvil-cite:1), triple \\\[2], plus [1](anvil-cite:1)."
+    assert anvil.answers.linkify_valid_citations(escaped, sources) == escaped_expected
+
+    let fenced = "Before [1].\n```ts\nconst first = list[1];\nconst cite = \"[2]\";\n```\nBetween [2].\n~~~md\n[1]\n~~~\nAfter [1] [2].\n````md\n```\n[1]\n```\n````\nFinal [1]."
+    let fenced_expected = "Before [1](anvil-cite:1).\n```ts\nconst first = list[1];\nconst cite = \"[2]\";\n```\nBetween [2](anvil-cite:2).\n~~~md\n[1]\n~~~\nAfter [1](anvil-cite:1) [2](anvil-cite:2).\n````md\n```\n[1]\n```\n````\nFinal [1](anvil-cite:1)."
+    assert anvil.answers.linkify_valid_citations(fenced, sources) == fenced_expected
+
+    let inline = "Keep `arr[1]` and `[1]` and ``[2] `code` [1]`` literal; cite [1] and [2]."
+    let inline_expected = "Keep `arr[1]` and `[1]` and ``[2] `code` [1]`` literal; cite [1](anvil-cite:1) and [2](anvil-cite:2)."
+    assert anvil.answers.linkify_valid_citations(inline, sources) == inline_expected
+    assert anvil.answers.linkify_valid_citations("Unclosed `code [1]", sources) == "Unclosed `code [1]"
+}
+
+test "partial chunks convert once complete and existing links stay byte for byte" {
+    let sources = sample_sources()
+    let raw = "See ["
+    let s1 = raw
+    let s2 = "See [1"
+    let s3 = "See [1] and [2"
+    let s4 = "See [1] and [2] now."
+    assert anvil.answers.linkify_valid_citations(s1, sources) == "See ["
+    assert anvil.answers.linkify_valid_citations(s2, sources) == "See [1"
+    assert anvil.answers.linkify_valid_citations(s3, sources) == "See [1](anvil-cite:1) and [2"
+    assert anvil.answers.linkify_valid_citations(s4, sources) == "See [1](anvil-cite:1) and [2](anvil-cite:2) now."
+    assert anvil.answers.linkify_valid_citations("items[1] [1]", sources) == "items[1] [1](anvil-cite:1)"
+    assert anvil.answers.linkify_valid_citations("See [1](https://example.com)", sources) == "See [1](https://example.com)"
+
+    let existing = "Existing [1](https://example.com) and [2](https://tc39.es/ecma262/2026/ \"title\") and [1](anvil-cite:1) and ![1](image.png); new [1]."
+    assert anvil.answers.linkify_valid_citations(existing, sources) ==
+        "Existing [1](https://example.com) and [2](https://tc39.es/ecma262/2026/ \"title\") and [1](anvil-cite:1) and ![1](image.png); new [1](anvil-cite:1)."
+
+    let nested = r#"Docs [site](https://example.com/path/[1]) and [guide](https://example.com/a?ref=[2] "title [1] (draft)") plus ![diagram [1]](https://example.com/img[1].png) and [wiki](<https://example.com/[2](x)>) but new [1]."#
+    let nested_expected = r#"Docs [site](https://example.com/path/[1]) and [guide](https://example.com/a?ref=[2] "title [1] (draft)") plus ![diagram [1]](https://example.com/img[1].png) and [wiki](<https://example.com/[2](x)>) but new [1](anvil-cite:1)."#
+    assert anvil.answers.linkify_valid_citations(nested, sources) == nested_expected
+    assert anvil.answers.linkify_valid_citations("", sources) == ""
+    assert anvil.answers.linkify_valid_citations("Plain.", sources) == "Plain."
+}
+
+test "external url validation accepts only strict http and https targets" {
+    for valid in [
+        "http://example.com",
+        "https://example.com/path?q=1&x=2#frag",
+        "https://sub.example.co.uk:8443/a/b",
+        "http://localhost:3001/api"
+    ] {
+        assert anvil.answers.is_valid_external_url(valid)
+        assert validated_eq(valid)
+    }
+    for invalid in [
+        "", "http://", "https://", "https://exa mple.com", "ftp://example.com",
+        "javascript:alert(1)", "file:///C:/secret.txt", "unknown:thing",
+        "http://user@example.com", "https://example.com:0", "https://example.com:70000",
+        "https://example.com\\evil", "HTTPS://EXAMPLE.COM", "https://-bad.example.com",
+        "https://example.com/pa th"
+    ] {
+        assert !anvil.answers.is_valid_external_url(invalid)
+        assert anvil.answers.validate_external_url(invalid) is .None
+    }
+}
+
+test "prose parts separate valid citations and external links from protected code" {
+    let sources = sample_sources()
+    let markdown = "Cite [1] and [99] outside `arr[1]`.\n\n[javascript](javascript:alert(1)) [docs](https://example.com/guide)"
+    let parts = anvil.answers.prose_parts(markdown, sources)
+    let citations = 0u64
+    let links = 0u64
+    let unsafe_hidden = true
+    for part in parts {
+        match part {
+            .Citation { destination, .. } => {
+                citations += 1u64
+                assert destination == "anvil-cite:1"
+            }
+            .ExternalLink { url, .. } => {
+                links += 1u64
+                assert url == "https://example.com/guide"
+            }
+            .Text(_) => {}
+        }
+    }
+    assert citations == 1u64
+    assert links == 1u64
+    let rendered = anvil.answers.linkify_valid_citations(markdown, sources)
+    assert rendered.contains("[1](anvil-cite:1)")
+    assert rendered.contains("`arr[1]`")
+    assert rendered.contains("[99]")
+}

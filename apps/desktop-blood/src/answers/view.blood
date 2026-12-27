@@ -1,0 +1,869 @@
+namespace anvil.answers
+
+// Native answer rendering: citations and prose, numbered sources drawer,
+// compact expandable work summaries, approvals and the answer action row.
+
+@derive(Copy)
+priv struct Palette {
+    bg: ui.Color
+    card: ui.Color
+    muted: ui.Color
+    border: ui.Color
+    text: ui.Color
+    secondary: ui.Color
+    brand: ui.Color
+    brand_fill: ui.Color
+    warning: ui.Color
+    destructive: ui.Color
+    ok: ui.Color
+    on_brand: ui.Color
+}
+
+priv fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: ui.Color.from_rgb(0x000000u32, 1.0)
+            card: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            muted: ui.Color.from_rgb(0x191919u32, 1.0)
+            border: ui.Color.from_rgb(0x262626u32, 1.0)
+            text: ui.Color.from_rgb(0xedededu32, 1.0)
+            secondary: ui.Color.from_rgb(0xb3b3b3u32, 1.0)
+            brand: ui.Color.from_rgb(0x52a1ffu32, 1.0)
+            brand_fill: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            warning: ui.Color.from_rgb(0xf1ca80u32, 1.0)
+            destructive: ui.Color.from_rgb(0xf87171u32, 1.0)
+            ok: ui.Color.from_rgb(0x34d399u32, 1.0)
+            on_brand: ui.Color.from_rgb(0xffffffu32, 1.0)
+        }
+    } else {
+        Palette {
+            bg: ui.Color.from_rgb(0xffffffu32, 1.0)
+            card: ui.Color.from_rgb(0xfafafau32, 1.0)
+            muted: ui.Color.from_rgb(0xf0f0f0u32, 1.0)
+            border: ui.Color.from_rgb(0xe5e5e5u32, 1.0)
+            text: ui.Color.from_rgb(0x171717u32, 1.0)
+            secondary: ui.Color.from_rgb(0x525252u32, 1.0)
+            brand: ui.Color.from_rgb(0x245cb4u32, 1.0)
+            brand_fill: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            warning: ui.Color.from_rgb(0x876016u32, 1.0)
+            destructive: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            ok: ui.Color.from_rgb(0x047857u32, 1.0)
+            on_brand: ui.Color.from_rgb(0xffffffu32, 1.0)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Styles {
+    root: ui.StyleId
+    body: ui.StyleId
+    body_strong: ui.StyleId
+    caption: ui.StyleId
+    mono: ui.StyleId
+    mono_error: ui.StyleId
+    heading: ui.StyleId
+    section: ui.StyleId
+    row: ui.StyleId
+    button: ui.StyleId
+    button_primary: ui.StyleId
+    button_danger: ui.StyleId
+    button_disabled: ui.StyleId
+    citation: ui.StyleId
+    source_row: ui.StyleId
+    source_row_highlight: ui.StyleId
+    panel: ui.StyleId
+    sunken: ui.StyleId
+    header_button: ui.StyleId
+}
+
+priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, p: Palette) -> Styles {
+    let button_base = ui.Style {
+        bg: .Some(p.card)
+        hover_bg: .Some(ui.Color.over_srgb(p.card, p.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(p.card, p.text, 0.12))
+        color: .Some(p.text)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    }
+    Styles {
+        root: v.style(ui.Style {
+            bg: .Some(p.bg)
+            pad: ui.Insets.all(16.0)
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            color: .Some(p.text)
+        })
+        body: v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            color: .Some(p.text)
+        })
+        body_strong: v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+            color: .Some(p.text)
+        })
+        caption: v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+            color: .Some(p.secondary)
+        })
+        mono: v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_MONO)
+            color: .Some(p.text)
+        })
+        mono_error: v.style(ui.Style {
+            font: ui.Font.sized(11.0, ui.FACE_MONO)
+            color: .Some(p.destructive)
+        })
+        heading: v.style(ui.Style {
+            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+            color: .Some(p.text)
+        })
+        section: v.style(ui.Style {
+            bg: .Some(p.card)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 8.0
+            pad: ui.Insets.all(10.0)
+        })
+        row: ui.StyleId.none()
+        button: v.style(button_base)
+        button_primary: v.style(ui.Style {
+            bg: .Some(p.brand_fill)
+            hover_bg: .Some(ui.Color.over_srgb(p.brand_fill, p.on_brand, 0.1))
+            pressed_bg: .Some(ui.Color.over_srgb(p.brand_fill, p.on_brand, 0.18))
+            color: .Some(p.on_brand)
+            radius: 6.0
+            pad: ui.Insets.xy(10.0, 5.0)
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        })
+        button_danger: v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.14))
+            hover_bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.22))
+            pressed_bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.3))
+            color: .Some(p.destructive)
+            border_w: 1.0
+            border: .Some(p.destructive)
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 4.0)
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        })
+        button_disabled: v.style(ui.Style {
+            bg: .Some(p.muted)
+            color: .Some(p.secondary)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 4.0)
+            opacity: 0.55
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        })
+        citation: v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(p.card, p.brand, 0.14))
+            hover_bg: .Some(ui.Color.over_srgb(p.card, p.brand, 0.24))
+            pressed_bg: .Some(ui.Color.over_srgb(p.card, p.brand, 0.32))
+            color: .Some(p.brand)
+            border_w: 1.0
+            border: .Some(ui.Color.over_srgb(p.card, p.brand, 0.35))
+            radius: 4.0
+            pad: ui.Insets.xy(5.0, 2.0)
+            font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+        })
+        source_row: v.style(ui.Style {
+            bg: .Some(p.card)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 8.0
+            pad: ui.Insets.all(8.0)
+        })
+        source_row_highlight: v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(p.card, p.brand, 0.12))
+            border_w: 1.0
+            border: .Some(p.brand)
+            radius: 8.0
+            pad: ui.Insets.all(8.0)
+        })
+        panel: v.style(ui.Style {
+            bg: .Some(p.card)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 8.0
+            pad: ui.Insets.all(10.0)
+        })
+        sunken: v.style(ui.Style {
+            bg: .Some(p.muted)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 6.0
+            pad: ui.Insets.all(6.0)
+        })
+        header_button: v.style(ui.Style {
+            bg: .Some(p.card)
+            hover_bg: .Some(ui.Color.over_srgb(p.card, p.text, 0.05))
+            pressed_bg: .Some(ui.Color.over_srgb(p.card, p.text, 0.1))
+            color: .Some(p.text)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 5.0)
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        })
+    }
+}
+
+priv fn activate(control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate { owner: .Answers, control: control.clone(), value: value.clone() }
+}
+
+priv fn activate2(control: str, a: str, b: str) -> anvil.contracts.Intent {
+    activate(control, encode_value([a.clone(), b.clone()]))
+}
+
+priv fn render_disabled_button(
+    mut v: ui.View<anvil.contracts.Intent>,
+    key: str,
+    label: str,
+    value: str,
+    st: Styles
+) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, style: st.button_disabled }) { mut v =>
+        v.describe(ui.DISABLED, value)
+        v.text_box("label", label, .Hug, .Hug, st.caption)
+    }
+}
+
+priv fn render_answer_item(
+    mut v: ui.View<anvil.contracts.Intent>,
+    turn: TurnAnswer,
+    item: WorkItem,
+    st: Styles
+) {
+    let thread_id = turn.thread_id.clone()
+    let turn_id = turn.turn_id.clone()
+    let item_id = item.id.clone()
+    let item_key = answer_item_key(thread_id, turn_id, item_id)
+    v.col(item_key, ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        let parts = prose_parts(item.text, turn.sources)
+        for part_index in 0..parts.len() {
+            let part = parts[part_index].clone()
+            match part {
+                .Text(text) => {
+                    let lines = text.split("\n")
+                    for line_index in 0..lines.len() {
+                        let line = lines[line_index].clone()
+                        if line.len() > 0 {
+                            let key = "${item_key}-text-${part_index}-${line_index}"
+                            v.text_box(key, line, .Fill, .Hug, st.body)
+                            v.describe(ui.SELECTABLE, "")
+                        }
+                    }
+                }
+                .Citation { destination, label, marker } => {
+                    let trigger = citation_node_key(thread_id, turn_id, item_id, part_index, destination)
+                    let visible = if label.len() > 0 {
+                        if marker { "[${label}]" } else { label.clone() }
+                    } else {
+                        "[citation]"
+                    }
+                    let value = encode_value([
+                        thread_id.clone(),
+                        turn_id.clone(),
+                        item_id.clone(),
+                        destination.clone(),
+                        trigger.clone()
+                    ])
+                    v.button_box(trigger.clone(), visible, .Hug, .Hug, st.citation, activate(CTRL_CITE, value))
+                    v.describe(if marker { 0u8 } else { 0u8 }, destination)
+                }
+                .ExternalLink { label, url } => {
+                    let key = external_link_key(thread_id, turn_id, item_id, part_index)
+                    let visible = if label.len() > 0 { label.clone() } else { url.clone() }
+                    let value = encode_value([
+                        thread_id.clone(),
+                        turn_id.clone(),
+                        item_id.clone(),
+                        url.clone(),
+                        key.clone()
+                    ])
+                    v.button_box(key.clone(), visible, .Hug, .Hug, st.button, activate(CTRL_ANSWER_LINK, value))
+                    v.describe(0u8, "Open external link: ${url}")
+                }
+            }
+        }
+    }
+}
+
+priv fn render_work(
+    mut v: ui.View<anvil.contracts.Intent>,
+    turn: TurnAnswer,
+    p: Palette,
+    st: Styles
+) {
+    let thread_id = turn.thread_id.clone()
+    let turn_id = turn.turn_id.clone()
+    let active = is_streaming(turn)
+    let open = effective_work_open(turn)
+    let section_key = work_section_key(thread_id, turn_id)
+    let toggle_key = work_toggle_key(thread_id, turn_id)
+    let label = work_header_label(turn)
+    let status = status_word(turn.status)
+    let skills: Vec<str> = match turn.route {
+        .Some(route) => route.candidate_skill_names.clone()
+        .None => []
+    }
+    let effort = match turn.route {
+        .Some(route) => effort_label(route.effort)
+        .None => ""
+    }
+    let detail = if active {
+        match turn.stage_detail { .Some(text) => text.clone(), .None => "" }
+    } else {
+        match (turn.stage, turn.stage_detail) {
+            (.Some(stage), .Some(text)) => "Last stage: ${stage_label(stage)} · ${text}"
+            (.Some(stage), .None) => "Last stage: ${stage_label(stage)}"
+            (.None, .Some(text)) => text.clone()
+            (.None, .None) => ""
+        }
+    }
+    let status_color = match turn.status {
+        .Running => p.brand
+        .Completed => p.ok
+        .Failed => p.destructive
+        .Interrupted => p.warning
+    }
+    let status_style = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+        color: .Some(status_color)
+    })
+    let desc = if active {
+        "Work in progress: ${label}"
+    } else {
+        "${label} (${status})"
+    }
+    v.col(section_key.clone(), ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        let open_word = if open { "expanded" } else { "collapsed" }
+        v.col(toggle_key.clone(), ui.Box { w: .Fill, style: st.header_button }) { mut v =>
+            v.on_click(activate2(CTRL_WORK_TOGGLE, thread_id.clone(), turn_id.clone()))
+            v.describe(if open { ui.EXPANDED } else { 0u8 }, "${desc}; ${open_word}")
+            v.row("header", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                v.text("arrow", if open { "▾" } else { "▸" }, st.caption)
+                v.text_box(work_label_key(thread_id, turn_id), label, .Hug, .Hug, st.body_strong)
+                v.text_box(work_status_key(thread_id, turn_id), status, .Hug, .Hug, status_style)
+                if effort.len() > 0 {
+                    v.text_box(work_effort_key(thread_id, turn_id), effort, .Hug, .Hug, st.caption)
+                }
+                if skills.len() > 0 {
+                    v.text_box(work_skill_key(thread_id, turn_id), std.text.join(skills, ", "), .Hug, .Hug, st.caption)
+                }
+            }
+            if detail.len() > 0 {
+                v.text_box(work_detail_key(thread_id, turn_id), detail, .Fill, .Hug, st.caption)
+            }
+        }
+        if open {
+            v.col(work_body_key(thread_id, turn_id), ui.Box { w: .Fill, gap: 4.0, style: st.sunken }) { mut v =>
+                let summaries = summary_entries(turn)
+                for i in 0..summaries.len() {
+                    let entry = summaries[i].clone()
+                    let skey = work_summary_key(
+                        thread_id,
+                        turn_id,
+                        entry.item_id.clone(),
+                        entry.summary_index,
+                        entry.has_index,
+                        entry.ordinal
+                    )
+                    let slabel = if entry.has_index {
+                        "Summary ${entry.summary_index}"
+                    } else {
+                        "Summary ${entry.ordinal + 1u64}"
+                    }
+                    v.col(skey.clone(), ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                        v.text_box("label", slabel, .Fill, .Hug, st.caption)
+                        v.text_box("text", entry.text.clone(), .Fill, .Hug, st.caption)
+                    }
+                }
+                let ordered = ordered_items(turn)
+                for i in 0..ordered.len() {
+                    let item = ordered[i].clone()
+                    let skip_item = item.kind is .Some(.AgentMessage) || item.kind is .Some(.UserMessage) || item.kind is .Some(.Artifact)
+                    if !skip_item {
+                        if item.tool_output.len() > 0 {
+                            let tkey = work_tool_key(thread_id, turn_id, item.id.clone())
+                            let is_err = item.kind is .Some(.Error)
+                            v.col(tkey, ui.Box { w: .Fill, gap: 0.0, style: st.sunken }) { mut v =>
+                                v.text_box("label", tool_entry_label(item.kind), .Fill, .Hug, st.caption)
+                                v.text_box("text", item.tool_output.clone(), .Fill, .Hug, if is_err { st.mono_error } else { st.mono })
+                            }
+                        }
+                        if item.text.len() > 0 && is_work_kind(item.kind) && !(item.kind is .Some(.ReasoningSummary)) {
+                            let ikey = work_item_key(thread_id, turn_id, item.id.clone())
+                            let is_err = item.kind is .Some(.Error)
+                            let mono = item.kind is .Some(.WebSearch) || item.kind is .Some(.ToolCall) || item.kind is .Some(.CodeExecution)
+                            v.col(ikey, ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                                v.text_box("label", item_kind_label(item.kind), .Fill, .Hug, st.caption)
+                                v.text_box("text", item.text.clone(), .Fill, .Hug, if is_err { st.mono_error } else if mono { st.mono } else { st.body })
+                            }
+                        }
+                    }
+                }
+                if turn.attempts.len() > 0 {
+                    v.text_box("attempts-label", "Attempts", .Fill, .Hug, st.caption)
+                    for i in 0..turn.attempts.len() {
+                        let attempt = turn.attempts[i].clone()
+                        let akey = work_attempt_key(thread_id, turn_id, i)
+                        let outcome = outcome_label(attempt.outcome)
+                        let color = match attempt.outcome {
+                            .Succeeded => p.ok
+                            .Skipped => p.warning
+                            .Failed => p.destructive
+                        }
+                        let outcome_style = v.style(ui.Style {
+                            font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+                            color: .Some(color)
+                        })
+                        let reason_prefix = if attempt.outcome == .Failed { "Failure" } else { "Reason" }
+                        let reason_text = match attempt.reason.clone() {
+                            .Some(text) => "${reason_prefix}: ${text}",
+                            .None => ""
+                        }
+                        let summary = "Attempt ${i + 1u64} ${outcome} (${subsystem_label(attempt.subsystem)} ${attempt.target}): ${format_duration(attempt.duration_ms)} ms"
+                        v.col(akey, ui.Box { w: .Fill, gap: 1.0, style: st.sunken }) { mut v =>
+                            v.describe(0u8, summary)
+                            v.row("header", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                                v.text_box("outcome", outcome, .Hug, .Hug, outcome_style)
+                                v.text_box("target", "${subsystem_label(attempt.subsystem)} ${attempt.target}", .Fill, .Hug, st.mono)
+                                v.text_box("duration", "${format_duration(attempt.duration_ms)} ms", .Hug, .Hug, st.caption)
+                            }
+                            if reason_text.len() > 0 {
+                                v.text_box("reason", reason_text, .Fill, .Hug, if attempt.outcome == .Failed { st.mono_error } else { st.caption })
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..turn.attempts.len() {
+                let attempt = turn.attempts[i].clone()
+                if attempt.outcome == .Failed {
+                    let suffix = "attempt-${i}"
+                    let reason = match attempt.reason.clone() {
+                        .Some(text) => " — ${text}"
+                        .None => ""
+                    }
+                    let detail = "Attempt failed: ${subsystem_label(attempt.subsystem)} ${attempt.target}${reason}"
+                    v.text_box(work_failure_key(thread_id, turn_id, suffix), detail, .Fill, .Hug, st.mono_error)
+                }
+            }
+            let ordered = ordered_items(turn)
+            for i in 0..ordered.len() {
+                let item = ordered[i].clone()
+                if item.kind is .Some(.Error) {
+                    if item.tool_output.len() > 0 {
+                        v.text_box(
+                            work_failure_key(thread_id, turn_id, "tool-${item.id}"),
+                            "${tool_entry_label(item.kind)}: ${item.tool_output}",
+                            .Fill,
+                            .Hug,
+                            st.mono_error
+                        )
+                    }
+                    if item.text.len() > 0 {
+                        v.text_box(
+                            work_failure_key(thread_id, turn_id, "item-${item.id}"),
+                            "${item_kind_label(item.kind)}: ${item.text}",
+                            .Fill,
+                            .Hug,
+                            st.mono_error
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn render_answer_items(
+    mut v: ui.View<anvil.contracts.Intent>,
+    turn: TurnAnswer,
+    st: Styles
+) {
+    let ordered = ordered_items(turn)
+    for i in 0..ordered.len() {
+        let item = ordered[i].clone()
+        if item.kind is .Some(.AgentMessage) && item.text.len() > 0 {
+            render_answer_item(mut v, turn.clone(), item, st)
+        }
+    }
+}
+
+priv fn source_drawer_open(s: State, turn: TurnAnswer) -> bool {
+    if !s.sources.open { return false }
+    let same_thread = match s.sources.thread_id { .Some(id) => id == turn.thread_id, .None => false }
+    let same_turn = match s.sources.turn_id { .Some(id) => id == turn.turn_id, .None => false }
+    same_thread && same_turn
+}
+
+priv fn render_sources(
+    s: State,
+    mut v: ui.View<anvil.contracts.Intent>,
+    turn: TurnAnswer,
+    p: Palette,
+    st: Styles
+) {
+    let ordered = sorted_unique_sources(turn.sources)
+    if ordered.len() == 0 { return }
+    let thread_id = turn.thread_id.clone()
+    let turn_id = turn.turn_id.clone()
+    let is_open = source_drawer_open(s, turn.clone())
+    let highlighted: Option<u32> = if is_open { s.sources.highlighted_source_id } else { Option<u32>.None }
+    let count_label = if ordered.len() == 1 { "1 source" } else { "${ordered.len()} sources" }
+    let toggle_key = sources_toggle_key(thread_id, turn_id)
+    let open_word = if is_open { "open" } else { "closed" }
+    v.col("sources-${thread_id}-${turn_id}", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+        v.col(toggle_key.clone(), ui.Box { w: .Hug, h: .Hug, style: st.button }) { mut v =>
+            v.on_click(activate2(CTRL_SOURCES_TOGGLE, thread_id.clone(), turn_id.clone()))
+            v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "Sources drawer ${open_word} for this turn")
+            v.row("row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("count", count_label, .Hug, .Hug, st.body_strong)
+                let domain_count = if ordered.len() < 3u64 { ordered.len() } else { 3u64 }
+                for i in 0..domain_count {
+                    v.text_box("domain-${i}", ordered[i].domain.clone(), .Hug, .Hug, st.caption)
+                }
+            }
+        }
+        if is_open {
+            let panel_key = sources_panel_key(thread_id, turn_id)
+            let close_key = sources_close_key(thread_id, turn_id)
+            let value = match highlighted {
+                .Some(id) => "Numbered sources for this turn; cited source ${id} highlighted"
+                .None => "Numbered sources for this turn"
+            }
+            v.col(panel_key.clone(), ui.Box { w: .Fill, gap: 6.0, style: st.panel }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, activate(CTRL_SOURCES_ESCAPE, ""))
+                v.describe(0u8, value)
+                v.row("header", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("heading", "Sources used in this answer", .Fill, .Hug, st.body_strong)
+                    v.describe_heading()
+                    v.button_box(close_key.clone(), "Close", .Hug, .Hug, st.button, activate(CTRL_SOURCES_CLOSE, ""))
+                    v.describe(0u8, "Close sources and restore focus to the citation")
+                }
+                for i in 0..ordered.len() {
+                    let source = ordered[i].clone()
+                    let source_id = source.id
+                    let row_key = source_row_key(thread_id, turn_id, source_id)
+                    let row_highlighted = match highlighted {
+                        .Some(id) => id == source_id
+                        .None => false
+                    }
+                    let description = if row_highlighted {
+                        "Source ${source_id}; highlighted cited source"
+                    } else {
+                        "Source ${source_id}; not highlighted"
+                    }
+                    v.col(row_key.clone(), ui.Box { w: .Fill, gap: 3.0, style: if row_highlighted { st.source_row_highlight } else { st.source_row } }) { mut v =>
+                        v.describe(if row_highlighted { ui.SELECTED } else { 0u8 }, description)
+                        v.row("header", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                            v.text_box("number", "${source_id}", .Hug, .Hug, st.caption)
+                            v.text_box("title", source.title.clone(), .Fill, .Hug, st.body_strong)
+                            if row_highlighted {
+                                v.text_box("cited", "Cited", .Hug, .Hug, st.caption)
+                            }
+                            let open_key = source_open_key(thread_id, turn_id, source_id)
+                            if is_valid_external_url(source.url) {
+                                let open_value = encode_value([thread_id.clone(), turn_id.clone(), "${source_id}"])
+                                v.button_box(open_key, "Open source", .Hug, .Hug, st.button, activate(CTRL_SOURCE_OPEN, open_value))
+                                v.describe(0u8, "Open source ${source_id}: ${source.title} (${source.domain}) in the system browser")
+                            } else {
+                                render_disabled_button(mut v, open_key, "Link unavailable", "External link unavailable: invalid URL", st)
+                            }
+                        }
+                        v.text_box("domain", "Domain: ${source.domain}", .Fill, .Hug, st.mono)
+                        if source.snippet.len() > 0 {
+                            v.text_box("snippet", source.snippet.clone(), .Fill, .Hug, st.caption)
+                        }
+                        match source.published_at {
+                            .Some(published) => {
+                                let published_text = published.clone()
+                                if published_text.len() >= 10 {
+                                    let date_text = published_text[0u64..10u64].clone()
+                                    v.text_box("published", "Published: ${date_text}", .Fill, .Hug, st.caption)
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn render_approvals(
+    mut v: ui.View<anvil.contracts.Intent>,
+    turn: TurnAnswer,
+    p: Palette,
+    st: Styles
+) {
+    let thread_id = turn.thread_id.clone()
+    let turn_id = turn.turn_id.clone()
+    for i in 0..turn.approvals.len() {
+        let approval = turn.approvals[i].clone()
+        let approval_id = approval.approval_id.clone()
+        let card_key = approval_card_key(thread_id, turn_id, approval_id.clone())
+        let busy = is_approval_resolving(turn.clone(), approval_id.clone())
+        let error = approval_error_for(turn.clone(), approval_id.clone())
+        let decision_style = v.style(ui.Style {
+            bg: .Some(ui.Color.over_srgb(p.card, p.ok, 0.16))
+            hover_bg: .Some(ui.Color.over_srgb(p.card, p.ok, 0.25))
+            pressed_bg: .Some(ui.Color.over_srgb(p.card, p.ok, 0.32))
+            color: .Some(p.ok)
+            border_w: 1.0
+            border: .Some(p.ok)
+            radius: 6.0
+            pad: ui.Insets.xy(8.0, 4.0)
+            font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        })
+        v.col(card_key, ui.Box { w: .Fill, gap: 5.0, style: st.section }) { mut v =>
+            v.describe(0u8, "Tool approval required for ${approval.server} ${approval.tool_name}")
+            v.row("header", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("heading", "Approval required", .Hug, .Hug, st.body_strong)
+                v.text_box("server", approval.server.clone(), .Hug, .Hug, st.mono)
+                v.text_box("tool", approval.tool_name.clone(), .Hug, .Hug, st.mono)
+            }
+            v.text_box("reason", approval.reason.clone(), .Fill, .Hug, st.body)
+            v.col("args", ui.Box { w: .Fill, style: st.sunken }) { mut v =>
+                v.text_box("text", approval.args_preview.clone(), .Fill, .Hug, st.mono)
+            }
+            if busy {
+                v.text_box(
+                    approval_status_key(thread_id, turn_id, approval_id.clone()),
+                    "Submitting decision…",
+                    .Fill,
+                    .Hug,
+                    st.caption
+                )
+            }
+            match error {
+                .Some(err) => {
+                    let prefix = if err.expired { "Approval expired" } else { "Approval failed" }
+                    v.text_box(
+                        approval_error_key(thread_id, turn_id, approval_id.clone()),
+                        "${prefix}: ${err.message}",
+                        .Fill,
+                        .Hug,
+                        st.mono_error
+                    )
+                }
+                .None => {}
+            }
+            v.row("actions", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                let approve_key = approval_action_key(thread_id, turn_id, approval_id.clone(), "approve")
+                let always_key = approval_action_key(thread_id, turn_id, approval_id.clone(), "always_allow_session")
+                let deny_key = approval_action_key(thread_id, turn_id, approval_id.clone(), "deny")
+                let approve_value = encode_value([thread_id.clone(), turn_id.clone(), approval_id.clone(), "approve".clone()])
+                let always_value = encode_value([thread_id.clone(), turn_id.clone(), approval_id.clone(), "always_allow_session".clone()])
+                let deny_value = encode_value([thread_id.clone(), turn_id.clone(), approval_id.clone(), "deny".clone()])
+                if busy {
+                    render_disabled_button(mut v, approve_key, "Approve", "Waiting for the current decision to finish", st)
+                    render_disabled_button(mut v, always_key, "Always allow in thread", "Waiting for the current decision to finish", st)
+                    render_disabled_button(mut v, deny_key, "Deny", "Waiting for the current decision to finish", st)
+                } else {
+                    v.button_box(approve_key, "Approve", .Hug, .Hug, decision_style, activate(CTRL_APPROVAL, approve_value))
+                    v.describe(0u8, "Approve this tool call")
+                    v.button_box(always_key, "Always allow in thread", .Hug, .Hug, st.button, activate(CTRL_APPROVAL, always_value))
+                    v.describe(0u8, "Allow this tool in this thread for the session")
+                    v.button_box(deny_key, "Deny", .Hug, .Hug, st.button_danger, activate(CTRL_APPROVAL, deny_value))
+                    v.describe(0u8, "Deny this tool call")
+                }
+            }
+        }
+    }
+    for error in turn.approval_errors {
+        let pending = false
+        for approval in turn.approvals {
+            if approval.approval_id == error.approval_id { pending = true; break }
+        }
+        if !pending {
+            let key = approval_error_key(thread_id, turn_id, error.approval_id.clone())
+            let prefix = if error.expired { "Approval expired" } else { "Approval failed" }
+            v.text_box(key, "${prefix}: ${error.message}", .Fill, .Hug, st.mono_error)
+        }
+    }
+}
+
+priv fn render_action_row(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    mut v: ui.View<anvil.contracts.Intent>,
+    turn: TurnAnswer,
+    p: Palette,
+    st: Styles
+) {
+    let thread_id = turn.thread_id.clone()
+    let turn_id = turn.turn_id.clone()
+    let stream = is_streaming(turn)
+    let raw = answer_text(turn.clone())
+    let row_key = action_row_key(thread_id, turn_id)
+    v.col(row_key.clone(), ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.describe(0u8, "Answer actions")
+        match turn.model_id {
+            .Some(model) => {
+                if model.trim().len() > 0 {
+                    v.text_box(model_key(thread_id, turn_id), "Model: ${model}", .Fill, .Hug, st.caption)
+                }
+            }
+            .None => {}
+        }
+        match turn.escalated_from_model_id {
+            .Some(from) => {
+                if from.trim().len() > 0 {
+                    v.text_box(escalation_key(thread_id, turn_id), "Escalated from ${from}", .Fill, .Hug, st.caption)
+                }
+            }
+            .None => {}
+        }
+        match turn.usage {
+            .Some(usage) => {
+                v.text_box(usage_key(thread_id, turn_id), usage_label(usage), .Fill, .Hug, st.mono)
+            }
+            .None => {}
+        }
+        match turn.error {
+            .Some(error) => {
+                v.text_box(
+                    answer_error_key(thread_id, turn_id),
+                    "Error (${error.code}): ${error.message}",
+                    .Fill,
+                    .Hug,
+                    st.mono_error
+                )
+            }
+            .None => {}
+        }
+        if !stream {
+            if turn.status == .Running {
+                v.text_box(answer_status_line_key(thread_id, turn_id), "Turn running…", .Fill, .Hug, st.caption)
+            } else if turn.status == .Interrupted {
+                v.text_box(answer_status_line_key(thread_id, turn_id), "Turn interrupted", .Fill, .Hug, st.caption)
+                v.text_box(
+                    interrupted_text_key(thread_id, turn_id),
+                    "Response stopped before it finished.",
+                    .Fill,
+                    .Hug,
+                    st.body
+                )
+            } else if turn.status == .Failed && turn.error is .None {
+                v.text_box(answer_status_line_key(thread_id, turn_id), "Turn failed", .Fill, .Hug, st.caption)
+            }
+        }
+        v.row("${row_key}-controls", ui.Box { w: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            v.text_box(
+                action_status_key(thread_id, turn_id),
+                action_status_word(turn.status),
+                .Hug,
+                .Hug,
+                st.body_strong
+            )
+            if !stream && raw.len() > 0 {
+                let value = encode_value([thread_id.clone(), turn_id.clone()])
+                v.button_box(
+                    copy_key(thread_id, turn_id),
+                    "Copy answer",
+                    .Hug,
+                    .Hug,
+                    st.button_primary,
+                    activate(CTRL_ANSWER_COPY, value.clone())
+                )
+                v.describe(0u8, "Copy the raw Markdown answer to the clipboard")
+                if copy_feedback_active(s, turn.clone(), frame.now_seconds) {
+                    v.text_box("${row_key}-copied", "Copied", .Hug, .Hug, st.caption)
+                    v.describe_live_polite()
+                    v.text_box("${row_key}-copied-live", "Answer copied to clipboard", .Hug, .Hug, st.caption)
+                    v.describe_live_polite()
+                }
+                v.button_box(
+                    export_key(thread_id, turn_id),
+                    "Export raw Markdown",
+                    .Hug,
+                    .Hug,
+                    st.button,
+                    activate(CTRL_ANSWER_EXPORT, value)
+                )
+                v.describe(0u8, "Export the raw Markdown answer through the host")
+            }
+            if retry_allowed(s, turn.clone()) {
+                let value = encode_value([thread_id.clone(), turn_id.clone()])
+                v.button_box(
+                    retry_key(thread_id, turn_id),
+                    "Try again",
+                    .Hug,
+                    .Hug,
+                    st.button,
+                    activate(CTRL_ANSWER_RETRY, value)
+                )
+                v.describe(0u8, "Retry this turn by resending its original prompt")
+            }
+        }
+        let has_followups = false
+        for suggestion in turn.followups {
+            if suggestion.trim().len() > 0 { has_followups = true; break }
+        }
+        if has_followups {
+            let group_key = followups_group_key(thread_id, turn_id)
+            v.col(group_key, ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.describe(0u8, "Follow-up suggestions")
+                v.text_box("label", "Follow-up suggestions", .Fill, .Hug, st.caption)
+                for i in 0..turn.followups.len() {
+                    let suggestion = turn.followups[i].clone()
+                    if suggestion.trim().len() > 0 {
+                        let key = followup_key(thread_id, turn_id, i)
+                        let value = encode_value([thread_id.clone(), turn_id.clone(), "${i}"])
+                        v.button_box(key, suggestion.clone(), .Fill, .Hug, st.button, activate(CTRL_FOLLOWUP, value))
+                        v.describe(0u8, "Send this follow-up through the composer")
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn render_turn(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    mut v: ui.View<anvil.contracts.Intent>,
+    turn: TurnAnswer,
+    p: Palette,
+    st: Styles
+) {
+    let thread_id = turn.thread_id.clone()
+    let turn_id = turn.turn_id.clone()
+    v.col(turn_section_key(thread_id, turn_id), ui.Box { w: .Fill, gap: 8.0, style: st.section }) { mut v =>
+        v.describe(0u8, "Turn ${turn_id}")
+        if turn.user_text.len() > 0 {
+            v.text_box(user_text_key(thread_id, turn_id), "You: ${turn.user_text}", .Fill, .Hug, st.body_strong)
+        }
+        if work_visible(turn.clone()) {
+            render_work(mut v, turn.clone(), p, st)
+        }
+        render_approvals(mut v, turn.clone(), p, st)
+        render_answer_items(mut v, turn.clone(), st)
+        render_sources(s, mut v, turn.clone(), p, st)
+        render_action_row(s, frame, mut v, turn.clone(), p, st)
+    }
+}
+
+/// Feature entry: draw all answer turns for the selected conversation. Pure
+/// render; host/platform calls are never made from this function.
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let p = palette(frame.dark)
+    let st = make_styles(mut v, p)
+    v.col(root_key(), ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st.root }) { mut v =>
+        v.scroll("answers-transcript", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+            let turns = visible_turns(s)
+            for i in 0..turns.len() {
+                render_turn(s, frame, mut v, turns[i].clone(), p, st)
+            }
+        }
+    }
+}

@@ -1,0 +1,392 @@
+namespace anvil.answers
+
+// Lane update and receive surface. All host, navigation and submission work is
+// expressed as typed Effects/Intents for the lead dispatcher.
+
+fn control_turn_index(s: State, thread_id: str, turn_id: str) -> Option<u64> {
+    match s.selected_thread_id {
+        .Some(selected) => if selected != thread_id { return .None }
+        .None => {}
+    }
+    find_turn_index(s, thread_id, turn_id)
+}
+
+fn turn_has_item(turn: TurnAnswer, item_id: str) -> bool {
+    for item in turn.items {
+        if item.id == item_id { return true }
+    }
+    false
+}
+
+fn parse_decimal_u64(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 20 { return .None }
+    let value: u64 = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { return .None }
+        value = value * 10u64 + (b - '0').to_u64()
+    }
+    .Some(value)
+}
+
+fn focus_effect(trigger_key: Option<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    match trigger_key {
+        .Some(key) => if key.len() > 0 { out.push(.Focus(key.clone())) }
+        .None => {}
+    }
+    out
+}
+
+fn close_sources(mut s: State) -> Vec<anvil.contracts.Effect> {
+    if !s.sources.open { return [] }
+    let trigger = s.sources.trigger_key.clone()
+    s.sources = SourcesState {}
+    focus_effect(trigger)
+}
+
+fn handle_cite(mut s: State, parts: Vec<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 4 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let item_id = parts[2].clone()
+    let destination = parts[3].clone()
+    let trigger = if parts.len() >= 5 {
+        parts[4].clone()
+    } else {
+        citation_node_key(thread_id, turn_id, item_id, 0u64, destination)
+    }
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    if !turn_has_item(s.turns[index], item_id) { return out }
+    let .Some(source_id) = resolve_citation_destination(destination, s.turns[index].sources) else { return out }
+    s.sources = SourcesState {
+        open: true
+        thread_id: .Some(thread_id)
+        turn_id: .Some(turn_id)
+        highlighted_source_id: .Some(source_id)
+        trigger_key: .Some(trigger)
+    }
+    out
+}
+
+fn handle_answer_link(s: State, parts: Vec<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 4 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let item_id = parts[2].clone()
+    let destination = parts[3].clone()
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    if !turn_has_item(s.turns[index], item_id) { return out }
+    let .Some(url) = validate_external_url(destination) else { return out }
+    out.push(.Route(.Activate {
+        owner: .Host
+        control: EXTERNAL_URL_CONTROL.clone()
+        value: url
+    }))
+    out
+}
+
+fn handle_sources_toggle(mut s: State, parts: Vec<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 2 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let toggle_key = if parts.len() >= 3 { parts[2].clone() } else { sources_toggle_key(thread_id, turn_id) }
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    if s.turns[index].sources.len() == 0 { return out }
+    let same_turn = s.sources.open
+        && match s.sources.thread_id { .Some(id) => id == thread_id, .None => false }
+        && match s.sources.turn_id { .Some(id) => id == turn_id, .None => false }
+    if same_turn { return close_sources(mut s) }
+    s.sources = SourcesState {
+        open: true
+        thread_id: .Some(thread_id)
+        turn_id: .Some(turn_id)
+        highlighted_source_id: .None
+        trigger_key: .Some(toggle_key)
+    }
+    out
+}
+
+fn handle_source_open(s: State, parts: Vec<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 3 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let source_id_text = parts[2].clone()
+    let .Some(source_id) = parse_canonical_source_id(source_id_text) else { return out }
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    let .Some(source) = source_for_id(s.turns[index].sources, source_id) else { return out }
+    let .Some(url) = validate_external_url(source.url) else { return out }
+    out.push(.Route(.Activate {
+        owner: .Host
+        control: EXTERNAL_URL_CONTROL.clone()
+        value: url
+    }))
+    out
+}
+
+fn handle_work_toggle(mut s: State, parts: Vec<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 2 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    let current = effective_work_open(s.turns[index].clone())
+    s.turns[index].work_open = .Some(!current)
+    out
+}
+
+fn handle_copy(mut s: State, parts: Vec<str>, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 2 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    if is_streaming(s.turns[index].clone()) { return out }
+    let raw = answer_text(s.turns[index].clone())
+    if raw.len() == 0 { return out }
+    s.copied_turn_id = .Some(turn_id)
+    s.copied_until = frame.now_seconds + COPY_FEEDBACK_SECS
+    out.push(.Copy(raw))
+    out
+}
+
+fn handle_export(s: State, parts: Vec<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 2 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    if is_streaming(s.turns[index].clone()) { return out }
+    let raw = answer_text(s.turns[index].clone())
+    if raw.len() == 0 { return out }
+    out.push(.Route(.Activate {
+        owner: .Host
+        control: EXPORT_CONTROL.clone()
+        value: raw
+    }))
+    out
+}
+
+fn handle_retry(mut s: State, parts: Vec<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 2 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    let turn = s.turns[index].clone()
+    if !retry_allowed(s, turn) { return out }
+    let prompt = turn.user_text.trim().clone()
+    s.pending_submission = .Some(PendingSubmission {
+        kind: "retry".clone()
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        text: prompt.clone()
+    })
+    out.push(.Route(.Submit(anvil.contracts.StartTurnRequest { input: prompt })))
+    out
+}
+
+fn handle_followup(mut s: State, parts: Vec<str>) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 3 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let .Some(followup_index) = parse_decimal_u64(parts[2].clone()) else { return out }
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    if s.pending_submission is .Some(_) { return out }
+    if followup_index >= s.turns[index].followups.len() { return out }
+    let suggestion = s.turns[index].followups[followup_index].trim().clone()
+    if suggestion.len() == 0 { return out }
+    match s.active_thread_id {
+        .Some(active_thread) => if active_thread != thread_id { return out }
+        .None => {}
+    }
+    match s.active_turn_id {
+        .Some(active_turn) => {
+            let target_turn = active_turn.clone()
+            s.pending_submission = .Some(PendingSubmission {
+                kind: "followup".clone()
+                thread_id: thread_id.clone()
+                turn_id: target_turn.clone()
+                text: suggestion.clone()
+            })
+            out.push(.Route(.Steer(anvil.contracts.SteerTurnRequest {
+                expected_turn_id: target_turn
+                input: suggestion
+            })))
+        }
+        .None => {
+            s.pending_submission = .Some(PendingSubmission {
+                kind: "followup".clone()
+                thread_id: thread_id.clone()
+                turn_id: turn_id.clone()
+                text: suggestion.clone()
+            })
+            out.push(.Route(.Submit(anvil.contracts.StartTurnRequest { input: suggestion })))
+        }
+    }
+    out
+}
+
+fn handle_approval(mut s: State, parts: Vec<str>, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if parts.len() < 4 { return out }
+    let thread_id = parts[0].clone()
+    let turn_id = parts[1].clone()
+    let approval_id = parts[2].clone()
+    let decision_text = parts[3].clone()
+    let .Some(index) = control_turn_index(s, thread_id, turn_id) else { return out }
+    if s.turns[index].status != .Running { return out }
+    let exists = false
+    for item in s.turns[index].approvals {
+        if item.approval_id == approval_id { exists = true; break }
+    }
+    if !exists { return out }
+    if is_approval_resolving(s.turns[index].clone(), approval_id) { return out }
+    let decision = if decision_text == "approve" {
+        anvil.contracts.ToolApprovalDecision.Approve
+    } else if decision_text == "deny" {
+        anvil.contracts.ToolApprovalDecision.Deny
+    } else if decision_text == "always_allow_session" {
+        anvil.contracts.ToolApprovalDecision.AlwaysAllowSession
+    } else {
+        return out
+    }
+    s.turns[index].resolving_approval_ids.push(approval_id.clone())
+    let request_id = s.next_request_id
+    s.next_request_id += 1u64
+    let scope = frame.scope.clone()
+    scope.thread_id = .Some(thread_id)
+    let key = anvil.contracts.RequestKey {
+        scope: scope
+        request_id: request_id
+        operation: "resolve-approval".clone()
+        entity: approval_id
+    }
+    out.push(.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .Answers
+        op: .Approve(anvil.contracts.ResolveToolApprovalRequest { decision: decision })
+    }))
+    out
+}
+
+fn dispatch_activate(mut s: State, control: str, value: str, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if control == CTRL_SOURCES_CLOSE || control == CTRL_SOURCES_ESCAPE {
+        return close_sources(mut s)
+    }
+    let parts = decode_value(value)
+    if control == CTRL_CITE { return handle_cite(mut s, parts) }
+    if control == CTRL_ANSWER_LINK { return handle_answer_link(s, parts) }
+    if control == CTRL_SOURCES_TOGGLE { return handle_sources_toggle(mut s, parts) }
+    if control == CTRL_SOURCE_OPEN { return handle_source_open(s, parts) }
+    if control == CTRL_WORK_TOGGLE { return handle_work_toggle(mut s, parts) }
+    if control == CTRL_ANSWER_COPY { return handle_copy(mut s, parts, frame) }
+    if control == CTRL_ANSWER_EXPORT { return handle_export(s, parts) }
+    if control == CTRL_ANSWER_RETRY { return handle_retry(mut s, parts) }
+    if control == CTRL_FOLLOWUP { return handle_followup(mut s, parts) }
+    if control == CTRL_APPROVAL { return handle_approval(mut s, parts, frame) }
+    []
+}
+
+/// Feature entry: deterministic lane update. Returns owned effects only.
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    match intent {
+        .Activate { owner, control, value } => {
+            if owner != .Answers { return [] }
+            dispatch_activate(mut s, control, value, frame)
+        }
+        .SelectThread(thread_id) => {
+            select_thread(mut s, thread_id)
+            []
+        }
+        .Tick(now_seconds) => {
+            if s.copied_turn_id is .Some(_) && now_seconds >= s.copied_until {
+                s.copied_turn_id = .None
+                s.copied_until = 0.0
+            }
+            []
+        }
+        _ => []
+    }
+}
+
+fn find_turn_with_approval(s: State, approval_id: str) -> Option<u64> {
+    for i in 0..s.turns.len() {
+        for item in s.turns[i].approvals {
+            if item.approval_id == approval_id { return .Some(i) }
+        }
+        for id in s.turns[i].resolving_approval_ids {
+            if id == approval_id { return .Some(i) }
+        }
+        for err in s.turns[i].approval_errors {
+            if err.approval_id == approval_id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+fn expire_approval(mut s: State, turn_index: u64, approval_id: str) {
+    let next: Vec<anvil.contracts.ApprovalItem> = []
+    for item in s.turns[turn_index].approvals {
+        if item.approval_id != approval_id { next.push(item.clone()) }
+    }
+    s.turns[turn_index].approvals = move next
+    let errors: Vec<ApprovalError> = []
+    for err in s.turns[turn_index].approval_errors {
+        if err.approval_id != approval_id { errors.push(err.clone()) }
+    }
+    s.turns[turn_index].approval_errors = move errors
+}
+
+/// Feature entry: replies/packets from the lead-owned dispatcher re-enter this
+/// lane's state. Unknown or non-owned replies are ignored without mutation.
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let out: Vec<anvil.contracts.Effect> = []
+    if msg.owner != .Answers { return out }
+    let operation = msg.key.operation.clone()
+    let entity = msg.key.entity.clone()
+    let reply = msg.reply.clone()
+    match move reply {
+        .Snapshot(snapshot) => {
+            load_snapshot(mut s, snapshot)
+        }
+        .Packet { seq: _, event } => {
+            let _ = apply_event(mut s, event)
+        }
+        .Flag(ok) => {
+            if operation == "resolve-approval" {
+                let .Some(index) = find_turn_with_approval(s, entity) else { return out }
+                let turn_id = s.turns[index].turn_id.clone()
+                let thread_id = s.turns[index].thread_id.clone()
+                if ok {
+                    remove_approval(mut s, index, entity)
+                } else {
+                    set_approval_error(mut s, thread_id, turn_id, entity, "Approval was not accepted.", false)
+                }
+            }
+        }
+        .Failed(fault) => {
+            if operation == "resolve-approval" {
+                let .Some(index) = find_turn_with_approval(s, entity) else { return out }
+                let turn_id = s.turns[index].turn_id.clone()
+                let thread_id = s.turns[index].thread_id.clone()
+                let expired = match fault.http_status {
+                    .Some(status) => status == 404u16
+                    .None => false
+                }
+                let message = fault.message.clone()
+                if expired { expire_approval(mut s, index, entity.clone()) }
+                set_approval_error(mut s, thread_id, turn_id, entity, message, expired)
+            } else {
+                s.last_error = .Some(fault.clone())
+            }
+        }
+        _ => {}
+    }
+    out
+}

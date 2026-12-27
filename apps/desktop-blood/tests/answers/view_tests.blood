@@ -1,0 +1,280 @@
+namespace anvil.tests.answers.ui
+
+fn rect_present(w: ui.Scene<anvil.contracts.Intent>, id: ui.Id) -> bool {
+    match w.rect_of(id) {
+        .Some(r) => r.w > 0.0 && r.h > 0.0
+        .None => false
+    }
+}
+
+fn rect_absent(w: ui.Scene<anvil.contracts.Intent>, id: ui.Id) -> bool {
+    match w.rect_of(id) { .Some(_) => false, .None => true }
+}
+
+fn opt_eq(o: Option<str>, expected: str) -> bool {
+    match o { .Some(value) => value == expected, .None => false }
+}
+fn frame(now: f64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 1u64 }
+        now_seconds: now
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+fn draw_ui(s: anvil.answers.State, mut v: ui.View<anvil.contracts.Intent>) {
+    anvil.answers.view(s, frame(0.0), mut v)
+}
+
+fn on_ui(mut s: anvil.answers.State, move msg: anvil.contracts.Intent, move cmds: ui.Cmds<anvil.contracts.Intent>) -> ui.Cmds<anvil.contracts.Intent> {
+    let _ = anvil.answers.update(mut s, msg, frame(0.0))
+    move cmds
+}
+
+fn settle(mut w: ui.Scene<anvil.contracts.Intent>, s: anvil.answers.State, mut sh: ui.Window) {
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_ui)
+}
+
+fn source(id: u32, url: str, title: str) -> anvil.contracts.SourceRecord {
+    anvil.contracts.SourceRecord {
+        id: id
+        url: url.clone()
+        title: title.clone()
+        domain: "shared.example".clone()
+        snippet: "Snippet ${id}"
+        extracted_chars: 1200
+        kind: .Web
+    }
+}
+
+fn item_record(id: str, turn_id: str, seq: u64, kind: anvil.contracts.TurnItemKind, text: str, summary_index: Option<u64>) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone()
+        turn_id: turn_id.clone()
+        seq: seq
+        role: .Bubble
+        kind: kind
+        content: anvil.contracts.TurnItemContent { text: text.clone(), summary_index: summary_index }
+        created_at: "2026-12-16T10:00:00.000Z".clone()
+    }
+}
+
+fn saved_state() -> anvil.answers.State {
+    let s = anvil.answers.initial()
+    let thread = "thread-ui"
+    let turn = "turn-ui"
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(item_record("item-user", turn.clone(), 1u64, .UserMessage, "Show citations and actions", .None))
+    items.push(item_record("item-answer", turn.clone(), 2u64, .AgentMessage, "See [1] and [3].", .None))
+    items.push(item_record("item-reason", turn.clone(), 3u64, .ReasoningSummary, "Persisted reasoning summary.", .Some(0u64)))
+    let sources: Vec<anvil.contracts.SourceRecord> = []
+    sources.push(source(1u32, "https://shared.example/report", "Alpha Source"))
+    sources.push(source(3u32, "https://shared.example/report", "Beta Source"))
+    let mut_record = anvil.contracts.TurnRecord {
+        id: turn.clone()
+        thread_id: thread.clone()
+        parent_turn_id: .None
+        client_message_id: "client-ui".clone()
+        user_text: "Show citations and actions".clone()
+        status: .Interrupted
+        route: .None
+        model_id: "opencode-go/deepseek-v4.1-flash".clone()
+        usage: .None
+        error: .None
+        created_at: "2026-12-16T10:00:00.000Z".clone()
+        completed_at: .Some("2026-12-16T10:00:05.000Z".clone())
+        items: move items
+        sources: move sources
+    }
+    let turns: Vec<anvil.contracts.TurnRecord> = []
+    turns.push(mut_record)
+    let path: Vec<str> = []
+    path.push(turn.clone())
+    anvil.answers.load_snapshot(mut s, anvil.contracts.ThreadSnapshot {
+        thread: anvil.contracts.ThreadSummary {
+            id: thread.clone()
+            user_id: "local".clone()
+            project_id: .None
+            title: "Answer UI".clone()
+            memory_mode: .Full
+            active_leaf_turn_id: .Some(turn.clone())
+            created_at: "2026-12-16T10:00:00.000Z".clone()
+            updated_at: "2026-12-16T10:00:00.000Z".clone()
+        }
+        turns: move turns
+        active_path_turn_ids: move path
+    })
+    s
+}
+
+fn path(parts: Vec<str>) -> ui.Id {
+    let id = ui.Id.root()
+    for part in parts { id = id.child(part) }
+    id
+}
+
+test "sources scene renders citations drawer keyboard close and focusable controls" {
+    let s = saved_state()
+    let w = ui.Scene.open<anvil.contracts.Intent>(128u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_ui)
+    let root = anvil.answers.root_key()
+    let thread = "thread-ui"
+    let turn = "turn-ui"
+    let item_key = anvil.answers.answer_item_key(thread.clone(), turn.clone(), "item-answer".clone())
+    let cite_one_trigger = anvil.answers.citation_node_key(thread.clone(), turn.clone(), "item-answer".clone(), 1u64, "anvil-cite:1".clone())
+    let cite_three_trigger = anvil.answers.citation_node_key(thread.clone(), turn.clone(), "item-answer".clone(), 3u64, "anvil-cite:3".clone())
+    let cite_one = path([root.clone(), "answers-transcript".clone(), anvil.answers.turn_section_key(thread.clone(), turn.clone()), item_key.clone(), cite_one_trigger.clone()])
+    let cite_three = path([root.clone(), "answers-transcript".clone(), anvil.answers.turn_section_key(thread.clone(), turn.clone()), item_key.clone(), cite_three_trigger.clone()])
+    assert rect_present(w, cite_one)
+    assert rect_present(w, cite_three)
+    let toggle_id = path([root.clone(), "answers-transcript".clone(), anvil.answers.turn_section_key(thread.clone(), turn.clone()), "sources-${thread}-${turn}".clone(), anvil.answers.sources_toggle_key(thread.clone(), turn.clone())])
+    assert rect_present(w, toggle_id)
+
+    // Activate the third citation: opens drawer with the third source highlighted.
+    w.input_with(mut s, .Activate(cite_three), draw_ui, on_ui)
+    settle(mut w, s, mut sh)
+    assert s.sources.open
+    assert s.sources.highlighted_source_id is .Some(3)
+    let panel_id = path([root.clone(), "answers-transcript".clone(), anvil.answers.turn_section_key(thread.clone(), turn.clone()), "sources-${thread}-${turn}".clone(), anvil.answers.sources_panel_key(thread.clone(), turn.clone())])
+    assert rect_present(w, panel_id)
+    let row_three = path([root.clone(), "answers-transcript".clone(), anvil.answers.turn_section_key(thread.clone(), turn.clone()), "sources-${thread}-${turn}".clone(), anvil.answers.sources_panel_key(thread.clone(), turn.clone()), anvil.answers.source_row_key(thread.clone(), turn.clone(), 3u32)])
+    let row_one = path([root.clone(), "answers-transcript".clone(), anvil.answers.turn_section_key(thread.clone(), turn.clone()), "sources-${thread}-${turn}".clone(), anvil.answers.sources_panel_key(thread.clone(), turn.clone()), anvil.answers.source_row_key(thread.clone(), turn.clone(), 1u32)])
+    assert rect_present(w, row_three)
+    assert rect_present(w, row_one)
+    let close_id = path([root.clone(), "answers-transcript".clone(), anvil.answers.turn_section_key(thread.clone(), turn.clone()), "sources-${thread}-${turn}".clone(), anvil.answers.sources_panel_key(thread.clone(), turn.clone()), "header".clone(), anvil.answers.sources_close_key(thread.clone(), turn.clone())])
+    assert rect_present(w, close_id)
+
+    // Focus close and press Escape: drawer closes and stale highlight clears.
+    w.input_with(mut s, .Focus(close_id), draw_ui, on_ui)
+    w.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, draw_ui, on_ui)
+    settle(mut w, s, mut sh)
+    assert !s.sources.open
+    assert s.sources.highlighted_source_id is .None
+    assert rect_absent(w, panel_id)
+
+    // Activate first citation by keyboard Enter on focused control.
+    w.input_with(mut s, .Focus(cite_one), draw_ui, on_ui)
+    w.input_with(mut s, .Key { key: .Enter, mods: ui.Mods {} }, draw_ui, on_ui)
+    settle(mut w, s, mut sh)
+    assert s.sources.open
+    assert s.sources.highlighted_source_id is .Some(1)
+    assert rect_present(w, panel_id)
+    w.input_with(mut s, .Focus(close_id), draw_ui, on_ui)
+    w.input_with(mut s, .Activate(close_id), draw_ui, on_ui)
+    settle(mut w, s, mut sh)
+    assert !s.sources.open
+    assert rect_absent(w, panel_id)
+}
+
+test "work scene toggles once and copy feedback appears in the action row" {
+    let s = saved_state()
+    let w = ui.Scene.open<anvil.contracts.Intent>(128u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_ui)
+    let root = anvil.answers.root_key()
+    let thread = "thread-ui"
+    let turn = "turn-ui"
+    let turn_key = anvil.answers.turn_section_key(thread.clone(), turn.clone())
+    let toggle_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), anvil.answers.work_section_key(thread.clone(), turn.clone()), anvil.answers.work_toggle_key(thread.clone(), turn.clone())])
+    let body_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), anvil.answers.work_section_key(thread.clone(), turn.clone()), anvil.answers.work_body_key(thread.clone(), turn.clone())])
+    assert anvil.answers.effective_work_open(s.turns[0].clone())
+    assert rect_present(w, toggle_id)
+    assert rect_present(w, body_id)
+    w.input_with(mut s, .Activate(toggle_id), draw_ui, on_ui)
+    settle(mut w, s, mut sh)
+    assert !anvil.answers.effective_work_open(s.turns[0].clone())
+    assert rect_absent(w, body_id)
+    w.input_with(mut s, .Activate(toggle_id), draw_ui, on_ui)
+    settle(mut w, s, mut sh)
+    assert anvil.answers.effective_work_open(s.turns[0].clone())
+    assert rect_present(w, body_id)
+
+    // Copy button sits inside the action row controls row; activation records feedback.
+    let row_key = anvil.answers.action_row_key(thread.clone(), turn.clone())
+    let copy_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), row_key.clone(), "${row_key}-controls".clone(), anvil.answers.copy_key(thread.clone(), turn.clone())])
+    assert rect_present(w, copy_id)
+    assert s.copied_turn_id is .None
+    w.input_with(mut s, .Activate(copy_id), draw_ui, on_ui)
+    settle(mut w, s, mut sh)
+    assert opt_eq(s.copied_turn_id, turn)
+    let copied_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), row_key.clone(), "${row_key}-controls".clone(), "${row_key}-copied".clone()])
+    assert rect_present(w, copied_id)
+
+    // Follow-up group is hidden when no suggestions were received.
+    let followups_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), row_key.clone(), anvil.answers.followups_group_key(thread.clone(), turn.clone())])
+    assert rect_absent(w, followups_id)
+}
+
+test "approval and live work cards render controls without duplicate keys" {
+    let s = anvil.answers.initial()
+    anvil.answers.select_thread(mut s, "thread-live-ui")
+    anvil.answers.accept_turn(mut s, "thread-live-ui", "Live prompt", .None)
+    let _ = anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.TurnStarted {
+        thread_id: "thread-live-ui"
+        turn_id: "turn-live-ui"
+        client_message_id: "msg-live".clone()
+        resolved_model_id: .Some("opencode-go/deepseek-v4.1-flash".clone())
+        escalated_from_model_id: .Some("opencode-go/glm-5".clone())
+        route: anvil.contracts.RouteDecision {
+            task_type: .DeepResearch
+            effort: .Deep
+            answer_shape: .StructuredGuide
+            needs_web_search: true
+            search_queries: []
+            needs_code_sandbox: false
+            memory_depth: .FullCurated
+            candidate_skill_names: ["research-brief"]
+            should_clarify: false
+        }
+    })
+    let _ = anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.TurnStage {
+        thread_id: "thread-live-ui"
+        turn_id: "turn-live-ui"
+        stage: .Searching
+        detail: .Some("Looking up sources".clone())
+    })
+    let _ = anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ApprovalRequired {
+        thread_id: "thread-live-ui"
+        turn_id: "turn-live-ui"
+        item_id: "itm-approval-ui".clone()
+        approval_id: "apr_ui".clone()
+        server: "filesystem".clone()
+        tool_name: "write_file".clone()
+        args_preview: "{\"path\":\"notes.md\"}".clone()
+        reason: "Writes outside the workspace".clone()
+    })
+    let _ = anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.ItemStarted {
+        thread_id: "thread-live-ui"
+        turn_id: "turn-live-ui"
+        item_id: "itm-answer-ui".clone()
+        role: .Bubble
+        item_kind: .AgentMessage
+    })
+    let _ = anvil.answers.apply_event(mut s, anvil.contracts.TurnEvent.AgentMessageDelta {
+        thread_id: "thread-live-ui"
+        turn_id: "turn-live-ui"
+        item_id: "itm-answer-ui".clone()
+        delta: "Live answer [1].".clone()
+    })
+    let w = ui.Scene.open<anvil.contracts.Intent>(128u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_ui)
+    let root = anvil.answers.root_key()
+    let thread = "thread-live-ui"
+    let turn = "turn-live-ui"
+    let turn_key = anvil.answers.turn_section_key(thread.clone(), turn.clone())
+    let card_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), anvil.answers.approval_card_key(thread.clone(), turn.clone(), "apr_ui".clone())])
+    assert rect_present(w, card_id)
+    let approve_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), anvil.answers.approval_card_key(thread.clone(), turn.clone(), "apr_ui".clone()), "actions".clone(), anvil.answers.approval_action_key(thread.clone(), turn.clone(), "apr_ui".clone(), "approve".clone())])
+    assert rect_present(w, approve_id)
+    let model_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), anvil.answers.action_row_key(thread.clone(), turn.clone()), anvil.answers.model_key(thread.clone(), turn.clone())])
+    let escalation_id = path([root.clone(), "answers-transcript".clone(), turn_key.clone(), anvil.answers.action_row_key(thread.clone(), turn.clone()), anvil.answers.escalation_key(thread.clone(), turn.clone())])
+    assert rect_present(w, model_id)
+    assert rect_present(w, escalation_id)
+}
