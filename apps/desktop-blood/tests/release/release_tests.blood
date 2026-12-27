@@ -1,0 +1,300 @@
+namespace anvil.tests.release
+
+// Default release-lane checks that need no built package: separate Blood Anvil
+// identity, hashing vectors, origin/ready/health parsing, fixture matrices and
+// synthetic manifest verification. Packaging artifact checks are opt-in in
+// tests/release/artifact_tests.blood.
+
+fn check_tsv(path: str, expected_headers: [str], min_rows: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let lines = text.lines()
+    assert lines.len() >= 2
+    let header = lines[0].split("\t")
+    assert header.len() == expected_headers.len()
+    for index in 0..expected_headers.len() {
+        assert header[index].trim() == expected_headers[index]
+    }
+    let rows: u64 = 0
+    for line_index in 1..lines.len() {
+        let line = lines[line_index]
+        if line.trim().is_empty() {
+            continue
+        }
+        let columns = line.split("\t")
+        assert columns.len() == header.len()
+        for column in columns {
+            assert !column.trim().is_empty()
+        }
+        rows += 1
+    }
+    assert rows >= min_rows
+}
+
+test "release identity is separate from existing Anvil and names artifacts distinctly" {
+    assert anvil.release.identity_is_distinct()
+    assert anvil.release.PRODUCT_NAME == "Blood Anvil"
+    assert anvil.release.APP_ID == "blood-anvil"
+    assert anvil.release.APP_DATA_ID == "com.bloodanvil.desktop"
+    assert anvil.release.EXECUTABLE_NAME == "blood-anvil.exe"
+    assert anvil.release.INSTALL_MARKER_FILE == ".blood-anvil-install"
+    assert anvil.release.BACKUP_SUFFIX == ".blood-anvil-backup"
+    assert anvil.release.PAYLOAD_MAGIC == "BLOODPKG"
+    assert anvil.release.SERVER_READY_PREFIX == "BLOOD_ANVIL_SERVER_READY"
+    assert anvil.release.MANAGED_TOKEN_ENV == "BLOOD_ANVIL_SERVER_TOKEN"
+    assert anvil.release.MANAGED_PORT == 3101
+    assert anvil.release.MANAGED_ORIGIN == "http://127.0.0.1:3101"
+    assert anvil.release.MANAGED_PORT != anvil.release.EXISTING_ANVIL_PORT
+    assert anvil.release.INSTALLER_PROGRAMS_ENV == "BLOOD_ANVIL_INSTALLER_PROGRAMS_DIR"
+    assert anvil.release.INSTALLER_DESKTOP_ENV == "BLOOD_ANVIL_INSTALLER_DESKTOP_DIR"
+    assert anvil.release.installer_file_name("0.1.0") == "Blood-Anvil-Setup-0.1.0.exe"
+    assert anvil.release.payload_file_name("0.1.0") == "Blood-Anvil-Payload-0.1.0.zip"
+    assert anvil.release.is_guid_like(anvil.release.PRODUCT_GUID)
+    assert anvil.release.is_guid_like(anvil.release.INSTALLER_GUID)
+    assert anvil.release.is_guid_like(anvil.release.UNINSTALL_GUID)
+    assert !anvil.release.is_guid_like("Anvil Desktop")
+    assert !anvil.release.is_guid_like("{not-a-guid}")
+}
+
+test "sha256 helpers match known vectors and file hashing" {
+    provide { std.sys.Host } {
+        assert anvil.release.sha256_text("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert anvil.release.sha256_text("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert anvil.release.sha256_text("The quick brown fox jumps over the lazy dog") == "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+        assert anvil.release.is_sha256_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        assert !anvil.release.is_sha256_hex("ba7816bf")
+        assert !anvil.release.is_sha256_hex("BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD")
+
+        let root = create_run_root("sha file")?
+        let path = "${root}/sample.txt"
+        write_text(path, "abc")?
+        assert anvil.release.sha256_file(path)? == anvil.release.sha256_text("abc")
+        assert anvil.release.file_size(path)? == 3
+    }
+}
+
+test "origin, ready line and health parsers enforce exact contracts and reject negative inputs" {
+    let valid = ["http://127.0.0.1:3101", "http://localhost:4020", "http://[::1]:5000"]
+    for origin in valid {
+        let parsed = anvil.release.parse_loopback_origin(origin)?
+        assert parsed.port > 0
+        assert parsed.normalized.starts_with("http://")
+    }
+    let loopback = anvil.release.parse_loopback_origin("http://127.0.0.1:3101")?
+    assert loopback.port == 3101
+    assert loopback.normalized == "http://127.0.0.1:3101"
+    assert loopback.host_header == "127.0.0.1:3101"
+
+    let rejected = [
+        "https://127.0.0.1:3101",
+        "http://127.0.0.2:3101",
+        "http://example.com:3101",
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://user@127.0.0.1:3101",
+        "http://127.0.0.1:3101/path",
+        "http://127.0.0.1:3101?query=1",
+        "http://127.0.0.1:abc",
+        "127.0.0.1:3101",
+    ]
+    for candidate in rejected {
+        let failed = try {
+            let _ = anvil.release.parse_loopback_origin(candidate)?
+            false
+        } catch {
+            anvil.release.OriginError { .. } => true
+        }
+        assert failed
+    }
+
+    let ready = anvil.release.parse_ready_line("BLOOD_ANVIL_SERVER_READY launch-token-1 0.1.0")
+    match ready {
+        .Some(line) => {
+            assert line.token == "launch-token-1"
+            assert line.version == "0.1.0"
+        }
+        .None => assert false
+    }
+    assert anvil.release.parse_ready_line("ANVIL_SERVER_READY launch-token-1 0.1.0") is .None
+    assert anvil.release.parse_ready_line("BLOOD_ANVIL_SERVER_READY token") is .None
+    assert anvil.release.parse_ready_line("BLOOD_ANVIL_SERVER_READY token 0.1.0 extra") is .None
+    assert anvil.release.parse_ready_line("prefix BLOOD_ANVIL_SERVER_READY token 0.1.0") is .None
+
+    let body = anvil.release.health_body_for("0.1.0")
+    assert body == "{\"ok\":true,\"version\":\"0.1.0\"}"
+    assert (anvil.release.parse_health_body(body) ?? "") == "0.1.0"
+    assert anvil.release.parse_health_body("{\"ok\":true,\"version\":\"0.1.0\",\"extra\":1}") is .None
+    assert anvil.release.parse_health_body("{\"ok\":truegarbage,\"version\":\"0.1.0\"}") is .None
+    assert anvil.release.parse_health_body("<html>not json</html>") is .None
+    assert anvil.release.parse_health_body("{\"ok\":false,\"version\":\"0.1.0\"}") is .None
+    assert anvil.release.parse_health_body("{\"ok\":true,\"version\":\"0.1.0\"} ") is .None
+    assert anvil.release.parse_health_body("{\"ok\":true,\"version\":\"0.1/0\"}") is .None
+    assert anvil.release.parse_health_body("{\"ok\":true,\"version\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}") is .None
+    assert anvil.release.eq_ascii_ci("Content-Type", "content-type")
+    assert anvil.release.eq_ascii_ci("APPLICATION/JSON", "application/json")
+    assert !anvil.release.eq_ascii_ci("content-length", "content-type")
+}
+
+test "release scenario, web-parity and phase-evidence fixtures are complete" {
+    provide { std.sys.Host } {
+        check_tsv(
+            "fixtures/release/scenarios.tsv",
+            ["id", "owning_task", "evidence_kind", "target", "expected_outcome"],
+            20,
+        )?
+        let scenarios = std.sys.Fs.read_text("fixtures/release/scenarios.tsv")?
+        for required in [
+            "exact_artifact_checksums",
+            "clean_install",
+            "clean_host_no_global_bun_or_rust",
+            "upgrade",
+            "rollback",
+            "uninstall",
+            "preserved_data",
+            "existing_anvil_untouched",
+            "offline_start",
+            "reconnect",
+            "external_server_survives",
+            "managed_port_conflict_preserves_unrelated_listener",
+            "no_orphan_owned_server",
+            "memory",
+            "files",
+            "long_turn",
+            "approval",
+            "comparison_adopt",
+            "export",
+            "web_parity_math",
+            "web_parity_charts",
+            "web_parity_html",
+            "manual_gaps",
+        ] {
+            assert scenarios.contains(required)
+        }
+
+        check_tsv(
+            "fixtures/release/web_parity.tsv",
+            ["area", "phase", "web_feature", "evidence", "explicit_outcome"],
+            20,
+        )?
+        let parity = std.sys.Fs.read_text("fixtures/release/web_parity.tsv")?
+        for required in [
+            "protocol_transport",
+            "shell_sidebar",
+            "streaming_chat",
+            "markdown_math",
+            "citations_sources",
+            "work_timeline",
+            "answer_actions",
+            "history_branching",
+            "thread_management",
+            "projects",
+            "memory_modes",
+            "memory_inspector_profile_facts_feedback",
+            "attachments",
+            "chart_data_table",
+            "native_bar_line_charts",
+            "area_pie_fallbacks",
+            "svg_preview_export",
+            "html_handoff",
+            "mcp_status_settings",
+            "copilot_device_flow",
+            "provider_quota",
+            "comparison_adoption",
+            "shortcuts_preferences_accessibility",
+        ] {
+            assert parity.contains(required)
+        }
+        assert parity.contains("Explicit chart outcomes")
+        assert parity.contains("inert selectable source")
+
+        check_tsv(
+            "fixtures/release/phase_evidence.tsv",
+            ["phase", "status", "tasks", "primary_evidence", "gaps"],
+            12,
+        )?
+        let phases = std.sys.Fs.read_text("fixtures/release/phase_evidence.tsv")?
+        for phase in ["00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "10", "11"] {
+            assert phases.contains("${phase}\t")
+        }
+        assert phases.contains("pending_pre_review")
+    }
+}
+
+test "manifest verification accepts exact inventory and rejects modification, omission and unsafe paths" {
+    provide { std.sys.Host } {
+        let root = create_run_root("manifest verify")?
+        write_text_parent("${root}/a.txt", "hello")?
+        write_text_parent("${root}/server/b.bin", "world")?
+        let sha_a = anvil.release.sha256_text("hello")
+        let sha_b = anvil.release.sha256_text("world")
+        let manifest = "{\"schema\":1,\"app\":\"blood-anvil\",\"version\":\"0.1.0\",\"files\":[{\"path\":\"a.txt\",\"bytes\":5,\"sha256\":\"${sha_a}\"},{\"path\":\"server/b.bin\",\"bytes\":5,\"sha256\":\"${sha_b}\"}]}\n"
+        write_text_parent("${root}/manifest.json", manifest)?
+
+        let summary = anvil.release.verify_manifest(root)?
+        assert summary.app == "blood-anvil"
+        assert summary.version == "0.1.0"
+        assert summary.file_count == 2
+
+        write_text_parent("${root}/a.txt", "hellx")?
+        let modified = try {
+            let _ = anvil.release.verify_manifest(root)?
+            false
+        } catch {
+            anvil.release.VerifyError { message } => {
+                assert message.contains("sha256 mismatch for a.txt")
+                true
+            }
+        }
+        assert modified
+
+        write_text_parent("${root}/a.txt", "hello")?
+        write_text_parent("${root}/extra.txt", "extra")?
+        let unlisted = try {
+            let _ = anvil.release.verify_manifest(root)?
+            false
+        } catch {
+            anvil.release.VerifyError { message } => {
+                assert message.contains("not listed in manifest")
+                true
+            }
+        }
+        assert unlisted
+        std.sys.Fs.remove_tree("${root}/extra.txt")?
+
+        let unsafe = "{\"schema\":1,\"app\":\"blood-anvil\",\"version\":\"0.1.0\",\"files\":[{\"path\":\"../escape.txt\",\"bytes\":5,\"sha256\":\"${sha_a}\"}]}\n"
+        write_text_parent("${root}/manifest.json", unsafe)?
+        let rejected = try {
+            let _ = anvil.release.verify_manifest(root)?
+            false
+        } catch {
+            anvil.release.VerifyError { message } => {
+                assert message.contains("unsafe or forbidden")
+                true
+            }
+        }
+        assert rejected
+
+        let forbidden = "{\"schema\":1,\"app\":\"blood-anvil\",\"version\":\"0.1.0\",\"files\":[{\"path\":\"node_modules/x.js\",\"bytes\":5,\"sha256\":\"${sha_a}\"}]}\n"
+        write_text_parent("${root}/manifest.json", forbidden)?
+        let rejected_node_modules = try {
+            let _ = anvil.release.verify_manifest(root)?
+            false
+        } catch {
+            anvil.release.VerifyError { .. } => true
+        }
+        assert rejected_node_modules
+
+        let wrong_app = "{\"schema\":1,\"app\":\"anvil-desktop\",\"version\":\"0.1.0\",\"files\":[{\"path\":\"a.txt\",\"bytes\":5,\"sha256\":\"${sha_a}\"}]}\n"
+        write_text_parent("${root}/manifest.json", wrong_app)?
+        let rejected_app = try {
+            let _ = anvil.release.verify_manifest(root)?
+            false
+        } catch {
+            anvil.release.VerifyError { message } => {
+                assert message.contains("app identity mismatch")
+                true
+            }
+        }
+        assert rejected_app
+    }
+}

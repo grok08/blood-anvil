@@ -1,0 +1,113 @@
+namespace anvil.release
+
+// Blood Anvil release identity. Every user-visible name, install marker, data
+// root, port, readiness prefix and installer GUID is deliberately distinct
+// from the existing Anvil Desktop installation. Nothing in this lane may read,
+// write, own, terminate or adopt existing Anvil data, processes or servers.
+
+pub const PRODUCT_NAME: str = "Blood Anvil"
+pub const APP_ID: str = "blood-anvil"
+pub const APP_DATA_ID: str = "com.bloodanvil.desktop"
+pub const PACKAGE_NAME: str = "anvil-blood"
+pub const VERSION: str = "0.1.0"
+pub const EXECUTABLE_NAME: str = "blood-anvil.exe"
+pub const UNINSTALLER_NAME: str = "Uninstall.exe"
+pub const INSTALLER_NAME: str = "Blood-Anvil-Setup-0.1.0.exe"
+pub const PAYLOAD_NAME: str = "Blood-Anvil-Payload-0.1.0.zip"
+pub const INSTALLER_PREFIX: str = "Blood-Anvil-Setup"
+pub const PAYLOAD_PREFIX: str = "Blood-Anvil-Payload"
+pub const SHORTCUT_NAME: str = "Blood Anvil"
+pub const UNINSTALL_SHORTCUT_NAME: str = "Uninstall Blood Anvil"
+pub const START_MENU_FOLDER: str = "Blood Anvil"
+
+pub const INSTALL_MARKER_FILE: str = ".blood-anvil-install"
+pub const MANIFEST_FILE: str = "manifest.json"
+pub const BACKUP_SUFFIX: str = ".blood-anvil-backup"
+pub const PAYLOAD_MAGIC: str = "BLOODPKG"
+pub const INSTALLER_PROGRAMS_ENV: str = "BLOOD_ANVIL_INSTALLER_PROGRAMS_DIR"
+pub const INSTALLER_DESKTOP_ENV: str = "BLOOD_ANVIL_INSTALLER_DESKTOP_DIR"
+pub const DATA_ROOT_ENV: str = "BLOOD_ANVIL_DATA_DIR"
+pub const MANAGED_PORT_ENV: str = "BLOOD_ANVIL_MANAGED_PORT"
+
+// Stable identity GUIDs for Windows shell/installer integration. The local
+// installer does not write the registry, but these identifiers reserve a
+// separate product identity from Anvil Desktop in any future registration.
+pub const PRODUCT_GUID: str = "{6b1f4e2a-9d3c-4a57-8e21-c0b5a7d9f314}"
+pub const INSTALLER_GUID: str = "{c7a4e1d8-2f6b-4c93-a015-7d9e3b4f6c82}"
+pub const UNINSTALL_GUID: str = "{a4d2c7e9-5b18-4f63-b0e8-1c9d3a6f7b20}"
+
+pub const MANAGED_SERVER_DIR: str = "server"
+pub const MANAGED_RUNTIME_REL: str = "server/runtime/bun.exe"
+pub const MANAGED_LAUNCHER_REL: str = "server/app/launcher.js"
+pub const MANAGED_SERVER_ENTRY_REL: str = "server/app/index.js"
+pub const MANAGED_WEB_ENTRY_REL: str = "server/web/index.html"
+pub const MANAGED_DB_NAME: str = "blood-anvil.db"
+pub const MANAGED_UPLOADS_NAME: str = "uploads"
+
+pub const MANAGED_TOKEN_ENV: str = "BLOOD_ANVIL_SERVER_TOKEN"
+pub const SERVER_READY_PREFIX: str = "BLOOD_ANVIL_SERVER_READY"
+pub const SERVER_SHUTDOWN_LINE: str = "shutdown\n"
+pub const MANAGED_HOST: str = "127.0.0.1"
+pub const MANAGED_PORT: u16 = 3101
+pub const MANAGED_ORIGIN: str = "http://127.0.0.1:3101"
+
+pub const EXPECTED_SERVER_VERSION: str = "0.1.0"
+pub const STARTUP_TIMEOUT_MS: u64 = 15_000
+pub const HEALTH_TIMEOUT_MS: u64 = 750
+pub const SHUTDOWN_TIMEOUT_MS: u64 = 5_000
+pub const INSTANCE_LOCK_NAME: str = "Local\\BloodAnvil.Desktop.Instance"
+
+// Existing Anvil Desktop identifiers that must never be reused or touched.
+pub const EXISTING_ANVIL_APP_ID: str = "com.anvil.desktop"
+pub const EXISTING_ANVIL_EXE: str = "anvil-desktop.exe"
+pub const EXISTING_ANVIL_MARKER: str = ".anvil-install"
+pub const EXISTING_ANVIL_MAGIC: str = "ANVILPKG"
+pub const EXISTING_ANVIL_PORT: u16 = 3001
+pub const EXISTING_ANVIL_ROOT_NAME: str = "Anvil Desktop"
+pub const EXISTING_ANVIL_READY_PREFIX: str = "ANVIL_SERVER_READY"
+
+pub fn identity_is_distinct() -> bool {
+    APP_ID != EXISTING_ANVIL_APP_ID
+        && EXECUTABLE_NAME != EXISTING_ANVIL_EXE
+        && INSTALL_MARKER_FILE != EXISTING_ANVIL_MARKER
+        && PAYLOAD_MAGIC != EXISTING_ANVIL_MAGIC
+        && MANAGED_PORT != EXISTING_ANVIL_PORT
+        && SERVER_READY_PREFIX != EXISTING_ANVIL_READY_PREFIX
+        && PRODUCT_NAME != EXISTING_ANVIL_ROOT_NAME
+        && APP_DATA_ID != EXISTING_ANVIL_APP_ID
+}
+
+pub fn installer_file_name(version: str) -> str {
+    "${INSTALLER_PREFIX}-${version}.exe"
+}
+
+pub fn payload_file_name(version: str) -> str {
+    "${PAYLOAD_PREFIX}-${version}.zip"
+}
+
+pub fn millis_to_nanos(ms: u64) -> u64 {
+    ms * 1_000_000
+}
+
+pub fn is_guid_like(value: str) -> bool {
+    if value.len() != 38 || !value.starts_with("{") || !value.ends_with("}") {
+        return false
+    }
+    let index: u64 = 0
+    for c in value.chars() {
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        let dash_positions = index == 9 || index == 14 || index == 19 || index == 24
+        let valid = if index == 0 || index == 37 {
+            true
+        } else if dash_positions {
+            c == '-'
+        } else {
+            hex
+        }
+        if !valid {
+            return false
+        }
+        index += 1
+    }
+    true
+}

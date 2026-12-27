@@ -71,9 +71,9 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 10.04 | preferences | review | 26 isolated passes across lane, integrated replay pending |
 | 11.01 | quality | review | 19 harness tests across lane, live evidence pending |
 | 11.02 | quality | review | 19 harness tests across lane, live evidence pending |
-| 11.03 | release | pending | — |
-| 11.04 | release | pending | — |
-| 11.05 | release | pending | — |
+| 11.03 | release | review | provisional packaging tests, integrated qualification pending |
+| 11.04 | release | review | provisional packaging tests, integrated qualification pending |
+| 11.05 | release | review | provisional packaging tests, integrated qualification pending |
 
 ## Takeover at a518749
 
@@ -106,7 +106,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Under review | source submitted | 26 isolated passes | pending | host focus and persistence |
 | 16 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A904ea0f4-333e-4cec-8232-1d7385463968 | compare | Awaiting build | source submitted | pending | pending | compiler queue |
 | 17 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2d0c281d-1fc1-48d0-abdc-137770365048 | quality | Under review | harness submitted | 19 isolated passes | pending | live measurements |
-| 18 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A85747a57-6b47-4e1e-a5df-e6a17d8a4e5c | release | Repairing | partial | check exit 1 | pending | diagnostics requested |
+| 18 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A85747a57-6b47-4e1e-a5df-e6a17d8a4e5c | release | Under review | provisional package | 21 substantive tests + 1 gated | pending | integrated GUI and clean environment |
 
 ## Integration checkpoint 2 in progress
 
@@ -262,3 +262,11 @@ Snapshot 0afa4019974d47e5a9f0777ee4d40240 passed 41/41. Source, tests,
 fixtures and contract hashes matched. The bounded worker accounting still
 requires actual transport threads and host wake integration. Chat check
 477b8ee6 passed after the 32-test replay.
+
+### Release tooling checkpoint
+
+Snapshot fb2ede8a8feb4266912743a4488ad5ce matched source, tests, contracts
+and fixtures. Runner counted 22 passes. The worker reports 15 default and
+6 opt-in checks ran, with one GUI case returning early. Provisional installer
+SHA-256 81a35d6bef19aca0dd82d433006c039830f5c27fa17b5891145ac182842c0477
+matches the manifest. Rebuild and requalify against the integrated binary.

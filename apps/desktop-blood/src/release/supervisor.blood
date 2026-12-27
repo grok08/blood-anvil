@@ -1,0 +1,742 @@
+namespace anvil.release
+
+// Optional owned loopback backend lifecycle. An explicit external target is
+// never attached as owned here: only a packaged backend discovered by the
+// release lane is spawned, validated and terminated. Every blocking step is
+// bounded by a deadline; callers run start/request_start/shutdown on a worker
+// thread so UI frames never block on child startup or health probes.
+
+@derive(Copy, Eq)
+pub enum ServerOwnership {
+    Attached
+    Spawned
+}
+
+@derive(Copy, Eq)
+pub enum ServerStatusKind {
+    Disabled
+    Starting
+    Ready
+    Failed
+    Crashed
+    Stopped
+}
+
+pub struct ServerStatus {
+    pub kind: ServerStatusKind
+    pub generation: u64
+    pub origin: str
+    pub pid: u32
+    pub ownership: ServerOwnership
+    pub reused: bool
+    pub message: str
+}
+
+pub enum ServerEvent {
+    Ready { generation: u64, origin: str, pid: u32, ownership: ServerOwnership, reused: bool }
+    Failed { generation: u64, error: ManagedError }
+    Exited { generation: u64, message: str }
+}
+
+pub fn event_generation(event: ServerEvent) -> u64 {
+    match event {
+        .Ready { generation, .. } => generation
+        .Failed { generation, .. } => generation
+        .Exited { generation, .. } => generation
+    }
+}
+
+pub fn is_current_event(current_generation: u64, event: ServerEvent) -> bool {
+    event_generation(event) == current_generation
+}
+
+pub struct ServerConfig {
+    pub package: ServerPackage
+    pub origin: str
+    pub host: str
+    pub port: u16
+    pub data_dir: str
+    pub db_path: str
+    pub uploads_dir: str
+    pub startup_timeout_ns: u64
+    pub health_timeout_ns: u64
+    pub shutdown_timeout_ns: u64
+    pub expected_version: str
+    pub extra_env: Vec<(str, str)>
+    pub clear_env: bool
+}
+
+pub fn ServerConfig.for_app_data(package: ServerPackage, origin: str, app_data_dir: str) -> ServerConfig fails { ManagedError } {
+    let parsed = parse_loopback_origin(origin) catch {
+        OriginError { message } => fail ManagedError { kind: .Configuration, message: "${message}" }
+    }
+    let data_dir = join_install(app_data_dir, "server")
+    let db_path = join_install(data_dir, MANAGED_DB_NAME)
+    let uploads_dir = join_install(data_dir, MANAGED_UPLOADS_NAME)
+    ServerConfig {
+        package: package.clone()
+        origin: "${parsed.normalized}"
+        host: "${parsed.host}"
+        port: parsed.port
+        data_dir: data_dir
+        db_path: db_path
+        uploads_dir: uploads_dir
+        startup_timeout_ns: millis_to_nanos(STARTUP_TIMEOUT_MS)
+        health_timeout_ns: millis_to_nanos(HEALTH_TIMEOUT_MS)
+        shutdown_timeout_ns: millis_to_nanos(SHUTDOWN_TIMEOUT_MS)
+        expected_version: EXPECTED_SERVER_VERSION
+        extra_env: []
+        clear_env: false
+    }
+}
+
+struct OwnedChild {
+    child: std.sys.IoChild
+    generation: u64
+    token: str
+    pid: u32
+    ready: bool
+}
+
+pub struct Supervisor {
+    priv config: ServerConfig
+    priv child: Option<OwnedChild>
+    priv status: ServerStatus
+    priv events: Vec<ServerEvent>
+    priv next_generation: u64
+    priv stdout_buf: std.bytes.Bytes
+    priv stderr_buf: std.bytes.Bytes
+    priv started: bool
+}
+
+fn initial_status() -> ServerStatus {
+    ServerStatus {
+        kind: .Disabled
+        generation: 0
+        origin: ""
+        pid: 0
+        ownership: .Spawned
+        reused: false
+        message: ""
+    }
+}
+
+pub fn new_supervisor(config: ServerConfig) -> Supervisor {
+    Supervisor {
+        config: config.clone()
+        child: .None
+        status: initial_status()
+        events: []
+        next_generation: 0
+        stdout_buf: std.bytes.Bytes.new()
+        stderr_buf: std.bytes.Bytes.new()
+        started: false
+    }
+}
+
+pub fn status(s: Supervisor) -> ServerStatus {
+    ServerStatus {
+        kind: s.status.kind
+        generation: s.status.generation
+        origin: "${s.status.origin}"
+        pid: s.status.pid
+        ownership: s.status.ownership
+        reused: s.status.reused
+        message: "${s.status.message}"
+    }
+}
+
+pub fn status_kind(s: Supervisor) -> ServerStatusKind {
+    s.status.kind
+}
+
+pub fn status_generation(s: Supervisor) -> u64 {
+    s.status.generation
+}
+
+pub fn drain_events(mut s: Supervisor) -> Vec<ServerEvent> {
+    std.mem.replace(mut s.events, Vec.new())
+}
+
+fn emit_ready(mut s: Supervisor, generation: u64, pid: u32, reused: bool) {
+    s.status = ServerStatus {
+        kind: .Ready
+        generation: generation
+        origin: "${s.config.origin}"
+        pid: pid
+        ownership: .Spawned
+        reused: reused
+        message: ""
+    }
+    s.events.push(ServerEvent.Ready {
+        generation: generation
+        origin: "${s.config.origin}"
+        pid: pid
+        ownership: .Spawned
+        reused: reused
+    })
+}
+
+fn record_failure(mut s: Supervisor, error: ManagedError) {
+    let generation = s.next_generation
+    let message = "${error.message}"
+    s.status = ServerStatus {
+        kind: .Failed
+        generation: generation
+        origin: "${s.config.origin}"
+        pid: 0
+        ownership: .Spawned
+        reused: false
+        message: message
+    }
+    s.events.push(ServerEvent.Failed {
+        generation: generation
+        error: ManagedError { kind: error.kind, message: "${error.message}" }
+    })
+}
+
+fn put_child(mut s: Supervisor, move owned: OwnedChild) needs { std.sys.Process } {
+    let previous: Option<OwnedChild> = std.mem.replace(mut s.child, .Some(owned))
+    match move previous {
+        .Some(prev) => abort_owned(move prev)
+        .None => {}
+    }
+}
+
+fn exit_label(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit code ${code}"
+        .Signal { number } => "signal ${number}"
+        .Unknown => "unknown status"
+    }
+}
+
+fn abort_owned(move owned: OwnedChild) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move owned.child)
+}
+
+fn terminate_owned(move owned: OwnedChild, graceful: bool, shutdown_ns: u64) needs { std.sys.Process } {
+    if graceful {
+        let _ignored = try {
+            std.sys.IoChild.write_all(mut owned.child, SERVER_SHUTDOWN_LINE)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+    }
+    std.sys.IoChild.close_stdin(mut owned.child)
+    if graceful {
+        let outcome: Option<std.sys.Exit> = try {
+            std.sys.IoChild.wait_within(mut owned.child, shutdown_ns)?
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let _ = outcome
+    }
+    std.sys.IoChild.abort(move owned.child)
+}
+
+fn fail_start(mut s: Supervisor, error: ManagedError) needs { std.sys.Process } {
+    let existing: Option<OwnedChild> = std.mem.replace(mut s.child, .None)
+    match move existing {
+        .Some(owned) => abort_owned(move owned)
+        .None => {}
+    }
+    record_failure(mut s, error)
+}
+
+fn is_override_key(key: str) -> bool {
+    key == "ANVIL_HOST"
+        || key == "ANVIL_PORT"
+        || key == "ANVIL_DB_PATH"
+        || key == "ANVIL_UPLOADS_DIR"
+        || key == "ANVIL_WEB_DIST"
+        || key == MANAGED_TOKEN_ENV
+}
+
+fn push_env_entry(mut entries: std.Vec<str>, key: str, value: str) {
+    entries.push("${key}=${value}")
+}
+
+fn build_command(config: ServerConfig, token: str) -> std.sys.Command needs { std.sys.Env } fails { ManagedError } {
+    let entries = Vec.new()
+    let extra_keys = Vec.new()
+    for pair in config.extra_env {
+        let extra_key = pair.0
+        extra_keys.push("${extra_key}")
+    }
+    if !config.clear_env {
+        let inherited = std.sys.Env.vars()
+        for pair in inherited {
+            let key = pair.0
+            let value = pair.1
+            if is_override_key(key) {
+                continue
+            }
+            let is_extra = false
+            for extra_key in extra_keys {
+                if extra_key == key {
+                    is_extra = true
+                }
+            }
+            if is_extra {
+                continue
+            }
+            push_env_entry(mut entries, key, value)
+        }
+    }
+    let port_text = "${config.port}"
+    push_env_entry(mut entries, "ANVIL_HOST", config.host)
+    push_env_entry(mut entries, "ANVIL_PORT", port_text)
+    push_env_entry(mut entries, "ANVIL_DB_PATH", config.db_path)
+    push_env_entry(mut entries, "ANVIL_UPLOADS_DIR", config.uploads_dir)
+    push_env_entry(mut entries, "ANVIL_WEB_DIST", config.package.web_dist)
+    push_env_entry(mut entries, MANAGED_TOKEN_ENV, token)
+    for pair in config.extra_env {
+        let key = pair.0
+        let value = pair.1
+        push_env_entry(mut entries, key, value)
+    }
+    let cmd = std.sys.command(config.package.program)
+    for arg in config.package.args {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.in_dir(mut cmd, config.package.root)
+    cmd.env = .Some(entries)
+    cmd
+}
+
+fn spawn_child(config: ServerConfig, token: str, generation: u64) -> OwnedChild needs { std.sys.Process, std.sys.Env } fails { ManagedError } {
+    let cmd = build_command(config, token)?
+    let spawned: Result<std.sys.IoChild, ManagedError> = try {
+        .Ok(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .Err(managed_error(.Spawn, "could not start the packaged local server"))
+    }
+    let child = match move spawned {
+        .Ok(value) => value
+        .Err(error) => fail error
+    }
+    let pid = std.sys.IoChild.pid(child)
+    OwnedChild { child: child, generation: generation, token: "${token}", pid: pid, ready: false }
+}
+
+fn preflight_port(config: ServerConfig) -> () needs { std.sys.Net, std.sys.Clock } fails { ManagedError } {
+    let parsed = parse_loopback_origin(config.origin) catch {
+        OriginError { message } => fail ManagedError { kind: .Configuration, message: "${message}" }
+    }
+    let bound = try std.sys.Net.listen(origin_socket(parsed), std.sys.ListenOptions {})
+    match move bound {
+        .Ok(listener) => std.sys.Net.close_quiet(move listener)
+        .Err(_err) => {
+            match probe_health(config.origin, config.health_timeout_ns) {
+                .Healthy { version } => {
+                    if version == config.expected_version {
+                        fail ManagedError {
+                            kind: .PortConflict
+                            message: "the local server port is already in use by another service; close it before retrying"
+                        }
+                    }
+                    fail ManagedError {
+                        kind: .WrongService
+                        message: "the local server port is occupied by a service that did not verify as Blood Anvil"
+                    }
+                }
+                .WrongService => fail ManagedError {
+                    kind: .WrongService
+                    message: "the local server port is occupied by a service that did not verify as Blood Anvil"
+                }
+                .NotListening => fail ManagedError {
+                    kind: .Configuration
+                    message: "could not prepare the local server port"
+                }
+                .Timeout => fail ManagedError {
+                    kind: .WrongService
+                    message: "the local server port is occupied by a service that did not verify as Blood Anvil"
+                }
+                .Io => fail ManagedError {
+                    kind: .WrongService
+                    message: "the local server port is occupied by a service that did not verify as Blood Anvil"
+                }
+                .Protocol => fail ManagedError {
+                    kind: .Configuration
+                    message: "local server loopback address could not be resolved"
+                }
+            }
+        }
+    }
+}
+
+fn prepare_directories(config: ServerConfig) -> () needs { std.sys.Fs } fails { ManagedError } {
+    let failed = try {
+        std.sys.Fs.make_dir_all(config.data_dir)?
+        std.sys.Fs.make_dir_all(config.uploads_dir)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    if failed {
+        fail ManagedError {
+            kind: .DataDirectory
+            message: "could not create the local server data directory"
+        }
+    }
+}
+
+fn read_stdout_step(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes, timeout_ns: u64) -> Option<u64> {
+    let result: Option<u64> = try {
+        .Some(std.sys.IoChild.read_stdout_within(mut child, mut buf, timeout_ns)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut || kind is .WouldBlock {
+                .Some(0)
+            } else {
+                .None
+            }
+        }
+    }
+    result
+}
+
+fn drain_stderr_once(mut child: std.sys.IoChild, mut buf: std.bytes.Bytes) {
+    let _ignored: Option<u64> = try {
+        .Some(std.sys.IoChild.read_stderr_within(mut child, mut buf, 0)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn attempt_start(mut s: Supervisor) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env } {
+    let existing: Option<OwnedChild> = std.mem.replace(mut s.child, .None)
+    match move existing {
+        .Some(old) => {
+            let waited: Result<Option<std.sys.Exit>, ()> = try {
+                .Ok(std.sys.IoChild.try_wait(mut old.child)?)
+            } catch {
+                std.sys.IoError { .. } => .Err(())
+            }
+            match waited {
+                .Ok(exit_state) => {
+                    match exit_state {
+                        .Some(exit) => {
+                            let generation = old.generation
+                            let message = "local server exited before retry (${exit_label(exit)})"
+                            abort_owned(move old)
+                            s.events.push(ServerEvent.Exited { generation: generation, message: message })
+                        }
+                        .None => {
+                            if probe_health_is_expected(s.config.origin, s.config.health_timeout_ns, s.config.expected_version) {
+                                let generation = old.generation
+                                let pid = old.pid
+                                put_child(mut s, move old)
+                                emit_ready(mut s, generation, pid, true)
+                                return
+                            }
+                            abort_owned(move old)
+                        }
+                    }
+                }
+                .Err(_) => {
+                    abort_owned(move old)
+                    fail_start(mut s, managed_error(.Internal, "could not inspect the local server process"))
+                    return
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let preflight: Option<ManagedError> = try {
+        preflight_port(s.config)?
+        .None
+    } catch {
+        ManagedError { kind, message } => .Some(ManagedError { kind: kind, message: "${message}" })
+    }
+    if preflight is .Some(_) {
+        match preflight {
+            .Some(err) => fail_start(mut s, err)
+            .None => {}
+        }
+        return
+    }
+
+    let dirs: Option<ManagedError> = try {
+        prepare_directories(s.config)?
+        .None
+    } catch {
+        ManagedError { kind, message } => .Some(ManagedError { kind: kind, message: "${message}" })
+    }
+    if dirs is .Some(_) {
+        match dirs {
+            .Some(err) => fail_start(mut s, err)
+            .None => {}
+        }
+        return
+    }
+
+    s.next_generation += 1
+    let generation = s.next_generation
+    s.status = ServerStatus {
+        kind: .Starting
+        generation: generation
+        origin: "${s.config.origin}"
+        pid: 0
+        ownership: .Spawned
+        reused: false
+        message: ""
+    }
+    let token = "${std.sys.Process.pid()}-${generation}-${std.sys.Clock.now()}"
+    let spawned: Result<OwnedChild, ManagedError> = try {
+        .Ok(spawn_child(s.config, token, generation)?)
+    } catch {
+        ManagedError { kind, message } => .Err(ManagedError { kind: kind, message: "${message}" })
+    }
+    let owned = match move spawned {
+        .Ok(value) => value
+        .Err(err) => {
+            record_failure(mut s, err)
+            return
+        }
+    }
+    s.stdout_buf.clear()
+    s.stderr_buf.clear()
+    let deadline = std.sys.Clock.now() + s.config.startup_timeout_ns
+    let failure: Option<ManagedError> = .None
+    let ready_now = false
+    let ready_claimed = false
+    loop {
+        let exited: Option<std.sys.Exit> = try {
+            std.sys.IoChild.try_wait(mut owned.child)?
+        } catch {
+            std.sys.IoError { .. } => {
+                failure = .Some(managed_error(.Internal, "could not inspect the local server process"))
+                break
+            }
+        }
+        match exited {
+            .Some(exit) => {
+                let kind = if ready_claimed { ManagedErrorKind.Crashed } else { ManagedErrorKind.Spawn }
+                failure = .Some(managed_error(kind, "local server exited during startup (${exit_label(exit)})"))
+                break
+            }
+            .None => {}
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            if ready_claimed {
+                failure = .Some(managed_error(.StartupTimeout, "local server did not pass the bounded health check before the startup timeout"))
+            } else {
+                failure = .Some(managed_error(.StartupTimeout, "local server did not report readiness before the startup timeout"))
+            }
+            break
+        }
+        let remaining = deadline - now
+        let wait_ns = if remaining < 25_000_000 { remaining } else { 25_000_000 }
+        drain_stderr_once(mut owned.child, mut s.stderr_buf)
+        if s.stderr_buf.len() > 65536 {
+            s.stderr_buf.clear()
+        }
+        let received = read_stdout_step(mut owned.child, mut s.stdout_buf, wait_ns)
+        let got = match received {
+            .Some(count) => count
+            .None => {
+                failure = .Some(managed_error(.Health, "local server output could not be read"))
+                break
+            }
+        }
+        if got == 0 {
+            continue
+        }
+        let text = s.stdout_buf.to_str() catch {
+            std.Malformed { .. } => {
+                s.stdout_buf.clear()
+                continue
+            }
+        }
+        let pieces = text.split("\n")
+        if pieces.len() <= 1 {
+            continue
+        }
+        let complete = pieces.len() - 1
+        let claimed = false
+        for index in 0..complete {
+            let line = pieces[index]
+            let parsed = parse_ready_line(line)
+            match parsed {
+                .Some(ready) => {
+                    if ready.token != owned.token {
+                        failure = .Some(managed_error(.Identity, "local server readiness token did not match this launch"))
+                        claimed = true
+                        break
+                    }
+                    if ready.version != s.config.expected_version {
+                        failure = .Some(managed_error(.Identity, "local server readiness version did not match the expected version"))
+                        claimed = true
+                        break
+                    }
+                    let probe_now = std.sys.Clock.now()
+                    if probe_now >= deadline {
+                        failure = .Some(managed_error(.StartupTimeout, "local server did not pass the bounded health check before the startup timeout"))
+                        claimed = true
+                        break
+                    }
+                    let probe_remaining = deadline - probe_now
+                    let probe_timeout = if s.config.health_timeout_ns < probe_remaining { s.config.health_timeout_ns } else { probe_remaining }
+                    match probe_health(s.config.origin, probe_timeout) {
+                        .Healthy { version } => {
+                            if version == s.config.expected_version {
+                                ready_now = true
+                                claimed = true
+                                break
+                            }
+                            failure = .Some(managed_error(.Health, "local server health check returned a different version"))
+                            claimed = true
+                            break
+                        }
+                        .WrongService => {
+                            failure = .Some(managed_error(.Health, "local server health check did not return the Blood Anvil health contract"))
+                            claimed = true
+                            break
+                        }
+                        .NotListening => {
+                            // The listener may accept only after the launch marker; retry until the deadline.
+                            ready_claimed = true
+                            if std.sys.Clock.now() >= deadline {
+                                failure = .Some(managed_error(.StartupTimeout, "local server did not pass the bounded health check before the startup timeout"))
+                                claimed = true
+                                break
+                            }
+                            continue
+                        }
+                        .Timeout => {
+                            ready_claimed = true
+                            if probe_timeout < s.config.health_timeout_ns || std.sys.Clock.now() >= deadline {
+                                failure = .Some(managed_error(.StartupTimeout, "local server did not pass the bounded health check before the startup timeout"))
+                                claimed = true
+                                break
+                            }
+                            failure = .Some(managed_error(.Health, "local server health check failed with an unexpected response"))
+                            claimed = true
+                            break
+                        }
+                        .Io => {
+                            failure = .Some(managed_error(.Health, "local server health check failed with an unexpected response"))
+                            claimed = true
+                            break
+                        }
+                        .Protocol => {
+                            failure = .Some(managed_error(.Health, "local server health check did not return the Blood Anvil health contract"))
+                            claimed = true
+                            break
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        let remainder: view str = pieces[complete]
+        let remainder_owned = "${remainder}"
+        s.stdout_buf.clear()
+        s.stdout_buf.push_str(remainder_owned)
+        if failure is .Some(_) {
+            break
+        }
+        if ready_now {
+            break
+        }
+    }
+    if failure is .Some(_) {
+        abort_owned(move owned)
+        match failure {
+            .Some(err) => record_failure(mut s, err)
+            .None => {}
+        }
+        return
+    }
+    if !ready_now {
+        abort_owned(move owned)
+        record_failure(mut s, managed_error(.Internal, "local server startup finished without readiness"))
+        return
+    }
+    owned.ready = true
+    let pid = owned.pid
+    put_child(mut s, move owned)
+    emit_ready(mut s, generation, pid, false)
+}
+
+pub fn start(mut s: Supervisor) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env } {
+    if s.started {
+        return
+    }
+    s.started = true
+    attempt_start(mut s)
+}
+
+pub fn request_start(mut s: Supervisor) needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env } {
+    s.started = true
+    attempt_start(mut s)
+}
+
+pub fn poll(mut s: Supervisor) needs { std.sys.Process } {
+    let current: Option<OwnedChild> = std.mem.replace(mut s.child, .None)
+    match move current {
+        .None => {}
+        .Some(owned) => {
+            let waited: Result<Option<std.sys.Exit>, ()> = try {
+                .Ok(std.sys.IoChild.try_wait(mut owned.child)?)
+            } catch {
+                std.sys.IoError { .. } => .Err(())
+            }
+            match waited {
+                .Ok(state) => match state {
+                    .Some(exit) => {
+                        let generation = owned.generation
+                        let message = "local server exited unexpectedly (${exit_label(exit)})"
+                        abort_owned(move owned)
+                        s.status = ServerStatus {
+                            kind: .Crashed
+                            generation: generation
+                            origin: "${s.config.origin}"
+                            pid: 0
+                            ownership: .Spawned
+                            reused: false
+                            message: "${message}"
+                        }
+                        s.events.push(ServerEvent.Exited { generation: generation, message: "${message}" })
+                    }
+                    .None => {
+                        put_child(mut s, move owned)
+                    }
+                }
+                .Err(_) => {
+                    put_child(mut s, move owned)
+                }
+            }
+        }
+    }
+}
+
+pub fn shutdown(mut s: Supervisor) needs { std.sys.Process } {
+    let current: Option<OwnedChild> = std.mem.replace(mut s.child, .None)
+    match move current {
+        .Some(owned) => terminate_owned(move owned, true, s.config.shutdown_timeout_ns)
+        .None => {}
+    }
+    s.status = ServerStatus {
+        kind: .Stopped
+        generation: s.next_generation
+        origin: "${s.config.origin}"
+        pid: 0
+        ownership: .Spawned
+        reused: false
+        message: ""
+    }
+}
+
+pub fn close(move s: Supervisor) needs { std.sys.Process } {
+    let Supervisor { child, config, .. } = move s
+    match move child {
+        .Some(owned) => terminate_owned(move owned, true, config.shutdown_timeout_ns)
+        .None => {}
+    }
+}

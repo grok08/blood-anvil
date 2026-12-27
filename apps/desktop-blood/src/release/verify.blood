@@ -1,0 +1,226 @@
+namespace anvil.release
+
+// Release verification helpers shared by the Blood release tests and any
+// handoff script: SHA-256 hex helpers, a deterministic stage inventory walker
+// and manifest verification against the live package files.
+
+pub struct VerifyError {
+    pub message: str
+}
+
+pub struct ManifestSummary {
+    pub app: str
+    pub version: str
+    pub file_count: u64
+    pub manifest_bytes: u64
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let digits = "0123456789abcdef"
+    let out = ""
+    for index in 0..32 {
+        let byte = digest[index]
+        let high = (byte >> 4).to_u64()
+        let low = (byte & 15).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+pub fn sha256_text(text: str) -> str {
+    sha256_hex(std.bytes.of_str(text).view_of())
+}
+
+pub fn sha256_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    sha256_hex(bytes.view_of())
+}
+
+pub fn is_sha256_hex(value: str) -> bool {
+    if value.len() != 64 {
+        return false
+    }
+    for c in value.chars() {
+        let digit = c >= '0' && c <= '9'
+        let lower = c >= 'a' && c <= 'f'
+        if !digit && !lower {
+            return false
+        }
+    }
+    true
+}
+
+fn walk_files(prefix: str, dir: str, mut out: std.Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let name = entry.name
+        let relative = if prefix.is_empty() { "${name}" } else { "${prefix}/${name}" }
+        let path = std.path.join(dir, name)
+        match entry.kind {
+            .Dir => walk_files(relative, path, mut out)?
+            .File => out.push(relative)
+            _ => {}
+        }
+    }
+}
+
+pub fn list_stage_files(stage_dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Vec.new()
+    walk_files("", stage_dir, mut out)?
+    out.sort()
+    out
+}
+
+pub fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    stat.len
+}
+
+pub fn is_forbidden_payload_path(relative: str) -> bool {
+    if relative.is_empty() || relative.starts_with("/") || relative.starts_with("\\") {
+        return true
+    }
+    if relative.contains("\\") || relative.contains(":") {
+        return true
+    }
+    let parts = relative.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." {
+            return true
+        }
+        if eq_ascii_ci(part, "node_modules")
+            || eq_ascii_ci(part, ".git")
+            || eq_ascii_ci(part, ".github")
+            || eq_ascii_ci(part, ".env")
+            || eq_ascii_ci(part, ".anvil")
+        {
+            return true
+        }
+        if part.len() >= 5 && eq_ascii_ci("${part[..5]}", ".env.") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn verify_manifest(stage_dir: str) -> ManifestSummary needs { std.sys.Fs } fails { VerifyError } {
+    let manifest_path = std.path.join(stage_dir, MANIFEST_FILE)
+    let manifest_bytes: Vec<u8> = try {
+        std.sys.Fs.read(manifest_path)?
+    } catch {
+        std.sys.IoError { .. } => fail VerifyError { message: "manifest.json could not be read" }
+    }
+    let manifest_len = manifest_bytes.len()
+    let parsed: Result<ManifestSummary, VerifyError> = try {
+        let cursor = std.json.Cursor.new(manifest_bytes.view_of())
+        let schema = cursor.field("schema")?.as_u64()?
+        if schema != 1 {
+            fail VerifyError { message: "manifest schema must be 1" }
+        }
+        let app = cursor.field("app")?.as_str()?
+        if app != APP_ID {
+            fail VerifyError { message: "manifest app identity mismatch: ${app}" }
+        }
+        let version = cursor.field("version")?.as_str()?
+        if version != VERSION {
+            fail VerifyError { message: "manifest version mismatch: ${version}" }
+        }
+        let entries = cursor.field("files")?
+        let listed: Vec<str> = Vec.new()
+        let count: u64 = 0
+        loop {
+            let next: Result<Option<std.json.Cursor>, VerifyError> = try {
+                .Ok(entries.next_elem()?)
+            } catch {
+                std.json.Bad { .. } => .Err(VerifyError { message: "manifest files list is invalid" })
+            }
+            let element = match move next {
+                .Ok(value) => value
+                .Err(error) => fail error
+            }
+            let elem = match element {
+                .Some(value) => value
+                .None => break
+            }
+            let relative = elem.field("path")?.as_str()?
+            let bytes = elem.field("bytes")?.as_u64()?
+            let expected_hash = elem.field("sha256")?.as_str()?
+            if is_forbidden_payload_path(relative) {
+                fail VerifyError { message: "manifest contains unsafe or forbidden path: ${relative}" }
+            }
+            if relative == MANIFEST_FILE || relative == INSTALL_MARKER_FILE {
+                fail VerifyError { message: "manifest must not list metadata as payload: ${relative}" }
+            }
+            if !is_sha256_hex(expected_hash) {
+                fail VerifyError { message: "manifest contains invalid sha256 for ${relative}" }
+            }
+            for existing in listed {
+                if existing == relative {
+                    fail VerifyError { message: "manifest lists duplicate path: ${relative}" }
+                }
+            }
+            let full = std.path.join(stage_dir, relative)
+            let actual_stat: Result<std.sys.Stat, VerifyError> = try {
+                .Ok(std.sys.Fs.stat(full)?)
+            } catch {
+                std.sys.IoError { .. } => .Err(VerifyError { message: "manifest file is missing: ${relative}" })
+            }
+            let actual = match move actual_stat {
+                .Ok(value) => value
+                .Err(error) => fail error
+            }
+            if actual.len != bytes {
+                fail VerifyError { message: "size mismatch for ${relative}" }
+            }
+            let actual_hash = try {
+                sha256_file(full)?
+            } catch {
+                std.sys.IoError { .. } => fail VerifyError { message: "could not read ${relative}" }
+            }
+            if actual_hash != expected_hash {
+                fail VerifyError { message: "sha256 mismatch for ${relative}" }
+            }
+            listed.push("${relative}")
+            count += 1
+        }
+        let actual_files = try {
+            list_stage_files(stage_dir)?
+        } catch {
+            std.sys.IoError { .. } => fail VerifyError { message: "could not walk stage directory" }
+        }
+        let payload_actual: u64 = 0
+        for relative in actual_files {
+            if relative == MANIFEST_FILE {
+                continue
+            }
+            let found = false
+            for listed_path in listed {
+                if listed_path == relative {
+                    found = true
+                }
+            }
+            if !found {
+                fail VerifyError { message: "stage contains file not listed in manifest: ${relative}" }
+            }
+            payload_actual += 1
+        }
+        if payload_actual != count || listed.len() != count {
+            fail VerifyError { message: "manifest payload count mismatch" }
+        }
+        .Ok(ManifestSummary {
+            app: "${app}"
+            version: "${version}"
+            file_count: count
+            manifest_bytes: manifest_len
+        })
+    } catch {
+        std.json.Bad { .. } => fail VerifyError { message: "manifest.json is not valid JSON" }
+        VerifyError { message } => fail VerifyError { message: "${message}" }
+    }
+    match parsed {
+        .Ok(summary) => summary
+        .Err(error) => fail error
+    }
+}

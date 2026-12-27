@@ -1,0 +1,24 @@
+area	phase	web_feature	evidence	explicit_outcome
+protocol_transport	01	HTTP REST + SSE protocol and shared fixtures	anvil-client tests; validator; installed managed server health/files/memory	Fixture validation passes; bundled server serves exact health contract and persists threads/uploads
+shell_sidebar	02	Recency grouped rail, selection, retry/offline status	shell tests; startup; installed offline/reconnect GUI check	Installed app opens offline, keeps cached lists and reconnects through explicit settings action
+streaming_chat	03	Streaming send, steer, stop, approvals and recovery	composer; scheduler; turn state; chat tests; installed candidate stream	Long turn streams ordered segments; approval decision sent without duplicate turn
+markdown_math	04	Saved and streaming Markdown with explicit math outcomes	rich lane tests; installed web parity GUI	Installed desktop shows inline/display/fenced math or explicit readable source fallback; never silently drops content
+citations_sources	04	Validated citation links and source drawer	answers lane tests; installed parity answer citation	Citation link and source drawer render from validated source record; external opener remains explicit
+work_timeline	04	Grouped work, attempts, failures and expansion	answers lane tests; installed parity answer header	Work grouping/expansion covered by fixtures and installed answer render
+answer_actions	04	Copy raw answer, retry, branch, fork, compare triggers	answers/compare lane tests; installed actions	Installed saved answer exposes copy, export and compare without mutating the thread
+history_branching	05	DAG active path, sibling switch, revert, fork	history lane tests; installed sidebar	Persisted multi-branch history and revert/fork covered against an isolated server
+thread_management	05	Rename, delete, draft/snapshot cleanup	history lane tests; installed sidebar listing	Thread rows load from server; CRUD covered headlessly
+projects	06	Project CRUD and thread assignment	memory lane tests; installed managed server project API	Bundled server creates and persists project across restart
+memory_modes	06	Full/ReadOnly/Incognito modes	memory lane tests; installed thread memory metadata	Mode selection and private draft guards covered; server returns thread modes
+memory_inspector_profile_facts_feedback	06	Memory inspector, profile/facts/episodes/feedback	memory lane tests; installed managed server memory API	Bundled server updates profile, creates facts and persists snapshot across restart
+attachments	07	Picker/drop staging, send, reload, delete rules	files lane tests; installed managed server upload/download/restart	Bundled server stores exact binary bytes in app data and returns them after restart
+chart_data_table	08	Chart JSON normalization, CSV and typed sorting	artifacts lane tests; installed chart outcomes	Supported/unsupported chart JSON validated and sorted; CSV exact bytes exported headlessly
+native_bar_line_charts	08.03	Explicit bar and line native chart outcomes	artifacts lane tests; installed web parity fixture	Explicit chart outcomes: bar and line artifacts render native series labeled by title plus chart type controls
+area_pie_fallbacks	08.03	Explicit Area and Pie labeled table fallback outcomes	artifacts lane tests; installed web parity fixture	Explicit chart outcomes: Area and Pie requests keep the requested type and render labeled sortable table fallbacks
+svg_preview_export	08.04	Safe static SVG preview and exact export	artifacts lane tests; installed SVG preview	Static SVG renders locally bounded; malformed/active/external SVG falls back to inert source; exact export bytes verified headlessly
+html_handoff	08.05	Explicit HTML inert source and export outcomes	artifacts lane tests; installed web parity fixture	Fixture HTML script is never executed or rendered; installed desktop shows inert selectable source and Export .html; exact bytes verified; real OS dialog manual
+mcp_status_settings	09.01/09.02	MCP list/reload/trust settings	services lane tests	Guarded dialogs and PATCH contracts verified headlessly
+copilot_device_flow	09.03	Copilot device flow and disconnect	services lane tests	Device flow guards, expiry, cancellation and redaction verified headlessly
+provider_quota	09.04	Provider usage/reset statuses	services lane tests	Quota unavailable/available states verified headlessly
+comparison_adoption	10.01/10.02	Model comparison split view and adopt/keep	compare lane tests; installed comparison GUI with fixture server	Installed integrated build runs candidate with approval, restores original branch, then adopts only on explicit action
+shortcuts_preferences_accessibility	10.03/10.04/11.02	Keyboard shortcuts, appearance/server preferences, accessibility	preferences/quality lane tests; installed UIA tree	Headless tests cover shortcuts/preferences; live Windows UIA verified for installed app; live screen-reader speech remains manual

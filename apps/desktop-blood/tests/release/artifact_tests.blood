@@ -1,0 +1,728 @@
+namespace anvil.tests.release
+
+// Opt-in release artifact checks. These tests require a built local package:
+//   ./scripts/blood/run.ps1 test tests/release
+// with BLOOD_RELEASE_OPT_IN=1 and BLOOD_RELEASE_PACKAGE_ROOT pointing at the
+// ignored target/blood-check/release/windows-package directory (or the
+// integrated checkout's default location). BLOOD_RELEASE_GUI_OPT_IN=1 adds the
+// installed-desktop deterministic smoke that requires the integrated host.
+// Without the opt-in variable every test returns after a checked no-op so a
+// clean checkout stays green; reports must not claim opt-in evidence unless it
+// was explicitly enabled and executed.
+
+fn opt_in_enabled() -> bool needs { std.sys.Env } {
+    env_value("BLOOD_RELEASE_OPT_IN") == "1"
+}
+
+fn gui_opt_in_enabled() -> bool needs { std.sys.Env } {
+    env_value("BLOOD_RELEASE_GUI_OPT_IN") == "1"
+}
+
+fn package_root() -> str needs { std.sys.Env } {
+    let override = env_value("BLOOD_RELEASE_PACKAGE_ROOT")
+    if !override.is_empty() {
+        return override
+    }
+    "../../target/blood-check/release/windows-package"
+}
+
+fn repo_root_override() -> str needs { std.sys.Env } {
+    env_value("BLOOD_RELEASE_REPO_ROOT")
+}
+
+fn read_key_values(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let values = Map.new()
+    let text = read_text(path)
+    for line in text.lines() {
+        if line.trim().is_empty() || line.starts_with("#") {
+            continue
+        }
+        let split = line.find("=") catch {
+            NotFound { .. } => continue
+        }
+        let key = line[..split].trim()
+        let value = line[split + 1..].trim()
+        values.insert("${key}", "${value}")
+    }
+    values
+}
+
+fn identity_value(values: Map<str, str>, key: str) -> str {
+    match values.get_view(key) {
+        .Some(value) => "${value}"
+        .None => ""
+    }
+}
+
+fn parse_u64_or_zero(text: str) -> u64 {
+    let parsed = try {
+        std.num.parse_u64(text)?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    parsed
+}
+
+fn extract_json_string(body: str, key: str) -> str {
+    let marker = "\"${key}\":\""
+    let start = body.find(marker) catch {
+        NotFound { .. } => return ""
+    }
+    let value_start = start + marker.len()
+    let rest: view str = body[value_start..]
+    let end = rest.find("\"") catch {
+        NotFound { .. } => return ""
+    }
+    "${rest[..end]}"
+}
+
+fn bytes_to_hex(data: [u8], start: u64, len: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for offset in 0..len {
+        let byte = data[start + offset]
+        let high = (byte >> 4).to_u64()
+        let low = (byte & 15).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+fn read_u64_le(data: [u8], start: u64) -> u64 {
+    let value: u64 = 0
+    for offset in 0..8 {
+        let byte = data[start + offset].to_u64()
+        value = value | (byte << (offset * 8))
+    }
+    value
+}
+
+fn slice_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    for start in 0..(haystack.len() - needle.len() + 1) {
+        let matched = true
+        for index in 0..needle.len() {
+            if haystack[start + index] != needle[index] {
+                matched = false
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+fn installer_args(install_dir: str, log_path: str, no_shell: bool, rollback: bool, uninstall: bool, launch: bool) -> Vec<str> {
+    let args = Vec.new()
+    args.push("/S")
+    if uninstall {
+        args.push("/Uninstall")
+    } else if rollback {
+        args.push("/Rollback")
+    }
+    args.push("/InstallDir=${install_dir}")
+    if no_shell {
+        args.push("/NoShellIntegration")
+    }
+    if rollback {
+        args.push("/NoLaunch")
+    } else if uninstall {
+        args.push("/NoLaunch")
+    } else if launch {
+        args.push("/Launch")
+    } else {
+        args.push("/NoLaunch")
+    }
+    args.push("/LogFile=${log_path}")
+    args
+}
+
+fn run_installer(root: str, args: Vec<str>, env_entries: [str], installer: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    run_process(installer, args, root, env_entries)?
+}
+
+fn wait_path_missing(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        if !path_exists(path) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        sleep_ms(25)
+    }
+    false
+}
+
+fn rename_or_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_text_parent(path, text)?
+}
+
+fn stage_dir() -> str needs { std.sys.Env } {
+    "${package_root()}/stage"
+}
+
+fn installer_path() -> str needs { std.sys.Env } {
+    "${package_root()}/Blood-Anvil-Setup-0.1.0.exe"
+}
+
+fn payload_path() -> str needs { std.sys.Env } {
+    "${package_root()}/Blood-Anvil-Payload-0.1.0.zip"
+}
+
+fn make_packaged_config(port: u16, app_data: str) -> anvil.release.ServerConfig needs { std.sys.Env } fails { anvil.release.ManagedError } {
+    let stage = stage_dir()
+    let args = Vec.new()
+    args.push("${stage}/server/app/launcher.js")
+    let package = anvil.release.ServerPackage.new("${stage}/server", "${stage}/server/runtime/bun.exe", args, "${stage}/server/web")
+    let config = anvil.release.ServerConfig.for_app_data(package, "http://127.0.0.1:${port}", app_data)?
+    config.startup_timeout_ns = 25_000_000_000
+    config.health_timeout_ns = 1_000_000_000
+    config.shutdown_timeout_ns = 8_000_000_000
+    config.clear_env = true
+    config
+}
+
+fn env_entries_to_pairs(entries: Vec<str>) -> Vec<(str, str)> {
+    let pairs = Vec.new()
+    for entry in entries {
+        let split = entry.find("=") catch {
+            NotFound { .. } => continue
+        }
+        let key = entry[..split]
+        let value = entry[split + 1..]
+        pairs.push(("${key}", "${value}"))
+    }
+    pairs
+}
+
+
+fn http_json(port: u16, method: str, path: str, json: str) -> HttpResult needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    http_call_bytes(port, method, path, "application/json", std.bytes.of_str(json).view_of())?
+}
+
+test "opt-in package layout inventory manifest licenses and secret hygiene" {
+    provide { std.sys.Host } {
+        if !opt_in_enabled() {
+            assert true
+            return
+        }
+        let root = package_root()
+        let stage = stage_dir()
+        let installer = installer_path()
+        let payload = payload_path()
+        for path in ["${stage}", "${installer}", "${payload}", "${root}/build-identity.txt", "${root}/SHA256SUMS.txt", "${root}/build-info.json"] {
+            assert path_exists(path)
+        }
+        let identity = read_key_values("${root}/build-identity.txt")
+        assert identity_value(identity, "app") == "blood-anvil"
+        assert identity_value(identity, "version") == "0.1.0"
+        assert identity_value(identity, "build_profile") == "blood-release"
+        assert identity_value(identity, "product_id") == "com.bloodanvil.desktop"
+        assert identity_value(identity, "managed_port") == "3101"
+        assert anvil.release.is_guid_like(identity_value(identity, "product_guid"))
+        assert anvil.release.is_guid_like(identity_value(identity, "installer_guid"))
+        assert anvil.release.is_guid_like(identity_value(identity, "uninstall_guid"))
+        assert identity_value(identity, "product_guid") == anvil.release.PRODUCT_GUID
+        assert identity_value(identity, "installer_guid") == anvil.release.INSTALLER_GUID
+        assert identity_value(identity, "uninstall_guid") == anvil.release.UNINSTALL_GUID
+        assert identity_value(identity, "instance_lock") == anvil.release.INSTANCE_LOCK_NAME
+        let payload_files = parse_u64_or_zero(identity_value(identity, "payload_files"))
+        let installer_bytes = parse_u64_or_zero(identity_value(identity, "installer_bytes"))
+        let payload_bytes = parse_u64_or_zero(identity_value(identity, "payload_bytes"))
+        assert payload_files > 0
+        assert installer_bytes > payload_bytes
+        assert payload_bytes > 0
+        assert anvil.release.is_sha256_hex(identity_value(identity, "installer_sha256"))
+        assert anvil.release.is_sha256_hex(identity_value(identity, "payload_sha256"))
+        assert anvil.release.is_sha256_hex(identity_value(identity, "blood_exe_sha256"))
+        assert anvil.release.is_sha256_hex(identity_value(identity, "manifest_sha256"))
+
+        let required = [
+            "blood-anvil.exe",
+            "server/runtime/bun.exe",
+            "server/app/launcher.js",
+            "server/app/index.js",
+            "server/app/pyodide-worker.ts",
+            "server/app/pyodide.asm.mjs",
+            "server/app/pyodide.asm.wasm",
+            "server/app/python_stdlib.zip",
+            "server/app/pyodide-lock.json",
+            "server/web/index.html",
+            "server/web/fonts/openmono-1.001/OFL.txt",
+            "server/web/fonts/openmono-1.001/OpenMono-Regular.woff2",
+            "server/web/fonts/openmono-1.001/OpenMono-Bold.woff2",
+            "server/web/fonts/openmono-1.001/OpenMono-Italic.woff2",
+            "LICENSE",
+            "THIRD_PARTY_NOTICES.txt",
+            "README.txt",
+            "licenses/OpenMono-OFL.txt",
+            "licenses/Blood-LICENSE.txt",
+            "licenses/Blood-THIRD-PARTY-NOTICES.txt",
+            "Uninstall.exe",
+            "manifest.json",
+        ]
+        for relative in required {
+            let path = "${stage}/${relative}"
+            assert path_exists(path)
+            assert anvil.release.file_size(path)? > 0
+        }
+
+        let files = anvil.release.list_stage_files(stage)?
+        let skills: u64 = 0
+        for relative in files {
+            assert !anvil.release.is_forbidden_payload_path(relative)
+            assert !relative.starts_with("target/")
+            assert !relative.starts_with("packages/")
+            assert !relative.starts_with("apps/")
+            if relative.starts_with("server/skills/") && relative.ends_with("/SKILL.md") {
+                skills += 1
+            }
+            assert relative != "anvil-desktop.exe"
+            assert relative != ".anvil-install"
+            assert relative != ".blood-anvil-install"
+        }
+        assert skills == 5
+
+        let expected_skills = ["ambiguity-clarifier", "code-debug", "comparison-decision", "structured-explainer", "technical-writing"]
+        for skill in expected_skills {
+            let packaged_skill = "${stage}/server/skills/${skill}/SKILL.md"
+            assert path_exists(packaged_skill)
+            assert !read_text(packaged_skill).is_empty()
+            let repo_override = repo_root_override()
+            if !repo_override.is_empty() {
+                let source_skill = "${repo_override}/packages/skills/skills/${skill}/SKILL.md"
+                assert read_text(packaged_skill) == read_text(source_skill)
+            }
+        }
+
+        let license_text = read_text("${stage}/LICENSE")
+        assert license_text.contains("MIT License")
+        let ofl_text = read_text("${stage}/licenses/OpenMono-OFL.txt")
+        assert ofl_text.contains("SIL Open Font License")
+        assert read_text("${stage}/server/web/fonts/openmono-1.001/OFL.txt") == ofl_text
+        assert !read_text("${stage}/licenses/Blood-LICENSE.txt").is_empty()
+        assert !read_text("${stage}/licenses/Blood-THIRD-PARTY-NOTICES.txt").is_empty()
+        let repo_override = repo_root_override()
+        if !repo_override.is_empty() {
+            assert license_text == read_text("${repo_override}/LICENSE")
+            assert ofl_text == read_text("${repo_override}/apps/web/public/fonts/openmono-1.001/OFL.txt")
+        }
+
+        let readme = read_text("${stage}/README.txt")
+        for expected in [
+            "Blood Anvil",
+            "com.bloodanvil.desktop",
+            "127.0.0.1:3101",
+            "OPENCODE_API_KEY",
+            "ANVIL_SERVER_URL",
+            "BLOOD_ANVIL_SERVER_TOKEN",
+            "Loopback is not an authentication boundary",
+            "readiness token",
+            "manifest.json",
+            "preserved",
+            ".blood-anvil-backup",
+            "BLOOD_ANVIL_INSTALLER_PROGRAMS_DIR",
+            "BLOOD_ANVIL_INSTALLER_DESKTOP_DIR",
+            "existing Anvil Desktop",
+            "Local\\BloodAnvil.Desktop.Instance",
+            "{6b1f4e2a-9d3c-4a57-8e21-c0b5a7d9f314}",
+        ] {
+            assert readme.contains(expected)
+        }
+        assert !readme.contains("Only the Anvil Desktop application may connect")
+        let notices = read_text("${stage}/THIRD_PARTY_NOTICES.txt")
+        for expected in ["OpenMono", "SIL Open Font License", "Bun", "Pyodide", "Blood"] {
+            assert notices.contains(expected)
+        }
+
+        let summary = anvil.release.verify_manifest(stage)?
+        assert summary.app == "blood-anvil"
+        assert summary.version == "0.1.0"
+        assert summary.file_count == payload_files
+        assert summary.manifest_bytes == parse_u64_or_zero(identity_value(identity, "manifest_bytes"))
+        assert anvil.release.sha256_file("${stage}/manifest.json")? == identity_value(identity, "manifest_sha256")
+        assert anvil.release.file_size(installer)? == installer_bytes
+        assert anvil.release.sha256_file(installer)? == identity_value(identity, "installer_sha256")
+        assert anvil.release.file_size(payload)? == payload_bytes
+        assert anvil.release.sha256_file(payload)? == identity_value(identity, "payload_sha256")
+
+        let installer_data = read_bytes(installer)?
+        assert installer_data.len() == installer_bytes
+        let footer_at = installer_bytes - 56
+        let magic_bytes = std.bytes.of_str("BLOODPKG")
+        let magic_view = magic_bytes.view_of()
+        for index in 0..8 {
+            assert installer_data[footer_at + index] == magic_view[index]
+        }
+        let offset = read_u64_le(installer_data.view_of(), footer_at + 8)
+        let length = read_u64_le(installer_data.view_of(), footer_at + 16)
+        assert length == payload_bytes
+        assert offset + length + 56 == installer_bytes
+        let footer_hash = bytes_to_hex(installer_data.view_of(), footer_at + 24, 32)
+        assert footer_hash == identity_value(identity, "payload_sha256")
+
+        let sums = read_text("${root}/SHA256SUMS.txt")
+        let sum_count: u64 = 0
+        for line in sums.lines() {
+            if line.trim().is_empty() {
+                continue
+            }
+            let split = line.find("  ") catch {
+                NotFound { .. } => continue
+            }
+            let expected_hash = line[..split]
+            let relative = line[split + 2..]
+            let actual = anvil.release.sha256_file("${root}/${relative}")?
+            assert expected_hash == actual
+            sum_count += 1
+        }
+        assert sum_count >= 10
+
+        let sentinel = std.bytes.of_str("blood-synthetic-sentinel-2f7a-not-a-credential")
+        let legacy_sentinel = std.bytes.of_str("anvil-synthetic-sentinel-9f3c2e7a-not-a-real-credential")
+        let sentinel_view = sentinel.view_of()
+        let legacy_view = legacy_sentinel.view_of()
+        for relative in anvil.release.list_stage_files(stage)? {
+            let path = "${stage}/${relative}"
+            if anvil.release.file_size(path)? <= 1_048_576 {
+                let bytes = read_bytes(path)?
+                assert !slice_contains(bytes.view_of(), sentinel_view)
+                assert !slice_contains(bytes.view_of(), legacy_view)
+            }
+        }
+    }
+}
+
+test "opt-in installer rejects unsafe paths without touching existing content" {
+    provide { std.sys.Host } {
+        if !opt_in_enabled() {
+            assert true
+            return
+        }
+        let installer = installer_path()
+        assert path_exists(installer)
+        let root = create_run_root("installer safety")?
+        let paths = create_isolated("installer safety paths")?
+        let env = isolated_env(paths, [])
+        let log = "${root}/safety.log"
+
+        let existing_anvil_install = "${root}/Existing Anvil"
+        write_text_parent("${existing_anvil_install}/.anvil-install", "app=anvil-desktop\n")?
+        write_text_parent("${existing_anvil_install}/anvil-desktop.exe", "existing-anvil-exe")?
+        write_text_parent("${existing_anvil_install}/keep.txt", "existing-anvil-keep")?
+        let existing_anvil_data = "${paths.appdata}/com.anvil.desktop/existing.txt"
+        write_text_parent(existing_anvil_data, "existing-anvil-data")?
+        let blood_data = "${paths.appdata}/com.bloodanvil.desktop/user.txt"
+        write_text_parent(blood_data, "blood-user-data")?
+
+        let unowned = "${root}/Not Ours"
+        write_text_parent("${unowned}/keep.txt", "keep-unowned")?
+        let rejected = run_installer(paths.temp, installer_args(unowned, log, true, false, false, false), env, installer)?
+        assert !exit_is_zero(rejected)
+        assert read_text("${unowned}/keep.txt") == "keep-unowned"
+        assert !path_exists("${unowned}/.blood-anvil-install")
+
+        let relative_rejected = run_installer(paths.temp, installer_args("relative-install", log, true, false, false, false), env, installer)?
+        assert !exit_is_zero(relative_rejected)
+
+        let protected_rejected = run_installer(paths.temp, installer_args("${paths.appdata}/com.anvil.desktop/overlap", log, true, false, false, false), env, installer)?
+        assert !exit_is_zero(protected_rejected)
+        assert read_text(existing_anvil_data) == "existing-anvil-data"
+        assert read_text(blood_data) == "blood-user-data"
+        assert read_text("${existing_anvil_install}/keep.txt") == "existing-anvil-keep"
+    }
+}
+
+test "opt-in installer isolated upgrade rollback uninstall preserves data" {
+    provide { std.sys.Host } {
+        if !opt_in_enabled() {
+            assert true
+            return
+        }
+        let installer = installer_path()
+        let stage = stage_dir()
+        assert path_exists(installer)
+        let root = create_run_root("installer lifecycle")?
+        let paths = create_isolated("installer lifecycle paths")?
+        let env = isolated_env(paths, [])
+        let log = "${root}/install.log"
+
+        let existing_anvil_install = "${root}/Existing Anvil"
+        write_text_parent("${existing_anvil_install}/.anvil-install", "app=anvil-desktop\n")?
+        write_text_parent("${existing_anvil_install}/keep.txt", "existing-anvil-keep")?
+        let existing_anvil_data = "${paths.appdata}/com.anvil.desktop/existing.txt"
+        write_text_parent(existing_anvil_data, "existing-anvil-data")?
+        let blood_data = "${paths.appdata}/com.bloodanvil.desktop/user.txt"
+        write_text_parent(blood_data, "blood-user-data")?
+
+        let install_dir = "${root}/Install Dir With Spaces"
+        let installed = run_installer(paths.temp, installer_args(install_dir, log, true, false, false, false), env, installer)?
+        assert exit_is_zero(installed)
+        let marker_path = "${install_dir}/.blood-anvil-install"
+        let marker = read_text(marker_path)
+        assert marker.contains("app=blood-anvil")
+        assert marker.contains("version=0.1.0")
+        assert marker.contains("install_dir=")
+        assert marker.contains("Install Dir With Spaces")
+        assert read_text("${install_dir}/README.txt") == read_text("${stage}/README.txt")
+        assert anvil.release.sha256_file("${install_dir}/blood-anvil.exe")? == anvil.release.sha256_file("${stage}/blood-anvil.exe")?
+        assert anvil.release.sha256_file("${install_dir}/manifest.json")? == anvil.release.sha256_file("${stage}/manifest.json")?
+        assert !path_exists("${paths.programs}/Blood Anvil")
+        assert !path_exists("${paths.desktop}/Blood Anvil.lnk")
+        assert read_text(existing_anvil_data) == "existing-anvil-data"
+        assert read_text(blood_data) == "blood-user-data"
+        assert read_text("${existing_anvil_install}/keep.txt") == "existing-anvil-keep"
+
+        let readme_path = "${install_dir}/README.txt"
+        write_text(readme_path, "${read_text(readme_path)}\nFIRST_BUILD_MARKER\n")?
+        let upgraded = run_installer(paths.temp, installer_args(install_dir, "${root}/upgrade.log", true, false, false, false), env, installer)?
+        assert exit_is_zero(upgraded)
+        assert read_text(readme_path) == read_text("${stage}/README.txt")
+        let backup_dir = "${install_dir}.blood-anvil-backup"
+        assert path_is_dir(backup_dir)
+        assert read_text("${backup_dir}/README.txt").contains("FIRST_BUILD_MARKER")
+        assert read_text(existing_anvil_data) == "existing-anvil-data"
+        assert read_text(blood_data) == "blood-user-data"
+
+        let rolled_back = run_installer(paths.temp, installer_args(install_dir, "${root}/rollback.log", true, true, false, false), env, installer)?
+        assert exit_is_zero(rolled_back)
+        assert read_text(readme_path).contains("FIRST_BUILD_MARKER")
+        assert read_text("${backup_dir}/README.txt") == read_text("${stage}/README.txt")
+        assert read_text(existing_anvil_data) == "existing-anvil-data"
+        assert read_text(blood_data) == "blood-user-data"
+
+        write_text(readme_path, "${read_text(readme_path)}\nUSER_EDIT_KEEP\n")?
+        let uninstalled = run_installer(paths.temp, installer_args(install_dir, "${root}/uninstall.log", true, false, true, false), env, installer)?
+        assert exit_is_zero(uninstalled)
+        assert wait_path_missing("${install_dir}/blood-anvil.exe", 5000)
+        assert read_text(readme_path).contains("USER_EDIT_KEEP")
+        assert !path_exists("${backup_dir}")
+        assert read_text(existing_anvil_data) == "existing-anvil-data"
+        assert read_text(blood_data) == "blood-user-data"
+        assert read_text("${existing_anvil_install}/keep.txt") == "existing-anvil-keep"
+    }
+}
+
+test "opt-in installer shortcuts preserve unrelated shortcuts and data" {
+    provide { std.sys.Host } {
+        if !opt_in_enabled() {
+            assert true
+            return
+        }
+        let installer = installer_path()
+        assert path_exists(installer)
+        let root = create_run_root("installer shortcuts")?
+        let paths = create_isolated("installer shortcut paths")?
+        let env = isolated_env(paths, [])
+        let existing_anvil_data = "${paths.appdata}/com.anvil.desktop/existing.txt"
+        write_text_parent(existing_anvil_data, "existing-anvil-data")?
+        let blood_data = "${paths.appdata}/com.bloodanvil.desktop/user.txt"
+        write_text_parent(blood_data, "blood-user-data")?
+
+        let unrelated_shortcut = "${paths.desktop}/Anvil Desktop.lnk"
+        write_text(unrelated_shortcut, "unrelated-existing-shortcut")?
+        let shortcut_install = "${root}/Shortcut Install"
+        let installed_shell = run_installer(paths.temp, installer_args(shortcut_install, "${root}/shell-install.log", false, false, false, false), env, installer)?
+        assert exit_is_zero(installed_shell)
+        assert path_exists("${paths.programs}/Blood Anvil/Blood Anvil.lnk")
+        assert path_exists("${paths.programs}/Blood Anvil/Uninstall Blood Anvil.lnk")
+        assert path_exists("${paths.desktop}/Blood Anvil.lnk")
+        assert read_text(unrelated_shortcut) == "unrelated-existing-shortcut"
+        assert read_text(existing_anvil_data) == "existing-anvil-data"
+
+        let shell_uninstall = run_installer(paths.temp, installer_args(shortcut_install, "${root}/shell-uninstall.log", false, false, true, false), env, installer)?
+        assert exit_is_zero(shell_uninstall)
+        assert wait_path_missing("${shortcut_install}/blood-anvil.exe", 5000)
+        assert !path_exists("${paths.programs}/Blood Anvil/Blood Anvil.lnk")
+        assert !path_exists("${paths.desktop}/Blood Anvil.lnk")
+        assert read_text(unrelated_shortcut) == "unrelated-existing-shortcut"
+        assert read_text(existing_anvil_data) == "existing-anvil-data"
+        assert read_text(blood_data) == "blood-user-data"
+    }
+}
+test "opt-in existing Anvil process survives release installer lifecycle" {
+    provide { std.sys.Host } {
+        if !opt_in_enabled() {
+            assert true
+            return
+        }
+        let installer = installer_path()
+        let root = create_run_root("existing anvil process")?
+        let paths = create_isolated("existing process paths")?
+        let env = isolated_env(paths, [])
+        let existing_port = free_port()?
+        let existing_log = "${root}/existing anvil.log"
+        let existing_process = start_occupant(existing_port, "health", existing_log)?
+        defer std.sys.IoChild.abort(move existing_process)
+        assert wait_http_ready(existing_port, 5000)
+        let existing_dir = "${root}/Existing Anvil Install"
+        write_text_parent("${existing_dir}/.anvil-install", "app=anvil-desktop\n")?
+        write_text_parent("${existing_dir}/keep.txt", "existing-keep")?
+
+        let install_dir = "${root}/Blood Install"
+        let installed = run_installer(paths.temp, installer_args(install_dir, "${root}/install.log", true, false, false, false), env, installer)?
+        assert exit_is_zero(installed)
+        let alive = std.sys.IoChild.try_wait(mut existing_process)?
+        assert alive is .None
+        let health = http_get(existing_port, "/api/health")?
+        assert health.status == 200
+        assert http_text(health).contains("\"ok\":true")
+        assert read_text("${existing_dir}/.anvil-install") == "app=anvil-desktop\n"
+        assert read_text("${existing_dir}/keep.txt") == "existing-keep"
+
+        let uninstalled = run_installer(paths.temp, installer_args(install_dir, "${root}/uninstall.log", true, false, true, false), env, installer)?
+        assert exit_is_zero(uninstalled)
+        assert wait_path_missing("${install_dir}/blood-anvil.exe", 5000)
+        assert std.sys.IoChild.try_wait(mut existing_process)? is .None
+        assert http_get(existing_port, "/api/health")?.status == 200
+        assert read_text("${existing_dir}/keep.txt") == "existing-keep"
+    }
+}
+
+test "opt-in managed packaged launcher health thread upload memory and restart persistence" {
+    provide { std.sys.Host } {
+        if !opt_in_enabled() {
+            assert true
+            return
+        }
+        let stage = stage_dir()
+        assert path_exists("${stage}/server/runtime/bun.exe")
+        let port = free_port()?
+        let paths = create_isolated("packaged server")?
+        let app_data = "${paths.appdata}/com.bloodanvil.desktop"
+        std.sys.Fs.make_dir_all(app_data)?
+        let env_entries = isolated_env(paths, [])
+        let config = make_packaged_config(port, app_data)?
+        config.extra_env = env_entries_to_pairs(env_entries)
+        let sup = anvil.release.new_supervisor(config)
+        defer anvil.release.close(move sup)
+        anvil.release.start(mut sup)
+        let ready = wait_ready(mut sup, 30000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: true }
+        assert !ready.reused
+        assert ready.generation == 1
+        assert ready.origin == "http://127.0.0.1:${port}"
+        assert ready.pid > 0
+
+        let health = http_get(port, "/api/health")?
+        assert health.status == 200
+        assert http_text(health) == "{\"ok\":true,\"version\":\"0.1.0\"}"
+        let create_thread = http_json(port, "POST", "/api/threads", "{\"title\":\"Blood Anvil packaged smoke\"}")?
+        assert create_thread.status == 201
+        let thread_id = extract_json_string(http_text(create_thread), "id")
+        assert !thread_id.is_empty()
+        let readme_probe = "Blood Anvil isolated profile memory"
+        let fact_statement = "Release smoke persists across restart"
+
+        let profile = http_json(port, "PUT", "/api/memory/profile?userId=local", "{\"customInstructions\":\"${readme_probe}\"}")?
+        assert profile.status == 200
+        assert http_text(profile).contains(readme_probe)
+        let fact = http_json(port, "POST", "/api/memory/facts?userId=local", "{\"bucket\":\"SAVED_MEMORY\",\"entity\":\"Blood Anvil\",\"statement\":\"${fact_statement}\",\"confidence\":0.9,\"pinned\":false}")?
+        assert fact.status == 201
+        let memory = http_get(port, "/api/memory?userId=local")?
+        assert memory.status == 200
+        let memory_text = http_text(memory)
+        assert memory_text.contains(readme_probe)
+        assert memory_text.contains(fact_statement)
+
+        let original_bytes = Vec.new()
+        for value in 0..256u64 {
+            original_bytes.push(value.to_u8())
+        }
+        let boundary = "----BloodAnvilBoundary7f3a"
+        let multipart = std.bytes.Bytes.new()
+        multipart.push_str("--${boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+        multipart.push_bytes(original_bytes.view_of())
+        multipart.push_str("\r\n--${boundary}\r\nContent-Disposition: form-data; name=\"threadId\"\r\n\r\n${thread_id}\r\n--${boundary}--\r\n")
+        let upload = http_call_bytes(port, "POST", "/api/attachments", "multipart/form-data; boundary=${boundary}", multipart.view_of())?
+        assert upload.status == 201
+        let upload_text = http_text(upload)
+        let attachment_id = extract_json_string(upload_text, "id")
+        assert !attachment_id.is_empty()
+        let download = http_get(port, "/api/attachments/${attachment_id}")?
+        assert download.status == 200
+        assert download.body.len() == original_bytes.len()
+        for index in 0..original_bytes.len() {
+            assert download.body[index] == original_bytes[index]
+        }
+
+        anvil.release.shutdown(mut sup)
+        assert port_is_closed(port)
+        assert path_exists("${app_data}/server/blood-anvil.db")
+        assert path_exists("${app_data}/server/uploads")
+
+        let restart_env = isolated_env(paths, [])
+        let restart_config = make_packaged_config(port, app_data)?
+        restart_config.extra_env = env_entries_to_pairs(restart_env)
+        let sup2 = anvil.release.new_supervisor(restart_config)
+        defer anvil.release.close(move sup2)
+        anvil.release.start(mut sup2)
+        let ready2 = wait_ready(mut sup2, 30000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: true }
+        assert !ready2.reused
+        assert ready2.generation == 1
+        let threads = http_get(port, "/api/threads")?
+        assert threads.status == 200
+        assert http_text(threads).contains(thread_id)
+        let snapshot = http_get(port, "/api/threads/${thread_id}")?
+        assert snapshot.status == 200
+        assert http_text(snapshot).contains("Blood Anvil packaged smoke")
+        let memory_after = http_get(port, "/api/memory?userId=local")?
+        assert memory_after.status == 200
+        assert http_text(memory_after).contains(readme_probe)
+        assert http_text(memory_after).contains(fact_statement)
+        let download_after = http_get(port, "/api/attachments/${attachment_id}")?
+        assert download_after.status == 200
+        assert download_after.body.len() == original_bytes.len()
+        for index in 0..original_bytes.len() {
+            assert download_after.body[index] == original_bytes[index]
+        }
+        anvil.release.shutdown(mut sup2)
+        assert port_is_closed(port)
+    }
+}
+
+test "opt-in installed release gui deterministic offline smoke in isolated environment" {
+    provide { std.sys.Host } {
+        if !gui_opt_in_enabled() {
+            assert true
+            return
+        }
+        let installer = installer_path()
+        let root = create_run_root("installed gui smoke")?
+        let paths = create_isolated("installed gui paths")?
+        let env = isolated_env(paths, [])
+        let install_dir = "${root}/Installed GUI"
+        let installed = run_installer(paths.temp, installer_args(install_dir, "${root}/gui-install.log", true, false, false, false), env, installer)?
+        assert exit_is_zero(installed)
+        let exe = "${install_dir}/blood-anvil.exe"
+        assert path_exists(exe)
+        let tree_path = "${root}/empty-tree.json"
+        let args = Vec.new()
+        args.push("--scene")
+        args.push("empty")
+        args.push("--settle")
+        args.push("--tree")
+        args.push("${tree_path}")
+        let cmd = std.sys.command(exe)
+        for arg in args {
+            std.sys.arg(mut cmd, arg)
+        }
+        std.sys.in_dir(mut cmd, paths.home)
+        cmd.env = .Some(env)
+        std.sys.timeout(mut cmd, 15_000_000_000)
+        let output = std.sys.Process.run_status(cmd)?
+        assert exit_is_zero(output)
+        assert path_exists(tree_path)
+        assert anvil.release.file_size(tree_path)? > 0
+        assert path_exists("${install_dir}/server/runtime/bun.exe")
+    }
+}

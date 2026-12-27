@@ -1,0 +1,495 @@
+namespace anvil.tests.release
+
+// 11.03 optional owned backend lifecycle: discovery, startup selection,
+// bounded startup, identity/health validation, reuse, wrong-service/port
+// conflict preservation, crash/restart persistence and graceful/forced close.
+// Every server child is a synthetic fixture script under fixtures/release.
+
+struct FakeFixture {
+    pub dir: str
+    pub port: u16
+    pub origin: str
+    pub log_path: str
+    pub config: anvil.release.ServerConfig
+}
+
+
+struct ExitedInfo {
+    pub generation: u64
+    pub message: str
+}
+
+fn fake_config_for(
+    dir: str,
+    port: u16,
+    mode: str,
+    extras: Vec<(str, str)>,
+) -> FakeFixture needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { std.sys.IoError, anvil.release.ManagedError } {
+    let origin = "http://127.0.0.1:${port}"
+    let log_path = "${dir}/fake server.log"
+    let app_data = "${dir}/app data with spaces"
+    let config = anvil.release.ServerConfig.for_app_data(fixture_package(), origin, app_data)?
+    config.startup_timeout_ns = 15_000_000_000
+    config.health_timeout_ns = 1_000_000_000
+    config.shutdown_timeout_ns = 2_000_000_000
+    config.extra_env.push(("FAKE_SERVER_LOG", "${log_path}"))
+    if !mode.is_empty() {
+        config.extra_env.push(("FAKE_SERVER_MODE", "${mode}"))
+    }
+    for pair in extras {
+        config.extra_env.push(("${pair.0}", "${pair.1}"))
+    }
+    FakeFixture { dir: "${dir}", port: port, origin: origin, log_path: log_path, config: config }
+}
+
+fn make_fake(name: str, mode: str, extras: Vec<(str, str)>) -> FakeFixture needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env } fails { std.sys.IoError, anvil.release.ManagedError } {
+    let dir = create_run_root(name)?
+    let port = free_port()?
+    fake_config_for(dir, port, mode, extras)?
+}
+
+fn wait_ready(mut sup: anvil.release.Supervisor, timeout_ms: u64) -> Option<ReadyInfo> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let events = anvil.release.drain_events(mut sup)
+        for event in events {
+            match event {
+                .Ready { generation, origin, pid, reused, .. } => {
+                    return .Some(ReadyInfo { generation: generation, origin: "${origin}", pid: pid, reused: reused })
+                }
+                _ => {}
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .None
+        }
+        sleep_ms(5)
+    }
+    .None
+}
+
+fn wait_failed(mut sup: anvil.release.Supervisor, timeout_ms: u64) -> Option<anvil.release.ManagedError> needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let events = anvil.release.drain_events(mut sup)
+        for event in events {
+            match event {
+                .Failed { error, .. } => return .Some(anvil.release.ManagedError { kind: error.kind, message: "${error.message}" })
+                _ => {}
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .None
+        }
+        sleep_ms(5)
+    }
+    .None
+}
+
+fn wait_exited(mut sup: anvil.release.Supervisor, timeout_ms: u64, poll_child: bool) -> Option<ExitedInfo> needs { std.sys.Clock, std.sys.Process } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        if poll_child {
+            anvil.release.poll(mut sup)
+        }
+        let events = anvil.release.drain_events(mut sup)
+        for event in events {
+            match event {
+                .Exited { generation, message } => return .Some(ExitedInfo { generation: generation, message: "${message}" })
+                _ => {}
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            return .None
+        }
+        sleep_ms(5)
+    }
+    .None
+}
+
+fn write_server_layout(dir: str, complete: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if complete {
+        for relative in ["server/runtime/bun.exe", "server/app/launcher.js", "server/app/index.js", "server/web/index.html"] {
+            write_text_parent("${dir}/${relative}", "fixture")?
+        }
+    } else {
+        write_text_parent("${dir}/server/runtime/bun.exe", "fixture")?
+    }
+}
+
+fn start_occupant(port: u16, mode: str, log_path: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bun_program())
+    std.sys.arg(mut cmd, "occupant.ts")
+    std.sys.arg(mut cmd, "${port}")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, log_path)
+    std.sys.in_dir(mut cmd, "fixtures/release")
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+fn wait_http_ready(port: u16, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        let result: Result<HttpResult, ()> = try {
+            .Ok(http_get(port, "/api/health")?)
+        } catch {
+            std.sys.IoError { .. } => .Err(())
+        }
+        match result {
+            .Ok(response) => {
+                if response.status == 200 {
+                    return true
+                }
+            }
+            .Err(_) => {}
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        sleep_ms(20)
+    }
+    false
+}
+
+test "discovery recognizes packaged layout and fails closed on partial or marked installations" {
+    provide { std.sys.Host } {
+        let root = create_run_root("discovery")?
+        let unbundled = "${root}/unbundled"
+        std.sys.Fs.make_dir_all(unbundled)?
+        let none = anvil.release.discover_packaged_server(unbundled)?
+        assert none is .None
+
+        let complete = "${root}/complete install"
+        write_server_layout(complete, true)?
+        let package = anvil.release.discover_packaged_server(complete)? ?? anvil.release.ServerPackage.new("", "", [], "")
+        let expected_root = anvil.release.join_install(complete, "server")
+        assert package.root == expected_root
+        assert package.program == anvil.release.join_install(complete, "server/runtime/bun.exe")
+        assert package.args.len() == 1
+        assert package.args[0] == anvil.release.join_install(complete, "server/app/launcher.js")
+        assert package.web_dist == anvil.release.join_install(complete, "server/web")
+
+        let partial = "${root}/partial install"
+        write_server_layout(partial, false)?
+        let partial_error = try {
+            let _ = anvil.release.discover_packaged_server(partial)?
+            false
+        } catch {
+            anvil.release.ManagedError { kind, message } => {
+                assert kind == .Discovery
+                assert message.contains("server/app/launcher.js")
+                true
+            }
+        }
+        assert partial_error
+
+        let marked = "${root}/marked empty"
+        std.sys.Fs.make_dir_all(marked)?
+        write_text_parent("${marked}/.blood-anvil-install", "app=blood-anvil\n")?
+        let marked_error = try {
+            let _ = anvil.release.discover_packaged_server(marked)?
+            false
+        } catch {
+            anvil.release.ManagedError { kind, message } => {
+                assert kind == .Discovery
+                assert message.contains(".blood-anvil-install")
+                true
+            }
+        }
+        assert marked_error
+
+        let failed_marker = "${root}/marked dir"
+        std.sys.Fs.make_dir_all("${failed_marker}/.blood-anvil-install")?
+        let marker_kind_error = try {
+            let _ = anvil.release.discover_packaged_server(failed_marker)?
+            false
+        } catch {
+            anvil.release.ManagedError { kind, message } => {
+                assert kind == .Discovery
+                assert message.contains("marker is not a file")
+                true
+            }
+        }
+        assert marker_kind_error
+    }
+}
+
+test "explicit targets stay external and managed startup requires a bundled backend" {
+    provide { std.sys.Host } {
+        let root = create_run_root("startup plan")?
+        let complete = "${root}/complete install"
+        write_server_layout(complete, true)?
+        let partial = "${root}/partial install"
+        write_server_layout(partial, false)?
+        let empty = "${root}/empty install"
+        std.sys.Fs.make_dir_all(empty)?
+
+        let external = anvil.release.plan_managed_startup(.Some("http://127.0.0.1:4110"), false, complete)
+        match external {
+            .External { origin } => assert origin == "http://127.0.0.1:4110"
+            _ => assert false
+        }
+        let scene = anvil.release.plan_managed_startup(.None, true, complete)
+        assert scene is .DeterministicScene
+        let managed = anvil.release.plan_managed_startup(.None, false, complete)
+        match managed {
+            .Managed { package, origin } => {
+                assert origin == "http://127.0.0.1:3101"
+                assert origin != "http://127.0.0.1:3001"
+                assert package.program.ends_with("bun.exe")
+            }
+            _ => assert false
+        }
+        let development = anvil.release.plan_managed_startup(.None, false, empty)
+        assert development is .Development
+        let broken = anvil.release.plan_managed_startup(.None, false, partial)
+        match broken {
+            .DiscoveryFailed { error } => {
+                assert error.kind == .Discovery
+                assert error.message.contains("server/app/launcher.js")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "supervisor reuses live child with spaces in paths and shuts down cleanly" {
+    provide { std.sys.Host } {
+        let fixture = make_fake("reuse spaces", "", [])?
+        assert fixture.config.data_dir.contains(" ")
+        let sup = anvil.release.new_supervisor(fixture.config)
+        defer anvil.release.close(move sup)
+        anvil.release.start(mut sup)
+        let ready = wait_ready(mut sup, 15000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: true }
+        assert !ready.reused
+        assert ready.generation == 1
+        assert ready.origin == fixture.origin
+        assert ready.pid > 0
+        assert path_exists(fixture.config.db_path)
+        assert path_exists("${fixture.config.uploads_dir}/.fake-ready")
+        assert fixture.config.db_path.contains("app data with spaces")
+        let log_text = read_text(fixture.log_path)
+        assert count_lines_containing(log_text, "spawn ") == 1
+
+        let health = http_get(fixture.port, "/api/health")?
+        assert health.status == 200
+        let body = http_text(health)
+        assert body.contains("\"ok\":true")
+        assert body.contains("\"version\":\"0.1.0\"")
+
+        anvil.release.request_start(mut sup)
+        let reused = wait_ready(mut sup, 5000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: false }
+        assert reused.reused
+        assert reused.generation == ready.generation
+        assert reused.origin == fixture.origin
+        assert reused.pid == ready.pid
+        assert count_lines_containing(read_text(fixture.log_path), "spawn ") == 1
+        let ready_status = anvil.release.status(sup)
+        assert ready_status.kind == .Ready
+        assert ready_status.reused
+        assert ready_status.ownership == .Spawned
+        assert anvil.release.ServerOwnership.Attached != anvil.release.ServerOwnership.Spawned
+
+        let started = std.sys.Clock.now()
+        anvil.release.shutdown(mut sup)
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed < 2_000_000_000
+        let log_after = read_text(fixture.log_path)
+        assert log_after.contains("shutdown")
+        assert log_after.contains("stopped")
+        assert count_lines_containing(log_after, "spawn ") == 1
+        assert port_is_closed(fixture.port)
+        let stopped = anvil.release.status(sup)
+        assert stopped.kind == .Stopped
+        assert stopped.generation == 1
+    }
+}
+
+test "supervisor fails closed on wrong service and preserves unrelated listeners" {
+    provide { std.sys.Host } {
+        let root = create_run_root("wrong service")?
+        let wrong_port = free_port()?
+        let wrong_log = "${root}/wrong listener.log"
+        let wrong_child = start_occupant(wrong_port, "wrong", wrong_log)?
+        defer std.sys.IoChild.abort(move wrong_child)
+        assert wait_http_ready(wrong_port, 5000)
+
+        let wrong_dir = create_run_root("wrong listener config")?
+        let wrong_log_path = "${wrong_dir}/fake server.log"
+        let extras = Vec.new()
+        extras.push(("FAKE_SERVER_LOG", "${wrong_log_path}"))
+        let config = fake_config_for(wrong_dir, wrong_port, "", extras)?
+        config.config.startup_timeout_ns = 2_000_000_000
+        config.config.shutdown_timeout_ns = 300_000_000
+        let wrong_sup = anvil.release.new_supervisor(config.config)
+        defer anvil.release.close(move wrong_sup)
+        anvil.release.start(mut wrong_sup)
+        let failure = wait_failed(mut wrong_sup, 10000) ?? anvil.release.ManagedError { kind: .Internal, message: "missing failure" }
+        assert failure.kind == .WrongService
+        assert !path_exists(wrong_log_path)
+        let occupant_log = read_text(wrong_log)
+        assert occupant_log.contains("request GET /api/health")
+        let still_wrong = http_get(wrong_port, "/api/health")?
+        assert still_wrong.status == 200
+        assert http_text(still_wrong).contains("unrelated service")
+
+        let healthy_port = free_port()?
+        let healthy_log = "${root}/healthy listener.log"
+        let healthy_child = start_occupant(healthy_port, "health", healthy_log)?
+        defer std.sys.IoChild.abort(move healthy_child)
+        assert wait_http_ready(healthy_port, 5000)
+
+        let conflict_dir = create_run_root("port conflict config")?
+        let conflict_log = "${conflict_dir}/fake server.log"
+        let conflict_extras = Vec.new()
+        conflict_extras.push(("FAKE_SERVER_LOG", "${conflict_log}"))
+        let conflict_config = fake_config_for(conflict_dir, healthy_port, "", conflict_extras)?
+        conflict_config.config.startup_timeout_ns = 2_000_000_000
+        conflict_config.config.health_timeout_ns = 300_000_000
+        let conflict_sup = anvil.release.new_supervisor(conflict_config.config)
+        defer anvil.release.close(move conflict_sup)
+        anvil.release.start(mut conflict_sup)
+        let conflict = wait_failed(mut conflict_sup, 10000) ?? anvil.release.ManagedError { kind: .Internal, message: "missing failure" }
+        assert conflict.kind == .PortConflict
+        assert !path_exists(conflict_log)
+        let kept = http_get(healthy_port, "/api/health")?
+        assert kept.status == 200
+        assert http_text(kept).contains("\"ok\":true")
+    }
+}
+
+fn assert_identity_case(mode: str, expected: anvil.release.ManagedErrorKind) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Env } fails { std.sys.IoError, anvil.release.ManagedError } {
+    let secret = "blood-synthetic-sentinel-2f7a-not-a-credential"
+    let extras = Vec.new()
+    extras.push(("FAKE_SERVER_SECRET_MARKER", "${secret}"))
+    let fixture = make_fake("identity ${mode}", mode, extras)?
+    fixture.config.startup_timeout_ns = 5_000_000_000
+    fixture.config.shutdown_timeout_ns = 500_000_000
+    let sup = anvil.release.new_supervisor(fixture.config)
+    defer anvil.release.close(move sup)
+    anvil.release.start(mut sup)
+    let failure = wait_failed(mut sup, 10000) ?? anvil.release.ManagedError { kind: .Internal, message: "missing failure" }
+    assert failure.kind == expected
+    assert !failure.message.contains("BLOOD_ANVIL_SERVER_READY")
+    assert !failure.message.contains(secret)
+    let failed_status = anvil.release.status(sup)
+    assert failed_status.kind == .Failed
+    assert port_is_closed(fixture.port)
+}
+
+test "supervisor rejects unverified identity and wrong health contracts without leaking tokens" {
+    provide { std.sys.Host } {
+        assert_identity_case("wrong_ready_token", .Identity)?
+        assert_identity_case("wrong_ready_version", .Identity)?
+        assert_identity_case("wrong_health_version", .Health)?
+        assert_identity_case("wrong_health_payload", .Health)?
+    }
+}
+
+test "supervisor bounds startup timeout and cleans the owned child" {
+    provide { std.sys.Host } {
+        let fixture = make_fake("startup timeout", "hang_start", [])?
+        fixture.config.startup_timeout_ns = 1_500_000_000
+        fixture.config.shutdown_timeout_ns = 200_000_000
+        let sup = anvil.release.new_supervisor(fixture.config)
+        let started = std.sys.Clock.now()
+        anvil.release.start(mut sup)
+        let failure = wait_failed(mut sup, 10000) ?? anvil.release.ManagedError { kind: .Internal, message: "missing failure" }
+        let elapsed = std.sys.Clock.now() - started
+        assert failure.kind == .StartupTimeout
+        assert elapsed >= 1_300_000_000
+        assert elapsed < 5_000_000_000
+        assert count_lines_containing(read_text(fixture.log_path), "spawn ") == 1
+        assert port_is_closed(fixture.port)
+        anvil.release.close(move sup)
+
+        let retry_dir = create_run_root("startup timeout recovery")?
+        let retry_extras = Vec.new()
+        let retry_config = fake_config_for(retry_dir, fixture.port, "", retry_extras)?
+        retry_config.config.startup_timeout_ns = 15_000_000_000
+        retry_config.config.shutdown_timeout_ns = 500_000_000
+        let retry_sup = anvil.release.new_supervisor(retry_config.config)
+        defer anvil.release.close(move retry_sup)
+        anvil.release.start(mut retry_sup)
+        let ready = wait_ready(mut retry_sup, 15000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: true }
+        assert !ready.reused
+        assert ready.origin == "http://127.0.0.1:${fixture.port}"
+    }
+}
+
+test "supervisor handles crash, explicit restart and server data persistence" {
+    provide { std.sys.Host } {
+        let fixture = make_fake("crash restart data", "", [])?
+        let sup = anvil.release.new_supervisor(fixture.config)
+        defer anvil.release.close(move sup)
+        anvil.release.start(mut sup)
+        let first = wait_ready(mut sup, 15000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: true }
+        assert first.generation == 1
+
+        let saved = http_post_text(fixture.port, "/api/test/data", "persisted across crash and restart")?
+        assert saved.status == 200
+        assert http_text(saved).contains("\"saved\":true")
+        let loaded = http_get(fixture.port, "/api/test/data")?
+        assert loaded.status == 200
+        assert http_text(loaded).contains("persisted across crash and restart")
+
+        let crash = http_get(fixture.port, "/api/test/crash")?
+        assert crash.status == 200
+        let exited = wait_exited(mut sup, 5000, true) ?? ExitedInfo { generation: 0, message: "" }
+        assert exited.generation == first.generation
+        assert exited.message.contains("exited unexpectedly")
+        let crashed_status = anvil.release.status(sup)
+        assert crashed_status.kind == .Crashed
+        assert crashed_status.generation == first.generation
+        assert anvil.release.drain_events(mut sup).len() == 0
+        assert port_is_closed(fixture.port)
+        assert count_lines_containing(read_text(fixture.log_path), "spawn ") == 1
+
+        anvil.release.request_start(mut sup)
+        let second = wait_ready(mut sup, 15000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: true }
+        assert !second.reused
+        assert second.generation > first.generation
+        assert second.pid != first.pid
+        assert count_lines_containing(read_text(fixture.log_path), "spawn ") == 2
+        let after = http_get(fixture.port, "/api/test/data")?
+        assert after.status == 200
+        assert http_text(after).contains("persisted across crash and restart")
+        assert path_exists(fixture.config.db_path)
+        assert anvil.release.file_size(fixture.config.db_path)? > 0
+        assert fixture.config.db_path.contains(" ")
+
+        anvil.release.shutdown(mut sup)
+        let log_after = read_text(fixture.log_path)
+        assert log_after.contains("stopped")
+        assert port_is_closed(fixture.port)
+    }
+}
+
+test "supervisor force-terminates only the owned child after the shutdown budget" {
+    provide { std.sys.Host } {
+        let fixture = make_fake("forced shutdown", "ignore_shutdown", [])?
+        fixture.config.shutdown_timeout_ns = 500_000_000
+        let sup = anvil.release.new_supervisor(fixture.config)
+        defer anvil.release.close(move sup)
+        anvil.release.start(mut sup)
+        let ready = wait_ready(mut sup, 15000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: true }
+        assert ready.generation == 1
+        let started = std.sys.Clock.now()
+        anvil.release.shutdown(mut sup)
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed >= 250_000_000
+        assert elapsed < 2_000_000_000
+        assert port_is_closed(fixture.port)
+        assert !read_text(fixture.log_path).contains("stopped")
+
+        let drop_fixture = make_fake("close shutdown", "", [])?
+        let drop_sup = anvil.release.new_supervisor(drop_fixture.config)
+        anvil.release.start(mut drop_sup)
+        let drop_ready = wait_ready(mut drop_sup, 15000) ?? ReadyInfo { generation: 0, origin: "", pid: 0, reused: true }
+        assert drop_ready.generation == 1
+        anvil.release.close(move drop_sup)
+        assert port_is_closed(drop_fixture.port)
+        let drop_log = read_text(drop_fixture.log_path)
+        assert drop_log.contains("stdin-eof") || drop_log.contains("shutdown")
+    }
+}

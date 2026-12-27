@@ -1,0 +1,13 @@
+phase	status	tasks	primary_evidence	gaps
+00	pending_signoff	00.01-00.04	docs/blood/STATUS.md; host reports	Blood native host, window, palette and rendering evidence is reviewed by the lead
+01	pending_signoff	01.01-01.06	docs/blood/STATUS.md; schema/transport reports; validator	Wire contracts and fixture validation require integrated lead replay
+02	pending_signoff	02.01-02.05	docs/blood/STATUS.md; shell/runtime reports	Deterministic scenes and loopback fixtures only; integrated shell replay pending
+03	pending_signoff	03.01-03.07	docs/blood/STATUS.md; composer/chat/runtime reports	Scripted local fixtures only; no live accounts or paid providers
+04	pending_signoff	04.01-04.05	docs/blood/STATUS.md; rich/answers reports	Math fallback parity recorded separately; integrated rendering pending
+05	pending_signoff	05.01-05.04	docs/blood/STATUS.md; history reports	Loopback/in-memory fixtures; no external accounts
+06	pending_signoff	06.01-06.05	docs/blood/STATUS.md; memory reports	Provider extraction remains fixture/manual
+07	pending_signoff	07.01-07.04	docs/blood/STATUS.md; files/transport reports	Physical Explorer drag/drop remains manual
+08	pending_signoff	08.01-08.05	docs/blood/STATUS.md; artifacts reports	Area/Pie table fallbacks and inert HTML source documented; OS save dialog manual
+09	pending_signoff	09.01-09.04	docs/blood/STATUS.md; services reports	Fake local services only; no live accounts, paid calls or real credentials
+10	pending_signoff	10.01-10.04	docs/blood/STATUS.md; compare/preferences reports	No 48-hour real daily-use soak; live screen-reader speech manual
+11	pending_pre_review	11.01-11.05	apps/desktop-blood/reports/release/README.md; quality reports	Release qualifies only an integrated build; pristine VM, live screen-reader speech, real OS save dialog, interactive installer GUI, unsigned SmartScreen/signing and live-provider turns remain manual

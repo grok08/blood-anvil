@@ -1,0 +1,313 @@
+namespace anvil.release
+
+// Pure parsing plus a bounded loopback health probe for the optional owned
+// local server. The probe validates the exact health contract used by the
+// packaged launcher: HTTP 200, application/json, Content-Length framing and a
+// compact object with ok=true plus a version string.
+
+pub struct Origin {
+    pub host: str
+    pub port: u16
+    pub normalized: str
+    pub host_header: str
+}
+
+pub struct OriginError {
+    pub message: str
+}
+
+pub enum ProbeOutcome {
+    Healthy { version: str }
+    WrongService
+    NotListening
+    Timeout
+    Io
+    Protocol
+}
+
+pub struct ReadyLine {
+    pub token: str
+    pub version: str
+}
+
+pub fn parse_loopback_origin(origin: str) -> Origin fails { OriginError } {
+    let text = origin.trim()
+    if !text.starts_with("http://") {
+        fail OriginError { message: "local server origin must use http:// on loopback" }
+    }
+    let rest: view str = text[7..]
+    if rest.is_empty()
+        || rest.contains("/")
+        || rest.contains("?")
+        || rest.contains("#")
+        || rest.contains("@")
+        || rest.contains("\\")
+    {
+        fail OriginError { message: "local server origin must name only a loopback host and port" }
+    }
+    let host = ""
+    let port_text = ""
+    if rest.starts_with("[::1]:") {
+        host = "[::1]"
+        port_text = "${rest[6..]}"
+    } else if rest.starts_with("127.0.0.1:") {
+        host = "127.0.0.1"
+        port_text = "${rest[10..]}"
+    } else if rest.starts_with("localhost:") {
+        host = "localhost"
+        port_text = "${rest[10..]}"
+    } else {
+        fail OriginError { message: "local server origin must use loopback 127.0.0.1, localhost or [::1]" }
+    }
+    if port_text.is_empty() {
+        fail OriginError { message: "local server origin needs an explicit port" }
+    }
+    let port_value: u16 = try {
+        std.num.parse_u16(port_text)?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    if port_value == 0 {
+        fail OriginError { message: "local server origin port must be between 1 and 65535" }
+    }
+    let authority = "${host}:${port_value}"
+    Origin {
+        host: host
+        port: port_value
+        normalized: "http://${authority}"
+        host_header: authority
+    }
+}
+
+pub fn origin_socket(origin: Origin) -> std.sys.SocketAddr {
+    if origin.host == "[::1]" {
+        std.sys.SocketAddr.localhost_v6(origin.port)
+    } else {
+        std.sys.SocketAddr.localhost(origin.port)
+    }
+}
+
+pub fn parse_ready_line(line: str) -> Option<ReadyLine> {
+    let trimmed = line.trim()
+    let parts = trimmed.split(" ")
+    let tokens = Vec.new()
+    for part in parts {
+        if !part.is_empty() {
+            tokens.push(part.clone())
+        }
+    }
+    if tokens.len() != 3 || tokens[0] != SERVER_READY_PREFIX {
+        return .None
+    }
+    if tokens[1].is_empty() || tokens[2].is_empty() {
+        return .None
+    }
+    .Some(ReadyLine { token: tokens[1].clone(), version: tokens[2].clone() })
+}
+
+pub fn parse_health_body(body: str) -> Option<str> {
+    let prefix = "{\"ok\":true,\"version\":\""
+    let suffix = "\"}"
+    if !body.starts_with(prefix) || !body.ends_with(suffix) {
+        return .None
+    }
+    if body.len() <= prefix.len() + suffix.len() {
+        return .None
+    }
+    let end = body.len() - suffix.len()
+    let version: view str = body[prefix.len()..end]
+    if version.len() > 64 {
+        return .None
+    }
+    for c in version.chars() {
+        let alpha_numeric = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let allowed = alpha_numeric || c == '.' || c == '-' || c == '+'
+        if !allowed {
+            return .None
+        }
+    }
+    .Some("${version}")
+}
+
+pub fn health_body_for(version: str) -> str {
+    "{\"ok\":true,\"version\":\"${version}\"}"
+}
+
+pub fn eq_ascii_ci(text: str, expected_lower: str) -> bool {
+    if text.len() != expected_lower.len() {
+        return false
+    }
+    let index: u64 = 0
+    for c in text.chars() {
+        let lowered: u32 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lowered.to_u64() != expected_lower.byte(index).to_u64() {
+            return false
+        }
+        index += 1
+    }
+    true
+}
+
+fn deadline_remaining(deadline_ns: u64, now_ns: u64) -> Option<u64> {
+    if now_ns >= deadline_ns { .None } else { .Some(deadline_ns - now_ns) }
+}
+
+// One bounded health probe. Any HTTP contract mismatch maps to WrongService so
+// preflight and startup can report port conflict or wrong service, while
+// connection failures distinguish a missing listener from a timeout.
+pub fn probe_health(origin: str, timeout_ns: u64) -> ProbeOutcome needs { std.sys.Net, std.sys.Clock } {
+    let parsed = parse_loopback_origin(origin) catch {
+        OriginError { .. } => return ProbeOutcome.Protocol
+    }
+    let start = std.sys.Clock.now()
+    let deadline = start + timeout_ns
+    let remaining = deadline_remaining(deadline, start) ?? 1
+    let connect_budget = if remaining < 500_000_000 { remaining } else { 500_000_000 }
+    let connect_ts = std.os.Timespec {
+        sec: (connect_budget / 1_000_000_000).to_i64()
+        nsec: (connect_budget % 1_000_000_000).to_i64()
+    }
+    let connected = try std.sys.Net.connect(origin_socket(parsed), .Some(connect_ts))
+    let fd = match move connected {
+        .Ok(value) => value
+        .Err(err) => {
+            match err.kind {
+                .TimedOut => return ProbeOutcome.Timeout
+                _ => return ProbeOutcome.NotListening
+            }
+        }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let request = "GET /api/health HTTP/1.1\r\nHost: ${parsed.host_header}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    let send_failed = try {
+        std.sys.Net.send(fd, request)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    if send_failed {
+        return ProbeOutcome.Io
+    }
+    let nonblocked = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        false
+    } catch {
+        std.sys.IoError { .. } => true
+    }
+    if nonblocked {
+        return ProbeOutcome.Io
+    }
+    let response = std.bytes.Bytes.with_capacity(1024)
+    loop {
+        let now = std.sys.Clock.now()
+        let remaining_ns = match deadline_remaining(deadline, now) {
+            .Some(value) => value
+            .None => return ProbeOutcome.Timeout
+        }
+        let chunk = std.bytes.Bytes.with_capacity(1024)
+        let received = try std.sys.Net.recv_upto(fd, mut chunk, 1024)
+        let count = match move received {
+            .Ok(value) => value
+            .Err(err) => {
+                match err.kind {
+                    .WouldBlock => {
+                        let nap = if remaining_ns < 2_000_000 { remaining_ns } else { 2_000_000 }
+                        std.time.sleep(std.time.nanos(nap))
+                        continue
+                    }
+                    .TimedOut => return ProbeOutcome.Timeout
+                    _ => return ProbeOutcome.Io
+                }
+            }
+        }
+        if count == 0 {
+            break
+        }
+        response.push_bytes(chunk.view_of())
+        if response.len() > 8192 {
+            return ProbeOutcome.WrongService
+        }
+    }
+    let raw = response.to_str() catch {
+        std.Malformed { .. } => return ProbeOutcome.WrongService
+    }
+    let head_end = raw.find("\r\n\r\n") catch {
+        NotFound { .. } => return ProbeOutcome.WrongService
+    }
+    let head: view str = raw[..head_end]
+    let head_owned = "${head}"
+    let body_start = head_end + 4
+    let body: view str = raw[body_start..]
+    let lines = head_owned.split("\r\n")
+    if lines.len() == 0 {
+        return ProbeOutcome.WrongService
+    }
+    let status_parts = lines[0].split(" ")
+    let status_tokens = Vec.new()
+    for part in status_parts {
+        if !part.is_empty() {
+            status_tokens.push(part.clone())
+        }
+    }
+    if status_tokens.len() < 2 {
+        return ProbeOutcome.WrongService
+    }
+    if status_tokens[0] != "HTTP/1.1" && status_tokens[0] != "HTTP/1.0" {
+        return ProbeOutcome.WrongService
+    }
+    if status_tokens[1] != "200" {
+        return ProbeOutcome.WrongService
+    }
+    let content_type = ""
+    let content_length = ""
+    let transfer_encoding = false
+    for index in 1..lines.len() {
+        let line = lines[index]
+        let colon = line.find(":") catch {
+            NotFound { .. } => continue
+        }
+        let name: view str = line[..colon]
+        let value: view str = line[colon + 1..]
+        let trimmed = value.trim()
+        if eq_ascii_ci(name.trim(), "content-type") {
+            content_type = "${trimmed}"
+        } else if eq_ascii_ci(name.trim(), "content-length") {
+            content_length = "${trimmed}"
+        } else if eq_ascii_ci(name.trim(), "transfer-encoding") {
+            transfer_encoding = true
+        }
+    }
+    if transfer_encoding {
+        return ProbeOutcome.WrongService
+    }
+    let type_parts = content_type.split(";")
+    if type_parts.len() == 0 {
+        return ProbeOutcome.WrongService
+    }
+    let media = type_parts[0].trim()
+    if !eq_ascii_ci(media, "application/json") {
+        return ProbeOutcome.WrongService
+    }
+    let declared: u64 = try {
+        std.num.parse_u64(content_length.trim())?
+    } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    if declared == 0 || declared != body.len() {
+        return ProbeOutcome.WrongService
+    }
+    let version = parse_health_body("${body}") ?? ""
+    if version.is_empty() {
+        return ProbeOutcome.WrongService
+    }
+    ProbeOutcome.Healthy { version: version }
+}
+
+pub fn probe_health_is_expected(origin: str, timeout_ns: u64, expected_version: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    match probe_health(origin, timeout_ns) {
+        .Healthy { version } => version == expected_version
+        _ => false
+    }
+}

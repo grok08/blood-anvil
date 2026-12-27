@@ -1,0 +1,33 @@
+namespace anvil.tests.release
+
+test "release identity is distinct from existing Anvil and well formed" {
+    assert anvil.release.identity_is_distinct()
+    assert anvil.release.PRODUCT_NAME == "Blood Anvil"
+    assert anvil.release.APP_ID == "blood-anvil"
+    assert anvil.release.EXECUTABLE_NAME == "blood-anvil.exe"
+    assert anvil.release.INSTALL_MARKER_FILE == ".blood-anvil-install"
+    assert anvil.release.MANAGED_PORT == 3101
+    assert anvil.release.is_guid_like(anvil.release.PRODUCT_GUID)
+    assert anvil.release.is_guid_like(anvil.release.INSTALLER_GUID)
+    assert anvil.release.is_guid_like(anvil.release.UNINSTALL_GUID)
+}
+
+test "release parsers accept exact contracts and reject malformed input" {
+    let origin = anvil.release.parse_loopback_origin("http://127.0.0.1:3101")?
+    assert origin.port == 3101
+    assert origin.normalized == "http://127.0.0.1:3101"
+    let bad = try {
+        let _ = anvil.release.parse_loopback_origin("https://127.0.0.1:3101")?
+        false
+    } catch {
+        anvil.release.OriginError { .. } => true
+    }
+    assert bad
+    let ready = anvil.release.parse_ready_line("BLOOD_ANVIL_SERVER_READY tok-1 0.1.0") ?? anvil.release.ReadyLine { token: "", version: "" }
+    assert ready.token == "tok-1"
+    assert ready.version == "0.1.0"
+    assert anvil.release.parse_ready_line("ANVIL_SERVER_READY tok 0.1.0") is .None
+    assert (anvil.release.parse_health_body(anvil.release.health_body_for("0.1.0")) ?? "") == "0.1.0"
+    assert anvil.release.parse_health_body("{\"ok\":truegarbage,\"version\":\"0.1.0\"}") is .None
+    assert anvil.release.eq_ascii_ci("Content-Type", "content-type")
+}

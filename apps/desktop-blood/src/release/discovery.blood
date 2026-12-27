@@ -1,0 +1,197 @@
+namespace anvil.release
+
+// Discovery of the optional packaged Blood Anvil backend under an install
+// directory. Discovery is filesystem-only and fails closed when a present or
+// marked installation is incomplete. Explicit external targets never consult
+// this module to spawn or terminate anything.
+
+@derive(Copy, Eq)
+pub enum ManagedErrorKind {
+
+    Discovery
+    Configuration
+    DataDirectory
+    PortConflict
+    WrongService
+    Spawn
+    StartupTimeout
+    Identity
+    Health
+    Crashed
+    Internal
+}
+
+pub struct ManagedError {
+    pub kind: ManagedErrorKind
+    pub message: str
+}
+
+pub fn managed_error(kind: ManagedErrorKind, message: str) -> ManagedError {
+    ManagedError { kind: kind, message: "${message}" }
+}
+
+pub struct ServerPackage {
+    pub root: str
+    pub program: str
+    pub args: Vec<str>
+    pub web_dist: str
+}
+
+pub fn ServerPackage.new(root: str, program: str, args: Vec<str>, web_dist: str) -> ServerPackage {
+    ServerPackage { root: "${root}", program: "${program}", args: args.clone(), web_dist: "${web_dist}" }
+}
+
+pub fn ServerPackage.packaged(install_dir: str) -> ServerPackage {
+    let root = join_install(install_dir, MANAGED_SERVER_DIR)
+    let program = join_install(install_dir, "server/runtime/bun.exe")
+    let launcher = join_install(install_dir, "server/app/launcher.js")
+    let args = Vec.new()
+    args.push(launcher)
+    ServerPackage {
+        root: root
+        program: program
+        args: args
+        web_dist: join_install(install_dir, "server/web")
+    }
+}
+
+// Joins an install path with a slash-separated relative path. Forward slashes
+// are accepted by Windows file and process APIs and match std.path.join.
+pub fn join_install(base: str, relative: str) -> str {
+    let trimmed = base.trim()
+    if relative.is_empty() {
+        return "${trimmed}"
+    }
+    if relative.starts_with("/") || relative.starts_with("\\") {
+        return "${relative}"
+    }
+    if trimmed.ends_with("/") || trimmed.ends_with("\\") {
+        return "${trimmed}${relative}"
+    }
+    "${trimmed}/${relative}"
+}
+
+fn stat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let result: Option<std.sys.FileKind> = try {
+        .Some(std.sys.Fs.stat(path)?.kind)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    result
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match stat_kind(path) {
+        .Some(kind) => kind == .File
+        .None => false
+    }
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match stat_kind(path) {
+        .Some(kind) => kind == .Dir
+        .None => false
+    }
+}
+
+// Returns the detailed discovery error for a present or marked installation,
+// or None for an unmarked development directory with no server directory.
+pub fn discovery_error_for(install_dir: str) -> Option<ManagedError> needs { std.sys.Fs } {
+    let marker = join_install(install_dir, INSTALL_MARKER_FILE)
+    let marker_kind = stat_kind(marker)
+    let marked = match marker_kind {
+        .Some(kind) => {
+            if kind != .File {
+                return .Some(managed_error(.Discovery, "installed local server marker is not a file: ${INSTALL_MARKER_FILE}"))
+            }
+            true
+        }
+        .None => false
+    }
+    let root = join_install(install_dir, MANAGED_SERVER_DIR)
+    let root_kind = stat_kind(root)
+    match root_kind {
+        .Some(kind) => {
+            if kind != .Dir {
+                return .Some(managed_error(.Discovery, "packaged local server is incomplete: ${MANAGED_SERVER_DIR} is not a directory"))
+            }
+        }
+        .None => {
+            if marked {
+                return .Some(managed_error(.Discovery, "installed local server is incomplete: missing ${MANAGED_SERVER_DIR} (${INSTALL_MARKER_FILE} marker is present)"))
+            }
+            return .None
+        }
+    }
+    for relative in [MANAGED_RUNTIME_REL, MANAGED_LAUNCHER_REL, MANAGED_SERVER_ENTRY_REL, MANAGED_WEB_ENTRY_REL] {
+        let path = join_install(install_dir, relative)
+        if !is_file(path) {
+            return .Some(managed_error(.Discovery, "packaged local server is incomplete: missing ${relative}"))
+        }
+    }
+    .None
+}
+
+pub fn discover_packaged_server(install_dir: str) -> Option<ServerPackage> needs { std.sys.Fs } fails { ManagedError } {
+    match discovery_error_for(install_dir) {
+        .Some(err) => fail ManagedError { kind: err.kind, message: err.message }
+        .None => {}
+    }
+    let root = join_install(install_dir, MANAGED_SERVER_DIR)
+    if !is_dir(root) {
+        return .None
+    }
+    .Some(ServerPackage.packaged(install_dir))
+}
+
+pub enum ServerInstallation {
+    Unbundled
+    Installed(ServerPackage)
+    DiscoveryFailed(ManagedError)
+}
+
+pub fn lookup_installation(install_dir: str) -> ServerInstallation needs { std.sys.Fs } {
+    let outcome: Result<Option<ServerPackage>, ManagedError> = try {
+        .Ok(discover_packaged_server(install_dir)?)
+    } catch {
+        ManagedError { kind, message } => .Err(ManagedError { kind: kind, message: message })
+    }
+    match move outcome {
+        .Ok(found) => match found {
+            .Some(package) => ServerInstallation.Installed(package)
+            .None => ServerInstallation.Unbundled
+        }
+        .Err(error) => ServerInstallation.DiscoveryFailed(error)
+    }
+}
+
+// Startup selection for the optional managed backend. Explicit CLI,
+// environment or saved targets always stay attached/external; deterministic
+// scenes never spawn anything. Only a discovered package without an explicit
+// target selects the owned managed origin (distinct Blood Anvil port).
+pub enum ManagedStartup {
+    External { origin: str }
+    DeterministicScene
+    Managed { package: ServerPackage, origin: str }
+    Development
+    DiscoveryFailed { error: ManagedError }
+}
+
+pub fn plan_managed_startup(
+    explicit_origin: Option<str>,
+    deterministic_scene: bool,
+    install_dir: str,
+) -> ManagedStartup needs { std.sys.Fs } {
+    match explicit_origin {
+        .Some(origin) => return ManagedStartup.External { origin: "${origin}" }
+        .None => {}
+    }
+    if deterministic_scene {
+        return ManagedStartup.DeterministicScene
+    }
+    match lookup_installation(install_dir) {
+        .Installed(package) => ManagedStartup.Managed { package: package, origin: "${MANAGED_ORIGIN}" }
+        .DiscoveryFailed(error) => ManagedStartup.DiscoveryFailed { error: error }
+        .Unbundled => ManagedStartup.Development
+    }
+}
