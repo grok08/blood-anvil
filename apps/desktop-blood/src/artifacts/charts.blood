@@ -1,0 +1,834 @@
+namespace anvil.artifacts
+
+// 08.01 chart artifact normalization, typed sorting, display formatting and CSV.
+// Mirrors apps/web/src/components/ChartArtifactView.tsx and the reference
+// anvil-client chart_data acceptance suite while remaining pure and host-free.
+
+@derive(Copy, Eq)
+pub enum SortDirection {
+    Asc
+    Desc
+}
+
+pub const CHART_PALETTE: [str; 6] = [
+    "var(--brand)",
+    "#38bdf8",
+    "#34d399",
+    "#a78bfa",
+    "#fb7185",
+    "#f97316",
+]
+
+pub struct NormalizedChartColumn {
+    pub key: str
+    pub label: str
+    pub column_type: Option<anvil.contracts.ChartColumnType> = .None
+}
+
+pub struct NormalizedChartSeries {
+    pub key: str
+    pub label: str
+    pub color: str
+}
+
+pub struct NormalizedChartSpec {
+    pub chart_type: anvil.contracts.ChartType
+    pub title: str
+    pub subtitle: Option<str> = .None
+    pub x_label: Option<str> = .None
+    pub y_label: Option<str> = .None
+    pub x_key: str
+    pub columns: Vec<NormalizedChartColumn>
+    pub series: Vec<NormalizedChartSeries>
+    pub rows: Vec<Map<str, anvil.contracts.ChartRowValue>>
+    pub sortable: bool
+    pub show_table: bool
+    pub export_csv: bool
+}
+
+pub struct ChartInputError {
+    pub message: str
+}
+
+pub struct ChartParseError {
+    pub error: str
+    pub formatted_source: str
+}
+
+pub enum ChartParseResult {
+    Ok(NormalizedChartSpec)
+    Err(ChartParseError)
+}
+
+pub fn chart_palette_color(index: u64) -> str {
+    CHART_PALETTE[index % 6].clone()
+}
+
+priv fn chart_type_from_text(text: str) -> Option<anvil.contracts.ChartType> {
+    match text {
+        "bar" => .Some(.Bar)
+        "line" => .Some(.Line)
+        "area" => .Some(.Area)
+        "pie" => .Some(.Pie)
+        "table" => .Some(.Table)
+        _ => .None
+    }
+}
+
+priv fn column_type_from_text(text: str) -> Option<anvil.contracts.ChartColumnType> {
+    match text {
+        "string" => .Some(.Text)
+        "number" => .Some(.Number)
+        "currency" => .Some(.Currency)
+        "percent" => .Some(.Percent)
+        "date" => .Some(.Date)
+        _ => .None
+    }
+}
+
+priv fn trimmed_opt(value: Option<str>) -> Option<str> {
+    if value is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { return .None }
+        return .Some(trimmed.clone())
+    }
+    .None
+}
+
+
+
+priv fn opt_string_field(node: std.json.DocNode, key: str) -> Option<str> fails { ChartInputError } {
+    if node.get(key) is .Some(field) {
+        if !field.is_str() {
+            fail ChartInputError { message: "${key}: expected a string" }
+        }
+        return .Some(field.as_str() ?? "")
+    }
+    .None
+}
+
+priv fn required_string_min1(node: std.json.DocNode, key: str) -> str fails { ChartInputError } {
+    if node.get(key) is .Some(field) {
+        if !field.is_str() {
+            fail ChartInputError { message: "${key}: expected a string" }
+        }
+        let text = field.as_str() ?? ""
+        if text.len() == 0u64 {
+            fail ChartInputError { message: "${key}: expected a non-empty string" }
+        }
+        return text
+    }
+    fail ChartInputError { message: "${key}: required field is missing" }
+}
+
+priv fn opt_bool_field(node: std.json.DocNode, key: str) -> Option<bool> fails { ChartInputError } {
+    if node.get(key) is .Some(field) {
+        if !field.is_bool() {
+            fail ChartInputError { message: "${key}: expected a boolean" }
+        }
+        return .Some(field.as_bool() ?? false)
+    }
+    .None
+}
+
+priv fn check_max_chars(value: str, limit: u64, key: str) fails { ChartInputError } {
+    if std.text.char_count(value) > limit {
+        fail ChartInputError { message: "${key}: must be at most ${limit} characters" }
+    }
+}
+
+priv fn parse_column_entry(entry: std.json.DocNode) -> NormalizedChartColumn fails { ChartInputError } {
+    if entry.is_str() {
+        let key = entry.as_str() ?? ""
+        if key.len() == 0u64 { fail ChartInputError { message: "columns: expected a non-empty string" } }
+        return NormalizedChartColumn { key: key.clone(), label: key.clone(), column_type: .None }
+    }
+    if !entry.is_object() { fail ChartInputError { message: "columns: expected a string or column object" } }
+    let key = required_string_min1(entry, "key")?
+    let label_opt = opt_string_field(entry, "label")?
+    let label = label_opt ?? key.clone()
+    let column_type: Option<anvil.contracts.ChartColumnType> = .None
+    if entry.get("type") is .Some(type_node) {
+        if !type_node.is_str() { fail ChartInputError { message: "columns.type: expected a string" } }
+        let type_text = type_node.as_str() ?? ""
+        match column_type_from_text(type_text) {
+            .Some(kind) => {
+                return NormalizedChartColumn { key: key.clone(), label: label.clone(), column_type: .Some(kind) }
+            }
+            .None => fail ChartInputError { message: "columns.type: invalid column type" }
+        }
+    }
+    NormalizedChartColumn { key: key.clone(), label: label.clone(), column_type }
+}
+
+priv fn parse_series_entry(entry: std.json.DocNode) -> anvil.contracts.ChartSeriesSpec fails { ChartInputError } {
+    if entry.is_str() {
+        let key = entry.as_str() ?? ""
+        if key.len() == 0u64 { fail ChartInputError { message: "series: expected a non-empty string" } }
+        return .Name(key)
+    }
+    if !entry.is_object() { fail ChartInputError { message: "series: expected a string or series object" } }
+    let key = required_string_min1(entry, "key")?
+    let label = opt_string_field(entry, "label")?
+    let color = opt_string_field(entry, "color")?
+    .Series(anvil.contracts.ChartSeries { key: key.clone(), label: label, color: color })
+}
+
+priv fn parse_chart_row(node: std.json.DocNode) -> Map<str, anvil.contracts.ChartRowValue> fails { ChartInputError } {
+    if !node.is_object() { fail ChartInputError { message: "rows: expected a row object" } }
+    let row: Map<str, anvil.contracts.ChartRowValue> = Map.new()
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        let key = field.key_str()
+        let value_node = match node.get(key) {
+            .Some(found) => found
+            .None => fail ChartInputError { message: "rows: missing field value" }
+        }
+        let cell: anvil.contracts.ChartRowValue = .Null
+        if value_node.is_null() {
+            cell = .Null
+        } else if value_node.is_str() {
+            let text = value_node.as_str() ?? ""
+            cell = .Text(text)
+        } else if value_node.is_number() {
+            let number = value_node.as_f64() ?? 0.0
+            if !std.f64.is_finite(number) {
+                fail ChartInputError { message: "rows: chart row numbers must be finite" }
+            }
+            cell = .Number(number)
+        } else if value_node.is_bool() {
+            let flag = value_node.as_bool() ?? false
+            cell = .Bool(flag)
+        } else {
+            fail ChartInputError { message: "rows: chart row values must be string, finite number, boolean or null" }
+        }
+        row.insert(move key, cell)
+    }
+    row
+}
+
+priv fn parse_rows_array(node: std.json.DocNode, key: str) -> Vec<Map<str, anvil.contracts.ChartRowValue>> fails { ChartInputError } {
+    if !node.is_array() { fail ChartInputError { message: "${key}: expected an array of chart rows" } }
+    if node.len() == 0u64 { fail ChartInputError { message: "${key}: expected at least one chart row" } }
+    let rows: Vec<Map<str, anvil.contracts.ChartRowValue>> = []
+    let elems = node.elems()
+    while elems.next(node) is .Some(elem) {
+        rows.push(parse_chart_row(elem)?)
+    }
+    rows
+}
+
+priv fn default_x_key(cols: Vec<NormalizedChartColumn>, row_list: Vec<Map<str, anvil.contracts.ChartRowValue>>) -> str {
+    for column in cols {
+        for row in row_list {
+            if row.get_cloned(column.key) is .Some(.Text(_)) {
+                return column.key.clone()
+            }
+        }
+    }
+    if cols.len() > 0u64 { return cols[0].key.clone() }
+    "label".clone()
+}
+
+priv fn series_label_from_columns(cols: Vec<NormalizedChartColumn>, key: str) -> str {
+    for column in cols {
+        if column.key == key { return column.label.clone() }
+    }
+    key.clone()
+}
+
+pub fn normalize_chart_node(root: std.json.DocNode) -> NormalizedChartSpec fails { ChartInputError } {
+    if !root.is_object() { fail ChartInputError { message: "chart: expected a JSON object" } }
+
+    let chart_type: anvil.contracts.ChartType = .Bar
+    if root.get("type") is .Some(type_node) {
+        if !type_node.is_str() { fail ChartInputError { message: "type: expected a chart type string" } }
+        let type_text = type_node.as_str() ?? ""
+        match chart_type_from_text(type_text) {
+            .Some(parsed) => chart_type = parsed
+            .None => fail ChartInputError { message: "type: invalid chart type" }
+        }
+    }
+
+    let title: Option<str> = .None
+    let title_field = opt_string_field(root, "title")?
+    if title_field is .Some(raw_title) {
+        let trimmed = raw_title.trim()
+        if trimmed.is_empty() { fail ChartInputError { message: "title: must not be blank" } }
+        check_max_chars(trimmed, 160u64, "title")?
+        title = .Some(trimmed.clone())
+    }
+    let subtitle: Option<str> = .None
+    let subtitle_field = opt_string_field(root, "subtitle")?
+    if subtitle_field is .Some(raw_subtitle) {
+        let trimmed = raw_subtitle.trim()
+        check_max_chars(trimmed, 320u64, "subtitle")?
+        subtitle = trimmed_opt(.Some(trimmed.clone()))
+    }
+    let x_label: Option<str> = .None
+    let x_label_field = opt_string_field(root, "xLabel")?
+    if x_label_field is .Some(raw_x_label) {
+        let trimmed = raw_x_label.trim()
+        check_max_chars(trimmed, 120u64, "xLabel")?
+        x_label = trimmed_opt(.Some(trimmed.clone()))
+    }
+    let y_label: Option<str> = .None
+    let y_label_field = opt_string_field(root, "yLabel")?
+    if y_label_field is .Some(raw_y_label) {
+        let trimmed = raw_y_label.trim()
+        check_max_chars(trimmed, 120u64, "yLabel")?
+        y_label = trimmed_opt(.Some(trimmed.clone()))
+    }
+    let explicit_x_key: Option<str> = .None
+    let raw_x_key = opt_string_field(root, "xKey")?
+    if raw_x_key is .Some(found_x_key) {
+        if found_x_key.len() == 0u64 { fail ChartInputError { message: "xKey: expected a non-empty string" } }
+        explicit_x_key = .Some(found_x_key.clone())
+    }
+
+    let columns: Vec<NormalizedChartColumn> = []
+    if root.get("columns") is .Some(columns_node) {
+        if !columns_node.is_array() { fail ChartInputError { message: "columns: expected an array" } }
+        let elems = columns_node.elems()
+        while elems.next(columns_node) is .Some(entry) {
+            columns.push(parse_column_entry(entry)?)
+        }
+    }
+    let explicit_series: Vec<anvil.contracts.ChartSeriesSpec> = []
+    if root.get("series") is .Some(series_node) {
+        if !series_node.is_array() { fail ChartInputError { message: "series: expected an array" } }
+        let elems = series_node.elems()
+        while elems.next(series_node) is .Some(entry) {
+            explicit_series.push(parse_series_entry(entry)?)
+        }
+    }
+
+    let data_rows: Option<Vec<Map<str, anvil.contracts.ChartRowValue>>> = .None
+    if root.get("data") is .Some(data_node) {
+        data_rows = .Some(parse_rows_array(data_node, "data")?)
+    }
+    let named_rows: Option<Vec<Map<str, anvil.contracts.ChartRowValue>>> = .None
+    if root.get("rows") is .Some(rows_node) {
+        named_rows = .Some(parse_rows_array(rows_node, "rows")?)
+    }
+    let rows: Vec<Map<str, anvil.contracts.ChartRowValue>> = []
+    if data_rows is .Some(found) {
+        rows = found.clone()
+    } else if named_rows is .Some(found) {
+        rows = found.clone()
+    } else {
+        fail ChartInputError { message: "data: expected at least one chart row in 'data' or 'rows'" }
+    }
+
+    let sortable_field = opt_bool_field(root, "sortable")?
+    let show_table_field = opt_bool_field(root, "showTable")?
+    let export_csv_field = opt_bool_field(root, "exportCsv")?
+    let sortable = sortable_field ?? true
+    let show_table = show_table_field ?? true
+    let export_csv = export_csv_field ?? true
+
+    // Derived columns use a stable lexicographic key order (reference Rust BTreeSet behavior).
+    let normalized_columns: Vec<NormalizedChartColumn> = []
+    if columns.len() > 0u64 {
+        for column in columns {
+            normalized_columns.push(column.clone())
+        }
+    } else {
+        let keys: Vec<str> = []
+        for row in rows {
+            // Row maps preserve first-seen order; collect keys not yet present.
+            for k in row.keys_view() {
+                let owned_key = k.clone()
+                if !keys.contains(owned_key.clone()) { keys.push(owned_key) }
+            }
+        }
+        // Insertion sort for deterministic lexicographic order.
+        let sorted: Vec<str> = []
+        for key in keys.clone() {
+            let placed = false
+            let out: Vec<str> = []
+            for existing in sorted {
+                if placed == false && std.text.cmp(key, existing) is .Less {
+                    out.push(key.clone())
+                    placed = true
+                }
+                out.push(existing.clone())
+            }
+            if placed == false { out.push(key.clone()) }
+            sorted = out
+        }
+        for key in sorted {
+            normalized_columns.push(NormalizedChartColumn { key: key.clone(), label: key.clone(), column_type: .None })
+        }
+    }
+
+    let x_key = explicit_x_key ?? default_x_key(normalized_columns, rows)
+
+    let raw_series: Vec<anvil.contracts.ChartSeriesSpec> = []
+    if explicit_series.len() > 0u64 {
+        for item in explicit_series { raw_series.push(item.clone()) }
+    } else {
+        for column in normalized_columns {
+            if column.key == x_key { continue }
+            let numeric = false
+            for row in rows {
+                if row.get_cloned(column.key) is .Some(.Number(_)) {
+                    numeric = true
+                    break
+                }
+            }
+            if numeric {
+                raw_series.push(.Series(anvil.contracts.ChartSeries {
+                    key: column.key.clone()
+                    label: .Some(column.label.clone())
+                    color: .None
+                }))
+            }
+        }
+    }
+
+    let series: Vec<NormalizedChartSeries> = []
+    let series_index: u64 = 0u64
+    for entry in raw_series {
+        let fallback_color = chart_palette_color(series_index)
+        match entry {
+            .Name(key) => {
+                let label = series_label_from_columns(normalized_columns, key)
+                series.push(NormalizedChartSeries { key: key.clone(), label: label.clone(), color: fallback_color.clone() })
+            }
+            .Series(item) => {
+                let label = match item.label.clone() {
+                    .Some(found) => found
+                    .None => item.key.clone()
+                }
+                let color = match item.color.clone() {
+                    .Some(found) => found
+                    .None => fallback_color.clone()
+                }
+                series.push(NormalizedChartSeries { key: item.key.clone(), label: label.clone(), color: color.clone() })
+            }
+        }
+        series_index += 1
+    }
+
+    let resolved_type = chart_type
+    if chart_type != .Table && series.len() == 0u64 {
+        resolved_type = .Table
+    }
+    let resolved_title = title ?? (if resolved_type == .Table { "Data table".clone() } else { "Chart".clone() })
+
+    NormalizedChartSpec {
+        chart_type: resolved_type
+        title: resolved_title.clone()
+        subtitle: subtitle
+        x_label: x_label
+        y_label: y_label
+        x_key: x_key.clone()
+        columns: normalized_columns
+        series: series
+        rows: rows
+        sortable: sortable
+        show_table: show_table
+        export_csv: export_csv
+    }
+}
+
+pub fn parse_chart_artifact(raw_content: str) -> ChartParseResult {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(raw_content)
+    match parsed {
+        .Err(e) => return .Err(ChartParseError { error: e.format(), formatted_source: raw_content.clone() })
+        .Ok(doc) => {
+            let spec_result: Result<NormalizedChartSpec, ChartInputError> = try normalize_chart_node(doc.root())
+            match spec_result {
+                .Ok(spec) => return .Ok(spec)
+                .Err(message) => {
+                    let pretty_result: Result<str, std.json.Bad> = try std.json.format_pretty(raw_content)
+                    let pretty = match pretty_result {
+                        .Ok(text) => text
+                        .Err(_) => raw_content.clone()
+                    }
+                    return .Err(ChartParseError { error: message.message.clone(), formatted_source: pretty })
+                }
+            }
+        }
+    }
+}
+
+pub fn chart_parse_ok(result: ChartParseResult) -> bool {
+    match result {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+pub fn chart_parse_spec(result: ChartParseResult) -> Option<NormalizedChartSpec> {
+    match result {
+        .Ok(spec) => .Some(spec.clone())
+        .Err(_) => .None
+    }
+}
+
+pub fn chart_parse_error(result: ChartParseResult) -> Option<ChartParseError> {
+    match result {
+        .Ok(_) => .None
+        .Err(error) => .Some(error.clone())
+    }
+}
+
+pub fn chart_parse_from_text(raw_content: str) -> Option<NormalizedChartSpec> {
+    chart_parse_spec(parse_chart_artifact(raw_content))
+}
+
+/// Formats a numeric chart value like JavaScript String(number) without trailing .0.
+pub fn chart_number_text(value: f64) -> str {
+    if !std.f64.is_finite(value) || value == 0.0 { return "0".clone() }
+    if value == std.f64.trunc(value) && std.f64.abs(value) < 1.0e15 {
+        let text = ""
+        std.text.push_i64(mut text, value.to_i64())
+        return text
+    }
+    let text = ""
+    std.text.push_f64_shortest(mut text, value)
+    let trimmed = text.trim()
+    if trimmed == "-0" || trimmed == "-0.0" { return "0".clone() }
+    if trimmed.ends_with(".0") {
+        return trimmed[..trimmed.len() - 2u64].clone()
+    }
+    trimmed.clone()
+}
+
+pub fn chart_value_to_string(value: Option<anvil.contracts.ChartRowValue>) -> str {
+    match value {
+        .None => "".clone()
+        .Some(.Null) => "".clone()
+        .Some(.Text(text)) => text.clone()
+        .Some(.Bool(flag)) => if flag { "true".clone() } else { "false".clone() }
+        .Some(.Number(number)) => chart_number_text(number)
+    }
+}
+
+/// Parses a chart cell like the web asNumber helper.
+pub fn chart_value_as_number(value: Option<anvil.contracts.ChartRowValue>) -> Option<f64> {
+    if value is .Some(found) {
+        match found {
+            .Number(number) => {
+                if std.f64.is_finite(number) { return .Some(number) }
+                return .None
+            }
+            .Text(text) => {
+                if text.trim().is_empty() { return .None }
+                let cleaned = ""
+                for c in text.chars() {
+                    if c == '$' || c == ',' || c == '%' { continue }
+                    std.text.push_scalar(mut cleaned, c)
+                }
+                let trimmed = cleaned.trim()
+                if trimmed.is_empty() { return .Some(0.0) }
+                let parsed = std.num.parse_f64(trimmed) catch { _ => return .None }
+                if std.f64.is_finite(parsed) { return .Some(parsed) }
+                return .None
+            }
+            .Bool(_) => return .None
+            .Null => return .None
+        }
+    }
+    .None
+}
+
+priv fn compare_chart_values(
+    left: Option<anvil.contracts.ChartRowValue>,
+    right: Option<anvil.contracts.ChartRowValue>,
+) -> Ordering {
+    let left_num = chart_value_as_number(left)
+    let right_num = chart_value_as_number(right)
+    if left_num is .Some(a) && right_num is .Some(b) {
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        return .Equal
+    }
+    std.text.cmp(chart_value_to_string(left), chart_value_to_string(right))
+}
+
+/// Sorts cloned rows by `column` with typed numeric ordering and stable ties.
+pub fn sort_chart_rows(
+    rows: Vec<Map<str, anvil.contracts.ChartRowValue>>,
+    column: str,
+    direction: SortDirection,
+) -> Vec<Map<str, anvil.contracts.ChartRowValue>> {
+    let sorted: Vec<Map<str, anvil.contracts.ChartRowValue>> = []
+    for row in rows {
+        sorted.push(row.clone())
+    }
+    // Stable insertion sort.
+    let n = sorted.len()
+    if n < 2u64 { return sorted }
+    let i: u64 = 1u64
+    while i < n {
+        let moved = sorted[i].clone()
+        let left_val = moved.get_cloned(column)
+        let j: u64 = i
+        while j > 0u64 {
+            let prev_val = sorted[j - 1u64].get_cloned(column)
+            let ordering = compare_chart_values(prev_val, left_val.clone())
+            let should_shift = match direction {
+                .Asc => ordering == .Greater
+                .Desc => ordering == .Less
+            }
+            if !should_shift { break }
+            let previous_row = sorted[j - 1u64].clone()
+            sorted[j] = previous_row
+            j -= 1u64
+        }
+        sorted[j] = moved
+        i += 1u64
+    }
+    sorted
+}
+
+pub fn sorted_chart_rows(
+    spec: NormalizedChartSpec,
+    column: Option<str>,
+    direction: SortDirection,
+) -> Vec<Map<str, anvil.contracts.ChartRowValue>> {
+    if column is .Some(col) && spec.sortable {
+        return sort_chart_rows(spec.rows.clone(), col, direction)
+    }
+    let out: Vec<Map<str, anvil.contracts.ChartRowValue>> = []
+    for row in spec.rows { out.push(row.clone()) }
+    out
+}
+
+pub fn escape_csv_text(text: str) -> str {
+    let needs_quote = false
+    for c in text.chars() {
+        if c == '"' || c == ',' || c == '\r' || c == '\n' {
+            needs_quote = true
+            break
+        }
+    }
+    if !needs_quote { return text.clone() }
+    let out = ""
+    out.push(r###"""###)
+    for c in text.chars() {
+        if c == '"' { out.push("\"") }
+        std.text.push_scalar(mut out, c)
+    }
+    out.push(r###"""###)
+    out
+}
+
+pub fn escape_csv_cell(value: Option<anvil.contracts.ChartRowValue>) -> str {
+    escape_csv_text(chart_value_to_string(value))
+}
+
+pub fn chart_spec_to_csv(spec: NormalizedChartSpec) -> str {
+    let out = ""
+    let first = true
+    for column in spec.columns {
+        if !first { out.push(",") }
+        out.push(escape_csv_text(column.label))
+        first = false
+    }
+    for row in spec.rows {
+        out.push(r###"
+"###)
+        let first_cell = true
+        for column in spec.columns {
+            if !first_cell { out.push(",") }
+            out.push(escape_csv_cell(row.get_cloned(column.key)))
+            first_cell = false
+        }
+    }
+    out
+}
+
+pub fn normalized_chart_to_csv(spec: NormalizedChartSpec) -> str {
+    chart_spec_to_csv(spec)
+}
+
+pub fn plain_chart_value_string(value: anvil.contracts.ChartRowValue) -> str {
+    match value {
+        .Text(text) => text.clone()
+        .Number(number) => chart_number_text(number)
+        .Bool(flag) => if flag { "true".clone() } else { "false".clone() }
+        .Null => "".clone()
+    }
+}
+
+priv fn group_thousands(digits: str) -> str {
+    if digits.is_empty() { return digits.clone() }
+    for c in digits.chars() {
+        if c < '0' || c > '9' { return digits.clone() }
+    }
+    let out = ""
+    let first = digits.len() % 3u64
+    if first > 0u64 {
+        out.push(digits[..first])
+    }
+    let at = first
+    let chunk_index: u64 = 0u64
+    while at < digits.len() {
+        if first > 0u64 || chunk_index > 0u64 { out.push(",") }
+        let end = std.num.min<u64>(at + 3u64, digits.len())
+        out.push(digits[at..end])
+        at = end
+        chunk_index += 1u64
+    }
+    out
+}
+
+pub fn format_plain_chart_number(text: str) -> str {
+    let sign = ""
+    let body = text.clone()
+    if text.starts_with("-") {
+        sign = "-"
+        body = text[1u64..].clone()
+    }
+    let dot: i64 = -1
+    for i in 0..body.len() {
+        if body.byte(i) == '.' {
+            dot = i.to_i64()
+            break
+        }
+    }
+    if dot >= 0 {
+        let cut = dot.to_u64()
+        let integer = body[..cut].clone()
+        let fraction = body[cut + 1u64..].clone()
+        // trim trailing zero characters
+        let end = fraction.len()
+        while end > 0u64 && fraction.byte(end - 1u64) == '0' { end -= 1u64 }
+        let frac = fraction[..end].clone()
+        let grouped = group_thousands(integer)
+        if frac.is_empty() { return "${sign}${grouped}" }
+        return "${sign}${grouped}.${frac}"
+    }
+    "${sign}${group_thousands(body)}"
+}
+
+pub fn format_currency_value(value: f64) -> str {
+    let finite = if std.f64.is_finite(value) { value } else { 0.0 }
+    let sign = if finite < 0.0 { "-" } else { "" }
+    let fixed = std.text.fmt_f64_fixed(std.f64.abs(finite), 2u64)
+    let dot: i64 = -1
+    for i in 0..fixed.len() {
+        if fixed.byte(i) == '.' {
+            dot = i.to_i64()
+            break
+        }
+    }
+    if dot >= 0 {
+        let cut = dot.to_u64()
+        let int_part = fixed[..cut].clone()
+        let frac_part = fixed[cut + 1u64..].clone()
+        let whole = group_thousands(int_part)
+        return "${sign}$$${whole}.${frac_part}"
+    }
+    let whole_all = group_thousands(fixed.clone())
+    "${sign}$$${whole_all}.00"
+}
+
+/// Formats one table cell like the web artifact view: em dash for missing/null,
+/// grouped numbers, $ currency and one-decimal percent.
+pub fn format_chart_cell(
+    value: Option<anvil.contracts.ChartRowValue>,
+    column_type: Option<anvil.contracts.ChartColumnType>,
+) -> str {
+    if value is .None { return "—".clone() }
+    match value {
+        .None => "—".clone()
+        .Some(.Null) => "—".clone()
+        .Some(.Text(text)) => text.clone()
+        .Some(.Bool(flag)) => if flag { "true".clone() } else { "false".clone() }
+        .Some(.Number(number)) => {
+            let number = if std.f64.is_finite(number) { number } else { 0.0 }
+            if column_type is .Some(.Currency) { return format_currency_value(number) }
+            if column_type is .Some(.Percent) {
+                return "${std.text.fmt_f64_fixed(number, 1u64)}%"
+            }
+            format_plain_chart_number(chart_number_text(number))
+        }
+    }
+}
+
+pub fn chart_category_label(
+    row: Map<str, anvil.contracts.ChartRowValue>,
+    x_key: str,
+    index: u64,
+) -> str {
+    if row.get_cloned(x_key) is .Some(found) {
+        match found {
+            .Null => return chart_index_label(index)
+            other => return plain_chart_value_string(other)
+        }
+    }
+    chart_index_label(index)
+}
+
+priv fn chart_index_label(index: u64) -> str {
+    let text = ""
+    std.text.push_u64(mut text, index + 1u64)
+    text
+}
+
+pub fn display_category_label(label: str) -> str {
+    if std.text.char_count(label) <= 12u64 { return label.clone() }
+    let out = ""
+    let taken: u64 = 0u64
+    for c in label.chars() {
+        if taken >= 11u64 { break }
+        std.text.push_scalar(mut out, c)
+        taken += 1u64
+    }
+    out.push("…")
+    out
+}
+
+pub fn chart_series_value(row: Map<str, anvil.contracts.ChartRowValue>, key: str) -> f64 {
+    chart_value_as_number(row.get_cloned(key)) ?? 0.0
+}
+
+pub fn chart_accessible_label(spec: NormalizedChartSpec, series_label: Option<str>) -> str {
+    let label = spec.title.clone()
+    if series_label is .Some(series) {
+        label.push(" — ")
+        label.push(series)
+    }
+    if spec.x_label is .Some(x) && spec.y_label is .Some(y) {
+        label.push(" (x: ")
+        label.push(x)
+        label.push(", y: ")
+        label.push(y)
+        label.push(")")
+    } else if spec.x_label is .Some(x) {
+        label.push(" (x: ")
+        label.push(x)
+        label.push(")")
+    } else if spec.y_label is .Some(y) {
+        label.push(" (y: ")
+        label.push(y)
+        label.push(")")
+    }
+    label
+}
+
+pub fn format_chart_tick(value: f64) -> str {
+    let abs = std.f64.abs(value)
+    if abs >= 1_000_000.0 {
+        return "${std.text.fmt_f64_fixed(value / 1_000_000.0, 1u64)}M"
+    }
+    if abs >= 1_000.0 {
+        return "${std.text.fmt_f64_fixed(value / 1_000.0, 1u64)}k"
+    }
+    if value == std.f64.trunc(value) { return chart_number_text(value) }
+    std.text.fmt_f64_fixed(value, 1u64)
+}
+
+pub fn chart_value_display(value: Option<anvil.contracts.ChartRowValue>) -> str {
+    match value {
+        .None => "—".clone()
+        .Some(.Null) => "—".clone()
+        .Some(.Number(number)) => chart_number_text(number)
+        .Some(other) => plain_chart_value_string(other)
+    }
+}

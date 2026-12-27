@@ -1,0 +1,1256 @@
+namespace anvil.artifacts
+
+// 08.04 bounded inert static SVG preflight, geometry extraction and preview
+// store. No active content, external reference or network access is allowed.
+
+pub const MAX_SVG_PREVIEW_BYTES: u64 = 524288u64
+pub const SVG_PREVIEW_MAX_SIDE: u32 = 512u32
+pub const MAX_SVG_PREVIEW_CACHE: u64 = 24u64
+pub const MAX_SVG_PREVIEW_DIAGNOSTICS: u64 = 64u64
+
+pub const MAX_SVG_ELEMENTS: u64 = 4096u64
+pub const MAX_SVG_DEPTH: u64 = 64u64
+pub const MAX_SVG_TRIANGLES: u64 = 120u64
+pub const MAX_SVG_STROKES: u64 = 220u64
+pub const MAX_SVG_POINTS_PER_SHAPE: u64 = 512u64
+
+pub struct SvgPoint {
+    pub x: f32
+    pub y: f32
+}
+
+pub struct SvgStop {
+    pub offset: f32
+    pub color: ui.Color
+    pub opacity: f32 = 1.0
+}
+
+pub enum SvgPaint {
+    None
+    Solid(ui.Color)
+    LinearGradient {
+        stops: Vec<SvgStop>,
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        object_units: bool,
+    }
+}
+
+pub struct SvgFill {
+    pub points: Vec<SvgPoint>
+    pub paint: SvgPaint
+    pub opacity: f32
+}
+
+pub struct SvgStroke {
+    pub points: Vec<SvgPoint>
+    pub closed: bool
+    pub color: ui.Color
+    pub width: f32
+    pub opacity: f32
+}
+
+pub struct SvgPreview {
+    pub width: u32
+    pub height: u32
+    pub fills: Vec<SvgFill>
+    pub strokes: Vec<SvgStroke>
+}
+
+pub enum SvgPreviewOutcome {
+    Rendered(SvgPreview)
+    Rejected(str)
+}
+
+pub struct SvgPreviewDiagnostic {
+    pub key: str
+    pub rendered: bool
+    pub width: u32
+    pub height: u32
+    pub reason: Option<str> = .None
+}
+
+pub struct SvgCacheEntry {
+    pub key: str
+    pub outcome: SvgPreviewOutcome
+}
+
+// ---------------------------------------------------------------------------
+// Fail-closed static SVG preflight
+// ---------------------------------------------------------------------------
+
+const ALLOWED_SVG_ELEMENTS: [str; 18] = [
+    "svg", "g", "defs", "title", "desc", "rect", "circle", "ellipse", "line",
+    "polyline", "polygon", "path", "lineargradient", "radialgradient", "stop",
+    "clippath", "mask", "marker",
+]
+
+const ACTIVE_SVG_ELEMENTS: [str; 23] = [
+    "script", "foreignobject", "iframe", "object", "embed", "link", "meta",
+    "base", "audio", "video", "canvas", "handler", "listener", "animate",
+    "animatetransform", "animatemotion", "animatecolor", "set", "discard",
+    "style", "image", "feimage", "use",
+]
+
+const FORBIDDEN_COMPACT_REFERENCES: [str; 13] = [
+    "javascript:", "vbscript:", "data:", "file:", "ftp:", "blob:",
+    "filesystem:", "about:", "expression(", "@import", "-moz-binding",
+    "behavior:", "url(data:",
+]
+
+priv fn svg_clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
+    if value < lo { return lo }
+    if value > hi { return hi }
+    value
+}
+
+priv fn svg_max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+priv fn svg_contains(list: [str], value: str) -> bool {
+    for item in list {
+        if item == value { return true }
+    }
+    false
+}
+
+priv fn svg_ascii_lower(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_scalar(mut out, c + 32u32)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn svg_check_entities(value: str) -> Result<(), str> {
+    let i: u64 = 0u64
+    while i < value.len() {
+        if value.byte(i) == '&' {
+            let close = value.find_from(";", i + 1u64) catch { _ =>
+                return .Err("SVG attribute contains an unterminated entity")
+            }
+            let name = value[i + 1u64..close]
+            if name != "amp" && name != "lt" && name != "gt" && name != "quot" && name != "apos" {
+                return .Err("SVG entity &${name}; is not supported")
+            }
+            i = close + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    .Ok(())
+}
+
+priv fn svg_validate_attribute(tag: str, raw_attr: str, value: str) -> Result<(), str> {
+    let attr = svg_ascii_lower(raw_attr)
+    let colon = attr.find(":") catch { _ => attr.len() }
+    let local = attr.clone()
+    if colon < attr.len() {
+        local = attr[colon + 1u64..].clone()
+    }
+    if attr.starts_with("on") || local.starts_with("on") {
+        return .Err("event handler attribute on <${tag}> is not allowed")
+    }
+    if attr == "xmlns" {
+        if value == "http://www.w3.org/2000/svg" {
+            return .Ok(())
+        }
+        return .Err("invalid xmlns on <${tag}>")
+    }
+    if attr == "xmlns:xlink" {
+        if value == "http://www.w3.org/1999/xlink" {
+            return .Ok(())
+        }
+        return .Err("invalid xmlns:xlink on <${tag}>")
+    }
+    if local == "href" || attr == "src" || attr == "action" || attr == "formaction" || attr == "poster" || attr == "data" || attr == "background" || attr == "dynsrc" || attr == "lowsrc" {
+        return .Err("reference attribute is not allowed in static SVG on <${tag}>")
+    }
+    if attr == "filter" || attr == "mask" || local.starts_with("marker") {
+        return .Err("resource attribute is not supported on <${tag}>")
+    }
+    let value_len = value.len()
+    for i in 0..value_len {
+        if value.byte(i) == '\\' {
+            return .Err("CSS escape sequences in attribute are not supported")
+        }
+    }
+    if attr == "style" {
+        let compact_style = svg_ascii_lower(value)
+        if compact_style.contains("url(") {
+            return .Err("CSS url() references in style on <${tag}> are not supported")
+        }
+        return .Err("style attribute is not supported on <${tag}>")
+    }
+    match svg_check_entities(value) {
+        .Err(reason) => return .Err(reason)
+        .Ok(_) => {}
+    }
+    let compact = ""
+    for c in value.chars() {
+        let ws = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c < 0x20u32
+        if ws { continue }
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_scalar(mut compact, c + 32u32)
+        } else {
+            std.text.push_scalar(mut compact, c)
+        }
+    }
+    for bad in FORBIDDEN_COMPACT_REFERENCES {
+        if compact.contains(bad) {
+            return .Err("disallowed reference ${bad} in attribute on <${tag}>")
+        }
+    }
+    if compact.contains("http:") || compact.contains("https:") {
+        return .Err("external URL in attribute is not allowed on <${tag}>")
+    }
+    if compact.contains("url(") {
+        let at: u64 = 0u64
+        while at < compact.len() {
+            let found = compact.find_from("url(", at) catch { _ => break }
+            let after = found + 4u64
+            let close = compact.find_from(")", after) catch { _ =>
+                return .Err("malformed url() reference on <${tag}>")
+            }
+            let target = compact[after..close].trim()
+            if target.starts_with("#") && target.len() > 1u64 {
+                let id = target[1u64..]
+                if svg_local_id_ok(id) {
+                    at = close + 1u64
+                    continue
+                }
+            }
+            return .Err("only local url(#id) references are supported on <${tag}>")
+        }
+    }
+    .Ok(())
+}
+
+priv fn svg_local_id_ok(id: str) -> bool {
+    if id.is_empty() { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == ':'
+        if !ok { return false }
+    }
+    true
+}
+
+/// Fail-closed static SVG preflight matching the reference accept/reject rules.
+pub fn validate_static_svg(content: str) -> Result<(), str> {
+    if content.trim().is_empty() { return .Err("SVG source is empty") }
+    if content.len() > MAX_SVG_PREVIEW_BYTES {
+        return .Err("SVG source exceeds the ${MAX_SVG_PREVIEW_BYTES} byte preview limit")
+    }
+    for i in 0..content.len() {
+        let b = content.byte(i)
+        if b == 0u8 || (b < 0x20u8 && b != '\t' && b != '\n' && b != '\r') {
+            return .Err("SVG source contains control characters")
+        }
+    }
+    let len = content.len()
+    let mut_index: u64 = 0u64
+    if len >= 3u64 && content.byte(0u64) == 239u8 && content.byte(1u64) == 187u8 && content.byte(2u64) == 191u8 {
+        mut_index = 3u64
+    }
+    let seen_root = false
+    let seen_xml = false
+    let elements: u64 = 0u64
+    let depth: u64 = 0u64
+    while mut_index < len {
+        if content.byte(mut_index) != '<' {
+            mut_index += 1u64
+            continue
+        }
+        if std.text.matches_at(content, mut_index, "<!--") {
+            let close = content.find_from("-->", mut_index + 4u64) catch { _ =>
+                return .Err("SVG comment is not terminated")
+            }
+            mut_index = close + 3u64
+            continue
+        }
+        if std.text.matches_at(content, mut_index, "<?") {
+            let close = content.find_from("?>", mut_index + 2u64) catch { _ =>
+                return .Err("SVG processing instruction is not terminated")
+            }
+            let instruction = content[mut_index + 2u64..close].trim_start()
+            let lower = svg_ascii_lower(instruction)
+            let is_xml = lower == "xml" || lower.starts_with("xml ") || lower.starts_with(r###"xml	"###) || lower.starts_with(r###"xml
+"###) || lower.starts_with(r###"xml"###)
+            if !is_xml || seen_xml || seen_root || elements > 0u64 {
+                return .Err("only a leading XML declaration is supported in SVG")
+            }
+            seen_xml = true
+            mut_index = close + 2u64
+            continue
+        }
+        if std.text.matches_at(content, mut_index, "<!") {
+            return .Err("SVG declarations, entities and CDATA are not supported")
+        }
+        if std.text.matches_at(content, mut_index, "</") {
+            let close = content.find_from(">", mut_index + 2u64) catch { _ =>
+                return .Err("SVG closing tag is not terminated")
+            }
+            if depth == 0u64 { return .Err("SVG has an unexpected closing tag") }
+            depth -= 1u64
+            mut_index = close + 1u64
+            continue
+        }
+        let mut_cursor = mut_index + 1u64
+        while mut_cursor < len {
+            let b = content.byte(mut_cursor)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' || b == '>' { break }
+            mut_cursor += 1u64
+        }
+        if mut_cursor == mut_index + 1u64 { return .Err("SVG contains a malformed tag") }
+        let raw_name = content[mut_index + 1u64..mut_cursor].clone()
+        if raw_name.contains(":") {
+            return .Err("namespace-prefixed SVG element <${raw_name}> is not supported")
+        }
+        let name = svg_ascii_lower(raw_name)
+        if svg_contains(ACTIVE_SVG_ELEMENTS, name) {
+            return .Err("active or externally referenced SVG element <${name}> is not allowed")
+        }
+        if !svg_contains(ALLOWED_SVG_ELEMENTS, name) {
+            return .Err("unsupported SVG element <${name}>")
+        }
+        if !seen_root {
+            if name != "svg" { return .Err("SVG root element must be <svg>") }
+            seen_root = true
+        }
+        elements += 1u64
+        if elements > MAX_SVG_ELEMENTS {
+            return .Err("SVG exceeds the ${MAX_SVG_ELEMENTS} element preview limit")
+        }
+        depth += 1u64
+        if depth > MAX_SVG_DEPTH {
+            return .Err("SVG exceeds the ${MAX_SVG_DEPTH} level depth limit")
+        }
+        let self_closing = false
+        loop {
+            while mut_cursor < len {
+                let b = content.byte(mut_cursor)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+                    mut_cursor += 1u64
+                } else {
+                    break
+                }
+            }
+            if mut_cursor >= len { return .Err("SVG tag is not terminated") }
+            if content.byte(mut_cursor) == '>' {
+                mut_cursor += 1u64
+                break
+            }
+            if content.byte(mut_cursor) == '/' {
+                if mut_cursor + 1u64 < len && content.byte(mut_cursor + 1u64) == '>' {
+                    self_closing = true
+                    mut_cursor += 2u64
+                    break
+                }
+                return .Err("malformed self-closing SVG tag")
+            }
+            let attr_start = mut_cursor
+            while mut_cursor < len {
+                let b = content.byte(mut_cursor)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '=' || b == '>' || b == '/' { break }
+                mut_cursor += 1u64
+            }
+            if mut_cursor == attr_start { return .Err("malformed SVG attribute") }
+            let raw_attr = content[attr_start..mut_cursor].clone()
+            while mut_cursor < len {
+                let b = content.byte(mut_cursor)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' { mut_cursor += 1u64 } else { break }
+            }
+            if mut_cursor >= len || content.byte(mut_cursor) != '=' {
+                return .Err("SVG attributes must have values")
+            }
+            mut_cursor += 1u64
+            while mut_cursor < len {
+                let b = content.byte(mut_cursor)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' { mut_cursor += 1u64 } else { break }
+            }
+            if mut_cursor >= len { return .Err("SVG attribute value is missing") }
+            let quote = content.byte(mut_cursor)
+            if quote != '"' && quote != '\'' {
+                return .Err("SVG attribute values must be quoted")
+            }
+            mut_cursor += 1u64
+            let value_start = mut_cursor
+            while mut_cursor < len && content.byte(mut_cursor) != quote {
+                if content.byte(mut_cursor) == '<' {
+                    return .Err("SVG attribute value contains an unescaped '<'")
+                }
+                mut_cursor += 1u64
+            }
+            if mut_cursor >= len { return .Err("SVG attribute value is not terminated") }
+            let value = content[value_start..mut_cursor].clone()
+            mut_cursor += 1u64
+            match svg_validate_attribute(name, raw_attr, value) {
+                .Err(reason) => return .Err(reason)
+                .Ok(_) => {}
+            }
+        }
+        if self_closing { depth -= 1u64 }
+        mut_index = mut_cursor
+    }
+    if !seen_root { return .Err("SVG must contain a root <svg> element") }
+    if depth != 0u64 { return .Err("SVG has unclosed elements") }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Geometry extraction for the bounded native vector preview
+// ---------------------------------------------------------------------------
+
+struct SvgTag {
+    name: str
+    attrs: Vec<(str, str)> = []
+    closing: bool = false
+    self_closing: bool = false
+}
+
+struct SvgGradient {
+    stops: Vec<SvgStop> = []
+    x1: f32 = 0.0
+    y1: f32 = 0.0
+    x2: f32 = 1.0
+    y2: f32 = 0.0
+    object_units: bool = true
+}
+
+struct SvgContext {
+    fill: SvgPaint = .Solid(ui.Color.srgb(0u8, 0u8, 0u8, 1.0))
+    stroke: Option<ui.Color> = .None
+    stroke_width: f32 = 1.0
+    opacity: f32 = 1.0
+    tx: f32 = 0.0
+    ty: f32 = 0.0
+    hidden: bool = false
+    gradient_id: Option<str> = .None
+}
+
+priv fn svg_attr(tag: SvgTag, key: str) -> Option<str> {
+    for pair in tag.attrs {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn svg_parse_tags(content: str) -> Vec<SvgTag> {
+    let tags: Vec<SvgTag> = []
+    let n = content.len()
+    let i: u64 = 0u64
+    while i < n {
+        if content.byte(i) != '<' { i += 1u64; continue }
+        if std.text.matches_at(content, i, "<!--") {
+            let close = content.find_from("-->", i + 4u64) catch { _ => n - 3u64 }
+            i = close + 3u64
+            continue
+        }
+        if std.text.matches_at(content, i, "<?") {
+            let close = content.find_from("?>", i + 2u64) catch { _ => n - 2u64 }
+            i = close + 2u64
+            continue
+        }
+        if std.text.matches_at(content, i, "</") {
+            let close = content.find_from(">", i + 2u64) catch { _ => n - 1u64 }
+            let name = svg_ascii_lower(content[i + 2u64..close].trim())
+            tags.push(SvgTag { name: name.clone(), closing: true })
+            i = close + 1u64
+            continue
+        }
+        let mut_cursor = i + 1u64
+        while mut_cursor < n {
+            let b = content.byte(mut_cursor)
+            if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' || b == '>' { break }
+            mut_cursor += 1u64
+        }
+        let name = svg_ascii_lower(content[i + 1u64..mut_cursor])
+        let attrs: Vec<(str, str)> = []
+        let self_closing = false
+        loop {
+            while mut_cursor < n {
+                let b = content.byte(mut_cursor)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' { mut_cursor += 1u64 } else { break }
+            }
+            if mut_cursor >= n { break }
+            if content.byte(mut_cursor) == '>' {
+                mut_cursor += 1u64
+                break
+            }
+            if content.byte(mut_cursor) == '/' {
+                self_closing = true
+                mut_cursor += 2u64
+                break
+            }
+            let attr_start = mut_cursor
+            while mut_cursor < n {
+                let b = content.byte(mut_cursor)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '=' || b == '>' || b == '/' { break }
+                mut_cursor += 1u64
+            }
+            let raw_attr = content[attr_start..mut_cursor].clone()
+            while mut_cursor < n {
+                let b = content.byte(mut_cursor)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' { mut_cursor += 1u64 } else { break }
+            }
+            if mut_cursor < n && content.byte(mut_cursor) == '=' { mut_cursor += 1u64 }
+            while mut_cursor < n {
+                let b = content.byte(mut_cursor)
+                if b == ' ' || b == '\t' || b == '\n' || b == '\r' { mut_cursor += 1u64 } else { break }
+            }
+            let quote = content.byte(mut_cursor)
+            mut_cursor += 1u64
+            let value_start = mut_cursor
+            while mut_cursor < n && content.byte(mut_cursor) != quote { mut_cursor += 1u64 }
+            let value = content[value_start..mut_cursor].clone()
+            mut_cursor += 1u64
+            attrs.push((svg_ascii_lower(raw_attr), value))
+        }
+        tags.push(SvgTag { name: name.clone(), attrs: attrs, self_closing: self_closing })
+        i = mut_cursor
+    }
+    tags
+}
+
+priv fn svg_parse_number(text: str) -> Result<f32, str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Err("SVG number is empty") }
+    let raw = if trimmed.ends_with("px") { trimmed[..trimmed.len() - 2u64].trim() } else { trimmed }
+    let parsed = std.num.parse_f64(raw) catch { _ => return .Err("SVG number is malformed") }
+    if !std.f64.is_finite(parsed) { return .Err("SVG number is not finite") }
+    let value = parsed.to_f32()
+    if !std.f32.is_finite(value) { return .Err("SVG number is not finite") }
+    .Ok(value)
+}
+
+priv fn svg_parse_paint(text: str, gradients: Map<str, SvgGradient>) -> Result<SvgPaint, str> {
+    let trimmed = text.trim()
+    if trimmed == "none" { return .Ok(.None) }
+    if trimmed.starts_with("url(#") && trimmed.ends_with(")") {
+        let id = trimmed[5u64..trimmed.len() - 1u64].trim()
+        if gradients.get_cloned(id) is .Some(grad) {
+            return .Ok(.LinearGradient {
+                stops: grad.stops.clone()
+                x1: grad.x1
+                y1: grad.y1
+                x2: grad.x2
+                y2: grad.y2
+                object_units: grad.object_units
+            })
+        }
+        return .Err("SVG references an unknown gradient")
+    }
+    if trimmed.starts_with("#") {
+        let hex = trimmed[1u64..]
+        if hex.len() == 3u64 {
+            let r = svg_hex_nibble(hex.byte(0u64))
+            let g = svg_hex_nibble(hex.byte(1u64))
+            let b = svg_hex_nibble(hex.byte(2u64))
+            if r < 0 || g < 0 || b < 0 { return .Err("SVG color is invalid") }
+            let rv = (r.to_u64() * 17u64).to_u8()
+            let gv = (g.to_u64() * 17u64).to_u8()
+            let bv = (b.to_u64() * 17u64).to_u8()
+            return .Ok(.Solid(ui.Color.srgb(rv, gv, bv, 1.0)))
+        }
+        if hex.len() == 6u64 {
+            let r = svg_hex_byte(hex.byte(0u64), hex.byte(1u64))
+            let g = svg_hex_byte(hex.byte(2u64), hex.byte(3u64))
+            let b = svg_hex_byte(hex.byte(4u64), hex.byte(5u64))
+            if r < 0 || g < 0 || b < 0 { return .Err("SVG color is invalid") }
+            return .Ok(.Solid(ui.Color.srgb(r.to_u8(), g.to_u8(), b.to_u8(), 1.0)))
+        }
+        return .Err("SVG hex color is invalid")
+    }
+    let lower = svg_ascii_lower(trimmed)
+    let named = svg_named_color(lower)
+    if named is .Some(color) { return .Ok(.Solid(color)) }
+    .Err("SVG color '${trimmed}' is not supported")
+}
+
+priv fn svg_hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn svg_hex_byte(hi: u8, lo: u8) -> i32 {
+    let h = svg_hex_nibble(hi)
+    let l = svg_hex_nibble(lo)
+    if h < 0 || l < 0 { return -1 }
+    h * 16 + l
+}
+
+priv fn svg_named_color(lower: str) -> Option<ui.Color> {
+    match lower {
+        "black" => .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0))
+        "white" => .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+        "red" => .Some(ui.Color.srgb(255u8, 0u8, 0u8, 1.0))
+        "green" => .Some(ui.Color.srgb(0u8, 128u8, 0u8, 1.0))
+        "blue" => .Some(ui.Color.srgb(0u8, 0u8, 255u8, 1.0))
+        "gray" | "grey" => .Some(ui.Color.srgb(128u8, 128u8, 128u8, 1.0))
+        "transparent" => .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.0))
+        "yellow" => .Some(ui.Color.srgb(255u8, 255u8, 0u8, 1.0))
+        "orange" => .Some(ui.Color.srgb(255u8, 165u8, 0u8, 1.0))
+        "purple" => .Some(ui.Color.srgb(128u8, 0u8, 128u8, 1.0))
+        "teal" => .Some(ui.Color.srgb(0u8, 128u8, 128u8, 1.0))
+        _ => .None
+    }
+}
+
+priv fn svg_parse_opacity(text: str) -> Result<f32, str> {
+    let trimmed = text.trim()
+    if trimmed.ends_with("%") {
+        let number = svg_parse_number(trimmed[..trimmed.len() - 1u64])?
+        return .Ok(svg_clamp_f32(number / 100.0, 0.0, 1.0))
+    }
+    let number = svg_parse_number(trimmed)?
+    .Ok(svg_clamp_f32(number, 0.0, 1.0))
+}
+
+priv fn svg_parse_points(text: str) -> Result<Vec<SvgPoint>, str> {
+    let nums: Vec<f32> = []
+    let mut_i: u64 = 0u64
+    while mut_i < text.len() {
+        while mut_i < text.len() {
+            let b = text.byte(mut_i)
+            if b == ' ' || b == ',' || b == '\t' || b == '\n' || b == '\r' { mut_i += 1u64 } else { break }
+        }
+        if mut_i >= text.len() { break }
+        let start = mut_i
+        while mut_i < text.len() {
+            let b = text.byte(mut_i)
+            if b == ' ' || b == ',' || b == '\t' || b == '\n' || b == '\r' { break }
+            mut_i += 1u64
+        }
+        nums.push(svg_parse_number(text[start..mut_i])?)
+        if nums.len() > MAX_SVG_POINTS_PER_SHAPE * 2u64 { return .Err("SVG points exceed the bounded complexity limit") }
+    }
+    if nums.len() % 2u64 != 0u64 || nums.len() < 4u64 {
+        return .Err("SVG points must contain at least two pairs")
+    }
+    let points: Vec<SvgPoint> = []
+    let k: u64 = 0u64
+    while k + 1u64 < nums.len() {
+        points.push(SvgPoint { x: nums[k], y: nums[k + 1u64] })
+        k += 2u64
+    }
+    .Ok(points)
+}
+
+priv fn svg_translate(points: Vec<SvgPoint>, tx: f32, ty: f32, scale: f32, ox: f32, oy: f32) -> Vec<SvgPoint> {
+    let out: Vec<SvgPoint> = []
+    for point in points {
+        out.push(SvgPoint { x: (point.x - ox) * scale + tx * scale, y: (point.y - oy) * scale + ty * scale })
+    }
+    out
+}
+
+priv fn svg_parse_translate(text: str) -> Result<(f32, f32), str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Ok((0.0, 0.0)) }
+    if !trimmed.starts_with("translate(") || !trimmed.ends_with(")") {
+        return .Err("unsupported SVG transform")
+    }
+    let inner = trimmed[10u64..trimmed.len() - 1u64].trim()
+    let comma = inner.find(",") catch { _ => inner.len() }
+    if comma < inner.len() {
+        let tx = svg_parse_number(inner[..comma])?
+        let ty = svg_parse_number(inner[comma + 1u64..])?
+        return .Ok((tx, ty))
+    }
+    let mut_i: u64 = 0u64
+    while mut_i < inner.len() {
+        let b = inner.byte(mut_i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { break }
+        mut_i += 1u64
+    }
+    let tx = svg_parse_number(inner[..mut_i])?
+    let ty = if mut_i < inner.len() { svg_parse_number(inner[mut_i..])? } else { 0.0 }
+    .Ok((tx, ty))
+}
+
+priv fn svg_path_polylines(d: str) -> Result<Vec<(Vec<SvgPoint>, bool)>, str> {
+    let result: Vec<(Vec<SvgPoint>, bool)> = []
+    let poly: Vec<SvgPoint> = []
+    let cur = SvgPoint { x: 0.0, y: 0.0 }
+    let start = SvgPoint { x: 0.0, y: 0.0 }
+    let cmd: u8 = 0u8
+    let i: u64 = 0u64
+    while i < d.len() {
+        while i < d.len() {
+            let b = d.byte(i)
+            if b == ' ' || b == ',' || b == '\t' || b == '\n' || b == '\r' { i += 1u64 } else { break }
+        }
+        if i >= d.len() { break }
+        let b = d.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+            if b != 'M' && b != 'm' && b != 'L' && b != 'l' && b != 'H' && b != 'h' && b != 'V' && b != 'v' && b != 'Z' && b != 'z' {
+                return .Err("unsupported SVG path command")
+            }
+            if b == 'Z' || b == 'z' {
+                if poly.len() > 0u64 {
+                    let copy: Vec<SvgPoint> = []
+                    for p in poly { copy.push(SvgPoint { x: p.x, y: p.y }) }
+                    result.push((copy, true))
+                    poly.clear()
+                }
+                cur = SvgPoint { x: start.x, y: start.y }
+                cmd = b
+                i += 1u64
+                continue
+            }
+            cmd = b
+            i += 1u64
+            continue
+        }
+        // Parse a number.
+        let num_start = i
+        if b == '+' || b == '-' { i += 1u64 }
+        let mut_digits = false
+        while i < d.len() {
+            let c = d.byte(i)
+            if c >= '0' && c <= '9' { mut_digits = true; i += 1u64 } else { break }
+        }
+        if i < d.len() && d.byte(i) == '.' {
+            i += 1u64
+            while i < d.len() {
+                let c = d.byte(i)
+                if c >= '0' && c <= '9' { mut_digits = true; i += 1u64 } else { break }
+            }
+        }
+        if !mut_digits { return .Err("SVG path number is malformed") }
+        if i < d.len() && (d.byte(i) == 'e' || d.byte(i) == 'E') {
+            i += 1u64
+            if i < d.len() && (d.byte(i) == '+' || d.byte(i) == '-') { i += 1u64 }
+            while i < d.len() {
+                let c = d.byte(i)
+                if c >= '0' && c <= '9' { i += 1u64 } else { break }
+            }
+        }
+        let first_num = svg_parse_number(d[num_start..i])?
+        match cmd {
+            'M' | 'm' | 'L' | 'l' => {
+                // need second number
+                while i < d.len() {
+                    let c = d.byte(i)
+                    if c == ' ' || c == ',' || c == '\t' || c == '\n' || c == '\r' { i += 1u64 } else { break }
+                }
+                let num2_start = i
+                if i < d.len() && (d.byte(i) == '+' || d.byte(i) == '-') { i += 1u64 }
+                let mut_d2 = false
+                while i < d.len() {
+                    let c = d.byte(i)
+                    if c >= '0' && c <= '9' { mut_d2 = true; i += 1u64 } else { break }
+                }
+                if i < d.len() && d.byte(i) == '.' {
+                    i += 1u64
+                    while i < d.len() {
+                        let c = d.byte(i)
+                        if c >= '0' && c <= '9' { mut_d2 = true; i += 1u64 } else { break }
+                    }
+                }
+                if !mut_d2 { return .Err("SVG path coordinate is malformed") }
+                let second_num = svg_parse_number(d[num2_start..i])?
+                if cmd == 'M' || cmd == 'm' {
+                    if poly.len() > 0u64 {
+                        let copy: Vec<SvgPoint> = []
+                        for p in poly { copy.push(SvgPoint { x: p.x, y: p.y }) }
+                        result.push((copy, false))
+                        poly.clear()
+                    }
+                    if cmd == 'M' {
+                        cur = SvgPoint { x: first_num, y: second_num }
+                    } else {
+                        cur = SvgPoint { x: cur.x + first_num, y: cur.y + second_num }
+                    }
+                    start = SvgPoint { x: cur.x, y: cur.y }
+                    poly.push(SvgPoint { x: cur.x, y: cur.y })
+                } else {
+                    if cmd == 'L' {
+                        cur = SvgPoint { x: first_num, y: second_num }
+                    } else {
+                        cur = SvgPoint { x: cur.x + first_num, y: cur.y + second_num }
+                    }
+                    poly.push(SvgPoint { x: cur.x, y: cur.y })
+                }
+            }
+            'H' | 'h' => {
+                if cmd == 'H' { cur = SvgPoint { x: first_num, y: cur.y } }
+                else { cur = SvgPoint { x: cur.x + first_num, y: cur.y } }
+                poly.push(SvgPoint { x: cur.x, y: cur.y })
+            }
+            'V' | 'v' => {
+                if cmd == 'V' { cur = SvgPoint { x: cur.x, y: first_num } }
+                else { cur = SvgPoint { x: cur.x, y: cur.y + first_num } }
+                poly.push(SvgPoint { x: cur.x, y: cur.y })
+            }
+            _ => return .Err("unsupported SVG path command")
+        }
+        if poly.len() > MAX_SVG_POINTS_PER_SHAPE { return .Err("SVG path exceeds the bounded complexity limit") }
+    }
+    if poly.len() > 0u64 {
+        let copy: Vec<SvgPoint> = []
+        for p in poly { copy.push(SvgPoint { x: p.x, y: p.y }) }
+        result.push((copy, false))
+    }
+    .Ok(result)
+}
+
+priv fn svg_ellipse_points(cx: f32, cy: f32, rx: f32, ry: f32, count: u64) -> Vec<SvgPoint> {
+    let out: Vec<SvgPoint> = []
+    for i in 0..count {
+        let angle = std.f64.TAU * i.to_f64() / count.to_f64()
+        let x = cx + rx * std.f64.cos(angle).to_f32()
+        let y = cy + ry * std.f64.sin(angle).to_f32()
+        out.push(SvgPoint { x: x, y: y })
+    }
+    out
+}
+
+priv fn svg_rect_points(x: f32, y: f32, w: f32, h: f32) -> Vec<SvgPoint> {
+    let points: Vec<SvgPoint> = []
+    points.push(SvgPoint { x: x, y: y })
+    points.push(SvgPoint { x: x + w, y: y })
+    points.push(SvgPoint { x: x + w, y: y + h })
+    points.push(SvgPoint { x: x, y: y + h })
+    points
+}
+
+priv fn svg_count_triangles(fills: Vec<SvgFill>) -> u64 {
+    let total: u64 = 0u64
+    for fill in fills {
+        if fill.points.len() >= 3u64 { total += fill.points.len() - 2u64 }
+    }
+    total
+}
+
+priv fn svg_count_strokes(strokes: Vec<SvgStroke>) -> u64 {
+    let total: u64 = 0u64
+    for stroke in strokes {
+        if stroke.points.len() >= 2u64 {
+            total += stroke.points.len() - 1u64
+            if stroke.closed { total += 1u64 }
+        }
+    }
+    total
+}
+
+priv fn svg_apply_paint_attrs(
+    tag: SvgTag,
+    base: SvgContext,
+    gradients: Map<str, SvgGradient>,
+) -> Result<SvgContext, str> {
+    let ctx = SvgContext {
+        fill: base.fill.clone()
+        stroke: base.stroke
+        stroke_width: base.stroke_width
+        opacity: base.opacity
+        tx: base.tx
+        ty: base.ty
+        hidden: base.hidden
+        gradient_id: .None
+    }
+    if svg_attr(tag, "opacity") is .Some(op) {
+        let value = svg_parse_opacity(op)?
+        ctx.opacity = svg_clamp_f32(ctx.opacity * value, 0.0, 1.0)
+    }
+    if svg_attr(tag, "fill") is .Some(fill_text) {
+        let trimmed = fill_text.trim()
+        if trimmed != "none" {
+            ctx.fill = svg_parse_paint(trimmed, gradients)?
+        } else {
+            ctx.fill = .None
+        }
+    }
+    if svg_attr(tag, "stroke") is .Some(stroke_text) {
+        let trimmed = stroke_text.trim()
+        if trimmed != "none" {
+            match svg_parse_paint(trimmed, gradients)? {
+                .Solid(color) => ctx.stroke = .Some(color)
+                _ => return .Err("gradient strokes are not supported in SVG preview")
+            }
+        } else {
+            ctx.stroke = .None
+        }
+    }
+    if svg_attr(tag, "stroke-width") is .Some(width_text) {
+        ctx.stroke_width = svg_parse_number(width_text)?
+    }
+    if svg_attr(tag, "transform") is .Some(transform_text) {
+        let (dx, dy) = svg_parse_translate(transform_text)?
+        ctx.tx += dx
+        ctx.ty += dy
+    }
+    .Ok(ctx)
+}
+
+/// Validates and extracts bounded vector geometry without any host access.
+pub fn parse_static_svg(content: str) -> Result<SvgPreview, str> {
+    match validate_static_svg(content) {
+        .Err(reason) => return .Err(reason)
+        .Ok(_) => {}
+    }
+    let tags = svg_parse_tags(content)
+    if tags.len() == 0u64 || tags[0].name != "svg" { return .Err("SVG root element must be <svg>") }
+    let root = tags[0].clone()
+    let vb_x: f32 = 0.0
+    let vb_y: f32 = 0.0
+    let vb_w: f32 = 100.0
+    let vb_h: f32 = 100.0
+    if svg_attr(root, "viewBox") is .Some(viewbox) {
+        let nums: Vec<f32> = []
+        let text = viewbox.trim()
+        let mut_i: u64 = 0u64
+        while mut_i < text.len() {
+            while mut_i < text.len() {
+                let b = text.byte(mut_i)
+                if b == ' ' || b == ',' || b == '\t' || b == '\n' || b == '\r' { mut_i += 1u64 } else { break }
+            }
+            if mut_i >= text.len() { break }
+            let start = mut_i
+            while mut_i < text.len() {
+                let b = text.byte(mut_i)
+                if b == ' ' || b == ',' || b == '\t' || b == '\n' || b == '\r' { break }
+                mut_i += 1u64
+            }
+            nums.push(svg_parse_number(text[start..mut_i])?)
+        }
+        if nums.len() != 4u64 { return .Err("SVG viewBox must contain four numbers") }
+        if nums[2] <= 0.0 || nums[3] <= 0.0 { return .Err("SVG viewBox has invalid dimensions") }
+        viewbox_values_reset(mut vb_x, mut vb_y, mut vb_w, mut vb_h, nums)
+    } else {
+        if svg_attr(root, "width") is .Some(w) { vb_w_reset(mut vb_w, svg_parse_number(w)?)? }
+        if svg_attr(root, "height") is .Some(h) { vb_h_reset(mut vb_h, svg_parse_number(h)?)? }
+    }
+    let scale: f32 = if vb_w >= vb_h { 512.0 / vb_w } else { 512.0 / vb_h }
+    let clamped_scale: f32 = if scale > 1.0 { 1.0 } else { scale }
+    let out_w_f = std.f32.round(vb_w * clamped_scale)
+    let out_h_f = std.f32.round(vb_h * clamped_scale)
+    if !(out_w_f > 0.0) || !(out_h_f > 0.0) || !std.f32.is_finite(out_w_f) || !std.f32.is_finite(out_h_f) {
+        return .Err("SVG viewport has invalid dimensions")
+    }
+    let out_w = out_w_f.to_u32()
+    let out_h = out_h_f.to_u32()
+    if out_w > SVG_PREVIEW_MAX_SIDE || out_h > SVG_PREVIEW_MAX_SIDE {
+        return .Err("SVG preview exceeds the ${SVG_PREVIEW_MAX_SIDE} pixel side limit")
+    }
+
+    let gradients: Map<str, SvgGradient> = Map.new()
+    let fills: Vec<SvgFill> = []
+    let strokes: Vec<SvgStroke> = []
+    let stack: Vec<SvgContext> = [SvgContext {}]
+    let gradient_stack: Vec<str> = []
+    let hidden_depth: u64 = 0u64
+    let i: u64 = 1u64
+    while i < tags.len() {
+        let tag = tags[i].clone()
+        i += 1u64
+        if tag.closing {
+            if stack.len() > 1u64 {
+                stack.truncate(stack.len() - 1u64)
+            }
+            if gradient_stack.len() > 0u64 {
+                // pop only when closing a gradient element
+                if tags[i - 1u64].name == "lineargradient" || tags[i - 1u64].name == "radialgradient" {
+                    gradient_stack.truncate(gradient_stack.len() - 1u64)
+                }
+            }
+            if (tags[i - 1u64].name == "defs" || tags[i - 1u64].name == "clippath") && hidden_depth > 0u64 {
+                hidden_depth -= 1u64
+            }
+            continue
+        }
+        let parent = stack[stack.len() - 1u64].clone()
+        let is_defs = tag.name == "defs" || tag.name == "clippath"
+        let inside_defs = hidden_depth > 0u64 || is_defs
+        if tag.name == "lineargradient" {
+            if gradient_stack.len() > 0u64 {
+                // ignore nested gradients
+            } else {
+                let id = svg_attr(tag, "id") ?? ""
+                if id.is_empty() { return .Err("SVG gradient is missing an id") }
+                let mut_grad = SvgGradient {}
+                if svg_attr(tag, "gradientUnits") is .Some(units) && units.trim() == "userSpaceOnUse" {
+                    mut_grad.object_units = false
+                }
+                if svg_attr(tag, "x1") is .Some(v) { mut_grad.x1 = svg_parse_number(v)? }
+                if svg_attr(tag, "y1") is .Some(v) { mut_grad.y1 = svg_parse_number(v)? }
+                if svg_attr(tag, "x2") is .Some(v) { mut_grad.x2 = svg_parse_number(v)? }
+                if svg_attr(tag, "y2") is .Some(v) { mut_grad.y2 = svg_parse_number(v)? }
+                gradients.insert(id.clone(), mut_grad)
+                gradient_stack.push(id)
+            }
+            if !tag.self_closing {
+                stack.push(parent)
+            }
+            continue
+        }
+        if tag.name == "radialgradient" {
+            return .Err("radial gradients are not supported in the SVG preview")
+        }
+        if tag.name == "stop" {
+            if gradient_stack.len() > 0u64 {
+                let gid = gradient_stack[gradient_stack.len() - 1u64].clone()
+                if gradients.get_cloned(gid) is .Some(grad) {
+                    let mut_grad = grad
+                    let offset_text = svg_attr(tag, "offset") ?? "0".clone()
+                    let offset = if offset_text.trim().ends_with("%") {
+                        svg_parse_number(offset_text.trim()[..offset_text.trim().len() - 1u64])? / 100.0
+                    } else {
+                        svg_parse_number(offset_text)?
+                    }
+                    let color_text = svg_attr(tag, "stop-color") ?? "black".clone()
+                    let color_opt = svg_parse_paint(color_text, gradients)
+                    if color_opt is .Err(_) { return .Err("SVG stop-color is invalid") }
+                    let paint = match color_opt {
+                        .Ok(.Solid(c)) => c
+                        .Ok(_) => ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+                        .Err(_) => ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+                    }
+                    let stop_opacity = if svg_attr(tag, "stop-opacity") is .Some(op) { svg_parse_opacity(op)? } else { 1.0 }
+                    mut_grad.stops.push(SvgStop { offset: svg_clamp_f32(offset, 0.0, 1.0), color: paint, opacity: stop_opacity })
+                    gradients.insert(gid, mut_grad)
+                }
+            }
+            if !tag.self_closing { stack.push(parent) }
+            continue
+        }
+        if is_defs {
+            if !tag.self_closing {
+                hidden_depth += 1u64
+                stack.push(parent)
+            }
+            continue
+        }
+        if hidden_depth > 0u64 {
+            if !tag.self_closing { stack.push(parent) }
+            continue
+        }
+        if tag.name == "svg" || tag.name == "g" {
+            let next = match svg_apply_paint_attrs(tag, parent, gradients) {
+                .Ok(value) => value
+                .Err(reason) => return .Err(reason)
+            }
+            if !tag.self_closing { stack.push(next) }
+            continue
+        }
+        let ctx = match svg_apply_paint_attrs(tag, parent, gradients) {
+            .Ok(value) => value
+            .Err(reason) => return .Err(reason)
+        }
+        if tag.name == "title" || tag.name == "desc" || tag.name == "defs" || tag.name == "clippath" || tag.name == "mask" || tag.name == "marker" {
+            if !tag.self_closing { stack.push(parent) }
+            continue
+        }
+        let shape_points: Vec<SvgPoint> = []
+        let shape_stroke_points: Vec<SvgPoint> = []
+        let shape_closed = false
+        let has_fill = match ctx.fill {
+            .None => false
+            _ => true
+        }
+        let has_stroke = ctx.stroke is .Some(_)
+        match tag.name {
+            "rect" => {
+                let x = if svg_attr(tag, "x") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let y = if svg_attr(tag, "y") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let w = if svg_attr(tag, "width") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let h = if svg_attr(tag, "height") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                if w > 0.0 && h > 0.0 {
+                    for p in svg_rect_points(x, y, w, h) { shape_points.push(p.clone()) }
+                    for p in svg_rect_points(x, y, w, h) { shape_stroke_points.push(p.clone()) }
+                    shape_closed = true
+                }
+            }
+            "circle" => {
+                let cx = if svg_attr(tag, "cx") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let cy = if svg_attr(tag, "cy") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let r = if svg_attr(tag, "r") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                if r > 0.0 {
+                    for p in svg_ellipse_points(cx, cy, r, r, 24u64) { shape_points.push(p.clone()) }
+                    for p in svg_ellipse_points(cx, cy, r, r, 24u64) { shape_stroke_points.push(p.clone()) }
+                    shape_closed = true
+                }
+            }
+            "ellipse" => {
+                let cx = if svg_attr(tag, "cx") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let cy = if svg_attr(tag, "cy") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let rx = if svg_attr(tag, "rx") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let ry = if svg_attr(tag, "ry") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                if rx > 0.0 && ry > 0.0 {
+                    for p in svg_ellipse_points(cx, cy, rx, ry, 24u64) { shape_points.push(p.clone()) }
+                    for p in svg_ellipse_points(cx, cy, rx, ry, 24u64) { shape_stroke_points.push(p.clone()) }
+                    shape_closed = true
+                }
+            }
+            "line" => {
+                let x1 = if svg_attr(tag, "x1") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let y1 = if svg_attr(tag, "y1") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let x2 = if svg_attr(tag, "x2") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                let y2 = if svg_attr(tag, "y2") is .Some(v) { svg_parse_number(v)? } else { 0.0 }
+                shape_stroke_points.push(SvgPoint { x: x1, y: y1 })
+                shape_stroke_points.push(SvgPoint { x: x2, y: y2 })
+            }
+            "polyline" | "polygon" => {
+                let points_text = svg_attr(tag, "points") ?? ""
+                let parsed = svg_parse_points(points_text)?
+                for p in parsed { shape_points.push(SvgPoint { x: p.x, y: p.y }) }
+                let again = svg_parse_points(points_text)?
+                for p in again { shape_stroke_points.push(SvgPoint { x: p.x, y: p.y }) }
+                shape_closed = tag.name == "polygon"
+            }
+            "path" => {
+                let d = svg_attr(tag, "d") ?? ""
+                let polys = svg_path_polylines(d)?
+                for pair in polys {
+                    if pair.1 || pair.0.len() >= 3u64 {
+                        for p in pair.0 {
+                            shape_points.push(SvgPoint { x: p.x, y: p.y })
+                            shape_stroke_points.push(SvgPoint { x: p.x, y: p.y })
+                        }
+                        if pair.1 { shape_closed = true }
+                    } else {
+                        for p in pair.0 { shape_stroke_points.push(SvgPoint { x: p.x, y: p.y }) }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if has_fill && shape_points.len() >= 3u64 {
+            let transformed = svg_translate(shape_points, ctx.tx, ctx.ty, clamped_scale, vb_x, vb_y)
+            let fill = SvgFill { points: transformed, paint: ctx.fill.clone(), opacity: ctx.opacity }
+            fills.push(fill)
+        }
+        if has_stroke && shape_stroke_points.len() >= 2u64 {
+            let transformed = svg_translate(shape_stroke_points, ctx.tx, ctx.ty, clamped_scale, vb_x, vb_y)
+            let color = match ctx.stroke {
+                .Some(found) => found
+                .None => ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+            }
+            let stroke = SvgStroke {
+                points: transformed
+                closed: shape_closed
+                color: color.clone()
+                width: svg_max_f32(0.1, ctx.stroke_width * clamped_scale)
+                opacity: ctx.opacity
+            }
+            strokes.push(stroke)
+        }
+        if svg_count_triangles(fills) > MAX_SVG_TRIANGLES || svg_count_strokes(strokes) > MAX_SVG_STROKES {
+            return .Err("SVG preview exceeds the bounded drawing complexity limit")
+        }
+        if !tag.self_closing { stack.push(parent) }
+    }
+    .Ok(SvgPreview { width: out_w, height: out_h, fills: fills, strokes: strokes })
+}
+
+priv fn viewbox_values_reset(mut x: f32, mut y: f32, mut w: f32, mut h: f32, nums: Vec<f32>) {
+    x = nums[0]
+    y = nums[1]
+    w = nums[2]
+    h = nums[3]
+}
+
+priv fn vb_w_reset(mut w: f32, value: f32) -> Result<(), str> {
+    if !(value > 0.0) { return .Err("SVG width is invalid") }
+    w = value
+    .Ok(())
+}
+
+priv fn vb_h_reset(mut h: f32, value: f32) -> Result<(), str> {
+    if !(value > 0.0) { return .Err("SVG height is invalid") }
+    h = value
+    .Ok(())
+}
+
+pub fn rasterize_static_svg(content: str) -> SvgPreviewOutcome {
+    match parse_static_svg(content) {
+        .Ok(preview) => .Rendered(preview)
+        .Err(reason) => .Rejected(reason)
+    }
+}
+
+pub struct SvgPreviewStore {
+    pub entries: Vec<SvgCacheEntry> = []
+    pub diagnostics: Vec<SvgPreviewDiagnostic> = []
+}
+
+pub fn SvgPreviewStore.len(store: SvgPreviewStore) -> u64 {
+    store.entries.len()
+}
+
+pub fn SvgPreviewStore.diagnostic_count(store: SvgPreviewStore) -> u64 {
+    store.diagnostics.len()
+}
+
+pub fn SvgPreviewStore.resolve(mut store: SvgPreviewStore, prefix: str, content: str) -> SvgPreviewOutcome {
+    let key = "${prefix}:${content.len()}"
+    for entry in store.entries {
+        if entry.key == key { return entry.outcome.clone() }
+    }
+    let outcome = rasterize_static_svg(content)
+    if store.entries.len() >= MAX_SVG_PREVIEW_CACHE {
+        let last = store.entries.len() - 1u64
+        let k: u64 = 0u64
+        while k < last {
+            store.entries[k] = store.entries[k + 1u64].clone()
+            k += 1u64
+        }
+        store.entries.truncate(last)
+    }
+    store.entries.push(SvgCacheEntry { key: key.clone(), outcome: outcome.clone() })
+    let diagnostic_key = export_scope_key(prefix, .Svg)
+    let diag = match outcome.clone() {
+        .Rendered(preview) => SvgPreviewDiagnostic {
+            key: diagnostic_key.clone()
+            rendered: true
+            width: preview.width
+            height: preview.height
+            reason: .None
+        }
+        .Rejected(reason) => SvgPreviewDiagnostic {
+            key: diagnostic_key.clone()
+            rendered: false
+            width: 0u32
+            height: 0u32
+            reason: .Some(reason.clone())
+        }
+    }
+    let replaced = false
+    let i: u64 = 0u64
+    while i < store.diagnostics.len() {
+        if store.diagnostics[i].key == diagnostic_key {
+            store.diagnostics[i] = diag.clone()
+            replaced = true
+            break
+        }
+        i += 1u64
+    }
+    if !replaced {
+        if store.diagnostics.len() >= MAX_SVG_PREVIEW_DIAGNOSTICS {
+            let last = store.diagnostics.len() - 1u64
+            let k: u64 = 0u64
+            while k < last {
+                store.diagnostics[k] = store.diagnostics[k + 1u64].clone()
+                k += 1u64
+            }
+            store.diagnostics.truncate(last)
+        }
+        store.diagnostics.push(diag)
+    }
+    outcome
+}
+
+pub fn SvgPreviewStore.take_diagnostics(mut store: SvgPreviewStore) -> Vec<SvgPreviewDiagnostic> {
+    let out = store.diagnostics.clone()
+    store.diagnostics.clear()
+    out
+}

@@ -1,0 +1,452 @@
+namespace anvil.tests.artifacts
+
+// 08.01 acceptance: normalization, sorting and CSV parity with chart_data.rs.
+
+const BAR_CSV: str = r###"quarter,Compute,Growth
+Q1,1200,0.12
+Q2,1450.5,0.2"###
+const EQUIVALENT_CSV: str = r###"quarter,Compute,Growth
+Q1,1200,0.12
+Q2,1450,0.2"###
+const LINE_CSV: str = r###"month,Latency
+2026-01,120.5
+2026-02,98"###
+const PIE_CSV: str = r###"name,value
+A,40
+B,60"###
+const AREA_CSV: str = r###"day,used
+Mon,12
+Tue,18"###
+const TABLE_CSV: str = r###"name,value
+Alpha,1
+Beta,2"###
+const MIXED_CELLS_CSV: str = r###"Item,"Cost, USD",Rate,Note
+Alpha,1200,0.125,
+"Beta, Inc.","$1,450.50",12.5%,true
+"Gamma ""quoted""",0,n/a,"line1
+line2""###
+const MIXED_VALUES_CSV: str = r###"Label,Amount,Flag
+Ten,"$1,000",true
+Two,10%,false
+None,,
+Alpha,apple,true
+Twenty,20,false"###
+
+priv fn fixture_text(relative: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(relative) catch { _ => "".clone() }
+}
+
+priv fn parse_ok(text: str) -> anvil.artifacts.NormalizedChartSpec {
+    let parsed = anvil.artifacts.parse_chart_artifact(text)
+    let .Ok(spec) = parsed else {
+        assert false
+        return anvil.artifacts.NormalizedChartSpec { chart_type: .Table, title: "".clone(), subtitle: .None, x_label: .None, y_label: .None, x_key: "".clone(), columns: [], series: [], rows: [], sortable: false, show_table: false, export_csv: false }
+    }
+    spec
+}
+
+priv fn parse_err(text: str) -> anvil.artifacts.ChartParseError {
+    let parsed = anvil.artifacts.parse_chart_artifact(text)
+    let .Err(error) = parsed else {
+        assert false
+        return anvil.artifacts.ChartParseError { error: "".clone(), formatted_source: "".clone() }
+    }
+    error
+}
+
+priv fn row_labels(
+    rows: Vec<Map<str, anvil.contracts.ChartRowValue>>,
+    key: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows {
+        let value = row.get_cloned(key) ?? anvil.contracts.ChartRowValue.Null
+        match value {
+            .Text(text) => out.push(text)
+            _ => out.push("<non-text>".clone())
+        }
+    }
+    out
+}
+
+priv fn row_text(value: Option<anvil.contracts.ChartRowValue>) -> str {
+    match value {
+        .Some(.Text(text)) => text.clone()
+        .Some(.Number(number)) => anvil.artifacts.chart_number_text(number)
+        .Some(.Bool(flag)) => if flag { "true".clone() } else { "false".clone() }
+        .Some(.Null) => "null".clone()
+        .None => "missing".clone()
+    }
+}
+
+test "bar fixture normalizes columns series flags and preserves raw rows" {
+    provide { std.sys.Host } {
+        let text = fixture_text("fixtures/artifacts/charts/success/bar-data.json")
+        assert !text.is_empty()
+        let spec = parse_ok(text)
+        assert spec.chart_type == anvil.contracts.ChartType.Bar
+        assert spec.title == "Quarterly Spend"
+        assert spec.subtitle is .Some("Local fixture")
+        assert spec.x_label is .Some("Quarter")
+        assert spec.y_label is .Some("USD")
+        assert spec.x_key == "quarter"
+        assert spec.columns.len() == 3
+        assert spec.columns[0].key == "quarter" && spec.columns[0].label == "quarter" && spec.columns[0].column_type is .None
+        assert spec.columns[1].key == "compute" && spec.columns[1].label == "Compute"
+        assert spec.columns[1].column_type is .Some(anvil.contracts.ChartColumnType.Currency)
+        assert spec.columns[2].key == "growth" && spec.columns[2].label == "Growth"
+        assert spec.columns[2].column_type is .Some(anvil.contracts.ChartColumnType.Percent)
+        assert spec.series.len() == 2
+        assert spec.series[0].key == "compute" && spec.series[0].label == "Compute" && spec.series[0].color == "var(--brand)"
+        assert spec.series[1].key == "growth" && spec.series[1].label == "Growth" && spec.series[1].color == "#38bdf8"
+        assert spec.sortable && spec.show_table && spec.export_csv
+        assert spec.rows.len() == 2
+        assert row_text(spec.rows[0].get_cloned("active")) == "true"
+        assert row_text(spec.rows[0].get_cloned("note")) == "null"
+        assert row_text(spec.rows[1].get_cloned("active")) == "false"
+        assert row_text(spec.rows[1].get_cloned("note")) == "steady"
+        let csv = anvil.artifacts.chart_spec_to_csv(spec)
+        assert csv == BAR_CSV
+        assert csv.lines().get_view(0) is .Some("quarter,Compute,Growth")
+        assert !csv.contains("active") && !csv.contains("note")
+    }
+}
+
+test "data and rows forms normalize identically and data takes precedence" {
+    provide { std.sys.Host } {
+        let data_spec = parse_ok(fixture_text("fixtures/artifacts/charts/success/equivalent-data.json"))
+        let rows_spec = parse_ok(fixture_text("fixtures/artifacts/charts/success/equivalent-rows.json"))
+        assert data_spec.title == rows_spec.title
+        assert data_spec.chart_type == rows_spec.chart_type
+        assert data_spec.x_key == rows_spec.x_key
+        assert data_spec.columns.len() == rows_spec.columns.len()
+        assert data_spec.series.len() == rows_spec.series.len()
+        assert data_spec.rows.len() == 2 && rows_spec.rows.len() == 2
+        assert anvil.artifacts.chart_spec_to_csv(data_spec) == EQUIVALENT_CSV
+        assert anvil.artifacts.chart_spec_to_csv(rows_spec) == EQUIVALENT_CSV
+
+        let precedence = parse_ok(fixture_text("fixtures/artifacts/charts/success/data-takes-precedence.json"))
+        assert precedence.chart_type == anvil.contracts.ChartType.Line
+        assert precedence.title == "Data wins"
+        assert precedence.rows.len() == 1
+        assert row_text(precedence.rows[0].get_cloned("x")) == "kept"
+        assert row_text(precedence.rows[0].get_cloned("y")) == "1"
+        assert precedence.x_key == "x"
+        assert precedence.columns.len() == 2 && precedence.columns[0].key == "x" && precedence.columns[1].key == "y"
+        assert precedence.series.len() == 1 && precedence.series[0].key == "y"
+        assert anvil.artifacts.chart_spec_to_csv(precedence) == r###"x,y
+kept,1"###
+    }
+}
+
+test "default columns series xkey titles and flags follow web rules" {
+    provide { std.sys.Host } {
+        let pie = parse_ok(fixture_text("fixtures/artifacts/charts/success/pie-data.json"))
+        assert pie.chart_type == anvil.contracts.ChartType.Pie
+        assert pie.title == "Share"
+        assert pie.subtitle is .None && pie.x_label is .None && pie.y_label is .None
+        assert pie.x_key == "name"
+        assert pie.columns.len() == 2 && pie.columns[0].key == "name" && pie.columns[1].key == "value"
+        assert pie.series.len() == 1 && pie.series[0].key == "value" && pie.series[0].label == "value"
+        assert pie.series[0].color == anvil.artifacts.CHART_PALETTE[0]
+        assert pie.sortable && pie.show_table && pie.export_csv
+        assert anvil.artifacts.chart_spec_to_csv(pie) == PIE_CSV
+
+        let area = parse_ok(fixture_text("fixtures/artifacts/charts/success/area-data.json"))
+        assert area.chart_type == anvil.contracts.ChartType.Area
+        assert area.title == "Storage" && area.x_key == "day"
+        assert area.series.len() == 1 && area.series[0].key == "used"
+        assert anvil.artifacts.chart_spec_to_csv(area) == AREA_CSV
+
+        let line = parse_ok(fixture_text("fixtures/artifacts/charts/success/line-rows.json"))
+        assert line.chart_type == anvil.contracts.ChartType.Line
+        assert line.title == "Latency" && line.x_key == "month"
+        assert line.columns.len() == 2 && line.columns[0].column_type is .Some(anvil.contracts.ChartColumnType.Date)
+        assert line.columns[1].column_type is .Some(anvil.contracts.ChartColumnType.Number)
+        assert line.series.len() == 1 && line.series[0].label == "Latency"
+        assert !line.sortable && !line.show_table && !line.export_csv
+        assert anvil.artifacts.chart_spec_to_csv(line) == LINE_CSV
+
+        let table = parse_ok(fixture_text("fixtures/artifacts/charts/success/table-rows.json"))
+        assert table.chart_type == anvil.contracts.ChartType.Table
+        assert table.title == "Items" && table.x_key == "name"
+        assert table.series.len() == 1 && table.series[0].key == "value"
+        assert anvil.artifacts.chart_spec_to_csv(table) == TABLE_CSV
+
+        let empty_columns = parse_ok(fixture_text("fixtures/artifacts/charts/success/columns-empty.json"))
+        assert empty_columns.chart_type == anvil.contracts.ChartType.Bar
+        assert empty_columns.title == "Empty columns" && empty_columns.x_key == "label"
+        assert empty_columns.columns.len() == 2 && empty_columns.columns[0].key == "label" && empty_columns.columns[1].key == "value"
+        assert empty_columns.series.len() == 1 && empty_columns.series[0].key == "value"
+        assert anvil.artifacts.chart_spec_to_csv(empty_columns) == r###"label,value
+A,1
+B,2"###
+
+        let no_series = parse_ok(fixture_text("fixtures/artifacts/charts/success/no-series-table.json"))
+        assert no_series.chart_type == anvil.contracts.ChartType.Table
+        assert no_series.title == "Data table"
+        assert no_series.series.len() == 0
+        assert no_series.x_key == "name"
+        assert no_series.columns.len() == 2 && no_series.columns[0].key == "name" && no_series.columns[1].key == "status"
+        assert anvil.artifacts.chart_spec_to_csv(no_series) == r###"name,status
+Alpha,ok
+Beta,failed"###
+
+        let numeric_strings = parse_ok(r###"{"type":"line","data":[{"label":"A","value":"$10"},{"label":"B","value":"10%"}]}"###)
+        assert numeric_strings.chart_type == anvil.contracts.ChartType.Table
+        assert numeric_strings.title == "Data table"
+        assert numeric_strings.series.len() == 0
+        assert numeric_strings.x_key == "label"
+        assert anvil.artifacts.chart_spec_to_csv(numeric_strings) == r###"label,value
+A,$10
+B,10%"###
+
+        let explicit_series = parse_ok(r###"{"type":"bar","columns":["quarter","alpha","beta"],"series":[{"key":"alpha"},{"key":"beta","color":"#fff"}],"data":[{"quarter":"Q1","alpha":1,"beta":2}]}"###)
+        assert explicit_series.series.len() == 2
+        assert explicit_series.series[0].label == "alpha" && explicit_series.series[0].color == "var(--brand)"
+        assert explicit_series.series[1].label == "beta" && explicit_series.series[1].color == "#fff"
+
+        let palette_cycle = parse_ok(r###"{"type":"bar","columns":["x","a","b","c","d","e","f","g"],"series":["a","b","c","d","e","f","g"],"data":[{"x":"row","a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7}]}"###)
+        assert palette_cycle.series.len() == 7
+        assert palette_cycle.series[0].color == anvil.artifacts.CHART_PALETTE[0]
+        assert palette_cycle.series[5].color == anvil.artifacts.CHART_PALETTE[5]
+        assert palette_cycle.series[6].color == anvil.artifacts.CHART_PALETTE[0]
+
+        let trimmed = parse_ok(r###"{"type":"bar","title":"  Spaced Title  ","subtitle":"  Subtitle  ","xLabel":"  Axis X  ","yLabel":"   ","data":[{"x":"a","y":1}]}"###)
+        assert trimmed.title == "Spaced Title"
+        assert trimmed.subtitle is .Some("Subtitle")
+        assert trimmed.x_label is .Some("Axis X")
+        assert trimmed.y_label is .None
+    }
+}
+
+test "mixed currency percent cells and csv quoting match exact bytes" {
+    provide { std.sys.Host } {
+        let spec = parse_ok(fixture_text("fixtures/artifacts/charts/success/currency-percent-cells.json"))
+        assert spec.chart_type == anvil.contracts.ChartType.Table
+        assert spec.title == "Mixed cells" && spec.x_key == "item"
+        assert spec.columns.len() == 4
+        assert spec.columns[0].key == "item" && spec.columns[0].label == "Item"
+        assert spec.columns[1].label == "Cost, USD" && spec.columns[1].column_type is .Some(anvil.contracts.ChartColumnType.Currency)
+        assert spec.columns[2].label == "Rate" && spec.columns[2].column_type is .Some(anvil.contracts.ChartColumnType.Percent)
+        assert spec.columns[3].label == "Note" && spec.columns[3].column_type is .None
+        assert spec.series.len() == 2 && spec.series[0].key == "cost" && spec.series[1].key == "rate"
+        assert spec.series[1].color == anvil.artifacts.CHART_PALETTE[1]
+        assert !spec.sortable && spec.show_table && spec.export_csv
+        assert spec.rows.len() == 3
+        assert row_text(spec.rows[0].get_cloned("note")) == "null"
+        assert row_text(spec.rows[1].get_cloned("item")) == "Beta, Inc."
+        assert row_text(spec.rows[1].get_cloned("cost")) == "$1,450.50"
+        assert row_text(spec.rows[1].get_cloned("rate")) == "12.5%"
+        assert row_text(spec.rows[1].get_cloned("note")) == "true"
+        assert row_text(spec.rows[2].get_cloned("note")) == r###"line1
+line2"###
+
+        let csv = anvil.artifacts.chart_spec_to_csv(spec)
+        assert csv == MIXED_CELLS_CSV
+        assert csv.lines().get_view(0) is .Some(r###"Item,"Cost, USD",Rate,Note"###)
+        assert csv.contains(r###""Gamma ""quoted""",0,n/a,"line1
+line2""###)
+        assert !csv.contains(r###""###)
+
+        assert anvil.artifacts.chart_value_as_number(.Some(.Text("$1,450.50"))) == .Some(1450.5)
+        assert anvil.artifacts.chart_value_as_number(.Some(.Text("12.5%"))) == .Some(12.5)
+        assert anvil.artifacts.chart_value_as_number(.Some(.Text(" 1,234 "))) == .Some(1234.0)
+        assert anvil.artifacts.chart_value_as_number(.Some(.Text("$%"))) == .Some(0.0)
+        assert anvil.artifacts.chart_value_as_number(.Some(.Text("n/a"))) == .None
+        assert anvil.artifacts.chart_value_as_number(.Some(.Text("   "))) == .None
+        assert anvil.artifacts.chart_value_as_number(.Some(.Text("inf"))) == .None
+        assert anvil.artifacts.chart_value_as_number(.Some(.Text("NaN"))) == .None
+        assert anvil.artifacts.chart_value_as_number(.Some(.Number(1200.0))) == .Some(1200.0)
+        assert anvil.artifacts.chart_value_as_number(.Some(.Bool(true))) == .None
+        assert anvil.artifacts.chart_value_as_number(.Some(.Null)) == .None
+        assert anvil.artifacts.chart_value_as_number(.None) == .None
+
+        let mixed = parse_ok(fixture_text("fixtures/artifacts/charts/success/mixed-values.json"))
+        assert mixed.rows.len() == 5
+        assert row_text(mixed.rows[0].get_cloned("value")) == "$1,000"
+        assert row_text(mixed.rows[2].get_cloned("value")) == "null"
+        assert row_text(mixed.rows[2].get_cloned("flag")) == "null"
+        assert row_text(mixed.rows[4].get_cloned("value")) == "20"
+        assert anvil.artifacts.chart_spec_to_csv(mixed) == MIXED_VALUES_CSV
+    }
+}
+
+test "typed sorting handles currency percent strings booleans and is stable" {
+    provide { std.sys.Host } {
+        let spec = parse_ok(fixture_text("fixtures/artifacts/charts/success/mixed-values.json"))
+        assert row_labels(spec.rows, "label") == ["Ten", "Two", "None", "Alpha", "Twenty"]
+
+        let asc = anvil.artifacts.sorted_chart_rows(spec, .Some("value"), .Asc)
+        assert row_labels(asc, "label") == ["None", "Two", "Twenty", "Ten", "Alpha"]
+        let desc = anvil.artifacts.sorted_chart_rows(spec, .Some("value"), .Desc)
+        assert row_labels(desc, "label") == ["Alpha", "Ten", "Twenty", "Two", "None"]
+
+        let label_asc = anvil.artifacts.sorted_chart_rows(spec, .Some("label"), .Asc)
+        assert row_labels(label_asc, "label") == ["Alpha", "None", "Ten", "Twenty", "Two"]
+        let label_desc = anvil.artifacts.sorted_chart_rows(spec, .Some("label"), .Desc)
+        assert row_labels(label_desc, "label") == ["Two", "Twenty", "Ten", "None", "Alpha"]
+
+        let flag_asc = anvil.artifacts.sorted_chart_rows(spec, .Some("flag"), .Asc)
+        assert row_labels(flag_asc, "label") == ["None", "Two", "Twenty", "Ten", "Alpha"]
+        let flag_desc = anvil.artifacts.sorted_chart_rows(spec, .Some("flag"), .Desc)
+        assert row_labels(flag_desc, "label") == ["Ten", "Alpha", "Two", "Twenty", "None"]
+
+        let original = anvil.artifacts.sorted_chart_rows(spec, .None, .Asc)
+        assert row_labels(original, "label") == ["Ten", "Two", "None", "Alpha", "Twenty"]
+
+        let rows: Vec<Map<str, anvil.contracts.ChartRowValue>> = []
+        let r1: Map<str, anvil.contracts.ChartRowValue> = Map.new()
+        r1.insert("label", .Text("A"))
+        r1.insert("value", .Text("$1,200"))
+        rows.push(r1)
+        let r2: Map<str, anvil.contracts.ChartRowValue> = Map.new()
+        r2.insert("label", .Text("B"))
+        r2.insert("value", .Text("15%"))
+        rows.push(r2)
+        let r3: Map<str, anvil.contracts.ChartRowValue> = Map.new()
+        r3.insert("label", .Text("C"))
+        r3.insert("value", .Number(300.0))
+        rows.push(r3)
+        let r4: Map<str, anvil.contracts.ChartRowValue> = Map.new()
+        r4.insert("label", .Text("D"))
+        r4.insert("value", .Number(-5.0))
+        rows.push(r4)
+        let r5: Map<str, anvil.contracts.ChartRowValue> = Map.new()
+        r5.insert("label", .Text("E"))
+        r5.insert("value", .Text(" 0 "))
+        rows.push(r5)
+        let r6: Map<str, anvil.contracts.ChartRowValue> = Map.new()
+        r6.insert("label", .Text("F"))
+        r6.insert("value", .Number(15.0))
+        rows.push(r6)
+        let numeric_asc = anvil.artifacts.sort_chart_rows(rows, "value", .Asc)
+        assert row_labels(numeric_asc, "label") == ["D", "E", "B", "F", "C", "A"]
+        let numeric_desc = anvil.artifacts.sort_chart_rows(rows, "value", .Desc)
+        assert row_labels(numeric_desc, "label") == ["A", "C", "B", "F", "E", "D"]
+        assert row_labels(rows, "label") == ["A", "B", "C", "D", "E", "F"]
+    }
+}
+
+test "disabled sorting keeps original row order for every direction" {
+    provide { std.sys.Host } {
+        let cells = parse_ok(fixture_text("fixtures/artifacts/charts/success/currency-percent-cells.json"))
+        assert !cells.sortable
+        let original = row_labels(cells.rows, "item")
+        assert row_labels(anvil.artifacts.sorted_chart_rows(cells, .Some("cost"), .Asc), "item") == original
+        assert row_labels(anvil.artifacts.sorted_chart_rows(cells, .Some("cost"), .Desc), "item") == original
+        assert row_labels(anvil.artifacts.sorted_chart_rows(cells, .Some("item"), .Asc), "item") == original
+        assert row_labels(anvil.artifacts.sorted_chart_rows(cells, .None, .Asc), "item") == original
+
+        let line = parse_ok(fixture_text("fixtures/artifacts/charts/success/line-rows.json"))
+        assert !line.sortable && !line.show_table && !line.export_csv
+        let original_line = row_labels(line.rows, "month")
+        assert row_labels(anvil.artifacts.sorted_chart_rows(line, .Some("latency"), .Asc), "month") == original_line
+        assert row_labels(anvil.artifacts.sorted_chart_rows(line, .Some("latency"), .Desc), "month") == original_line
+
+        let forced = anvil.artifacts.sort_chart_rows(line.rows, "latency", .Asc)
+        assert row_text(forced[0].get_cloned("latency")) == "98"
+
+        let inline = parse_ok(r###"{"type":"table","title":"Locked order","sortable":false,"columns":["label","value"],"data":[{"label":"High","value":10},{"label":"Low","value":1}]}"###)
+        assert !inline.sortable
+        assert row_labels(anvil.artifacts.sorted_chart_rows(inline, .Some("value"), .Asc), "label") == ["High", "Low"]
+        assert row_labels(anvil.artifacts.sorted_chart_rows(inline, .Some("value"), .Desc), "label") == ["High", "Low"]
+    }
+}
+
+test "malformed and empty data return readable errors" {
+    let raw = "{not valid json"
+    let malformed = parse_err(raw)
+    assert !malformed.error.is_empty()
+    assert malformed.formatted_source == raw
+
+    let empty = parse_err(r###"{"type":"line","data":[]}"###)
+    assert empty.error.contains("expected at least one chart row")
+    assert empty.formatted_source.contains(r###"
+"###)
+    assert empty.formatted_source.contains(r###""type": "line""###)
+
+    let invalid_inputs = [
+        r###"{"type":"bar"}"###,
+        r###"{"type":"bar","rows":[]}"###,
+        r###"{"type":"radar","data":[{"x":1}]}"###,
+        r###"{"type":"bar","title":"   ","data":[{"x":1}]}"###,
+        r###"{"type":"bar","data":[{"x":{"nested":1}}]}"###,
+        r###"{"type":"bar","columns":[{"key":""}],"data":[{"x":1}]}"###,
+    ]
+    for invalid in invalid_inputs {
+        let error = parse_err(invalid)
+        assert !error.error.is_empty()
+        assert error.formatted_source.contains(r###"
+"###)
+    }
+
+    let invalid_fixtures = [
+        "invalid/blank-title.json",
+        "invalid/empty-column-key.json",
+        "invalid/empty-data.json",
+        "invalid/empty-rows.json",
+        "invalid/invalid-column-type.json",
+        "invalid/invalid-row-value.json",
+        "invalid/invalid-type.json",
+        "invalid/missing-data-and-rows.json",
+    ]
+    provide { std.sys.Host } {
+        for name in invalid_fixtures {
+            let text = fixture_text("fixtures/artifacts/charts/${name}")
+            assert !text.is_empty()
+            let error = parse_err(text)
+            assert !error.error.is_empty()
+            assert error.formatted_source.contains(r###"
+"###)
+        }
+    }
+
+    let minimal = parse_ok(r###"{"data":[{"label":"Only","value":1}]}"###)
+    assert minimal.chart_type == anvil.contracts.ChartType.Bar
+    assert minimal.title == "Chart"
+    assert minimal.sortable && minimal.show_table && minimal.export_csv
+    assert minimal.x_key == "label"
+    assert minimal.series.len() == 1 && minimal.series[0].key == "value"
+    assert anvil.artifacts.chart_spec_to_csv(minimal) == r###"label,value
+Only,1"###
+
+    let empty_row = parse_ok(r###"{"data":[{}]}"###)
+    assert empty_row.chart_type == anvil.contracts.ChartType.Table
+    assert empty_row.title == "Data table"
+    assert empty_row.columns.len() == 0
+    assert empty_row.x_key == "label"
+    assert empty_row.rows.len() == 1
+    assert anvil.artifacts.chart_spec_to_csv(empty_row) == r###"
+"###
+}
+
+test "success fixtures all parse with expected csv bytes" {
+    provide { std.sys.Host } {
+        let expectations = [
+            ("area-data.json", AREA_CSV),
+            ("bar-data.json", BAR_CSV),
+            ("columns-empty.json", r###"label,value
+A,1
+B,2"###),
+            ("currency-percent-cells.json", MIXED_CELLS_CSV),
+            ("data-takes-precedence.json", r###"x,y
+kept,1"###),
+            ("equivalent-data.json", EQUIVALENT_CSV),
+            ("equivalent-rows.json", EQUIVALENT_CSV),
+            ("line-rows.json", LINE_CSV),
+            ("mixed-values.json", MIXED_VALUES_CSV),
+            ("no-series-table.json", r###"name,status
+Alpha,ok
+Beta,failed"###),
+            ("pie-data.json", PIE_CSV),
+            ("table-rows.json", TABLE_CSV),
+        ]
+        for entry in expectations {
+            let spec = parse_ok(fixture_text("fixtures/artifacts/charts/success/${entry.0}"))
+            assert !spec.title.is_empty()
+            assert spec.rows.len() > 0u64
+            assert anvil.artifacts.chart_spec_to_csv(spec) == entry.1
+        }
+    }
+}

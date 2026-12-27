@@ -1,0 +1,462 @@
+namespace anvil.tests.artifacts.export
+
+// 08.04 acceptance: export dialogs, exact bytes, cancel/invalid/write-failure,
+// overwrite confirmation, CSV flag, bounded safe SVG validation and preview.
+
+const CHART_CONTENT: str = r###"{"type":"bar","title":"Café / Spend <2026>","xKey":"q","columns":[{"key":"q","label":"Quarter"},{"key":"v","label":"Value, USD"}],"data":[{"q":"Q1","v":12},{"q":"Q2, \"quoted\"","v":null}]}"###
+const CHART_CSV_BYTES: str = r###"Quarter,"Value, USD"
+Q1,12
+"Q2, ""quoted""","###
+
+priv fn exp_frame(thread: str, dark: bool, width: f32) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "fixture".clone(), generation: 1u64, thread_id: .Some(thread.clone()) }
+        now_seconds: 0.0
+        width: width
+        height: 720.0
+        dark: dark
+    }
+}
+
+priv fn exp_render(state: anvil.artifacts.State, thread: str, dark: bool, width: f32) -> ui.Scene<anvil.contracts.Intent> {
+    let fc = exp_frame(thread, dark, width)
+    let w = ui.Scene.open<anvil.contracts.Intent>(512u64, width, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, |s: anvil.artifacts.State, mut v: ui.View<anvil.contracts.Intent>| {
+        anvil.artifacts.view(s, fc.clone(), mut v)
+    })
+    w
+}
+
+priv fn exp_activate(state: anvil.artifacts.State, control: str, thread: str) -> (anvil.artifacts.State, Vec<anvil.contracts.Effect>) {
+    let s = state.clone()
+    let fc = exp_frame(thread, false, 1024.0)
+    let intent = anvil.contracts.Intent.Activate { owner: .Artifacts, control: control.clone(), value: "".clone() }
+    let effects = anvil.artifacts.update(mut s, intent, fc)
+    (s, effects)
+}
+
+priv fn exp_card_id(thread: str, turn: str, artifact_id: str, rest: [str]) -> ui.Id {
+    let id = ui.key("artifacts").child("artifacts-list").child(anvil.artifacts.card_key(thread.clone(), turn.clone(), artifact_id.clone()))
+    for seg in rest { id = id.child(seg.clone()) }
+    id
+}
+
+priv fn exp_sample_state(writer_title: str) -> (anvil.artifacts.State, str, str) {
+    let thread = "thread-export-bytes".clone()
+    let turn = "turn-export-bytes".clone()
+    let svg_content = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="#245cb4"/><circle cx="8" cy="8" r="4" fill="#34d399"/></svg>"###
+    let html_content = r###"<div class="dashboard"><h1>Release Health</h1><script>window.__anvil_executed = true;</script></div>"###.clone()
+    let cards: Vec<anvil.artifacts.ArtifactCardModel> = []
+    cards.push(anvil.artifacts.ArtifactCardModel {
+        id: "art-chart".clone()
+        item_id: "item-art-chart".clone()
+        artifact_id: .Some("art-chart".clone())
+        mime_type: .Some(anvil.artifacts.CHART_ARTIFACT_MIME_TYPE.clone())
+        title: .Some("Café / Spend <2026>".clone())
+        content: CHART_CONTENT.clone()
+        completion: .Complete
+    })
+    cards.push(anvil.artifacts.ArtifactCardModel {
+        id: "art-svg".clone()
+        item_id: "item-art-svg".clone()
+        artifact_id: .Some("art-svg".clone())
+        mime_type: .Some(anvil.artifacts.SVG_ARTIFACT_MIME_TYPE.clone())
+        title: .Some("Release / Metrics <v2>".clone())
+        content: svg_content.clone()
+        completion: .Complete
+    })
+    cards.push(anvil.artifacts.ArtifactCardModel {
+        id: "art-html".clone()
+        item_id: "item-art-html".clone()
+        artifact_id: .Some("art-html".clone())
+        mime_type: .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone())
+        title: .Some("Release Dashboard".clone())
+        content: html_content.clone()
+        completion: .Complete
+    })
+    let s = anvil.artifacts.initial()
+    anvil.artifacts.load_cards(mut s, thread.clone(), turn.clone(), cards)
+    let _ = writer_title
+    (s, thread, turn)
+}
+
+test "exact saved bytes for chart json csv svg and html source" {
+    let (s, thread, turn) = exp_sample_state("".clone())
+    let chart_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-chart".clone())
+    let svg_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-svg".clone())
+    let html_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-html".clone())
+    let svg_content = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="#245cb4"/><circle cx="8" cy="8" r="4" fill="#34d399"/></svg>"###
+    let html_content = r###"<div class="dashboard"><h1>Release Health</h1><script>window.__anvil_executed = true;</script></div>"###
+    match anvil.artifacts.chart_csv_export_bytes(CHART_CONTENT.clone()) {
+        .Some(csv) => assert csv == CHART_CSV_BYTES
+        .None => assert false
+    }
+
+    // Chart JSON: sanitized suggested name and exact raw content.
+    let (json_state, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(chart_prefix.clone(), .ChartJson), thread.clone())
+    let dialogs = anvil.artifacts.take_export_dialogs(mut json_state)
+    assert dialogs.len() == 1u64
+    assert dialogs[0].dialog_title == "Export chart JSON"
+    assert dialogs[0].suggested_name == "caf-spend-2026.json"
+    assert dialogs[0].filter_name == "Chart JSON" && dialogs[0].extension == "json"
+    assert dialogs[0].content == CHART_CONTENT
+    let _ = anvil.artifacts.resolve_export_dialog(mut json_state, dialogs[0].id, .Some(r###"C:\anvil-test-exports\chart.json"###.clone()))
+    let writes = anvil.artifacts.take_export_writes(mut json_state)
+    assert writes.len() == 1u64 && writes[0].content == CHART_CONTENT
+    anvil.artifacts.complete_export_write(mut json_state, writes[0].clone(), .Written(CHART_CONTENT.len()))
+    let status = anvil.artifacts.export_status_for(json_state.clone(), chart_prefix.clone(), .ChartJson)
+    match status {
+        .Some(value) => assert anvil.artifacts.export_status_text(value).contains("Exported chart.json")
+        .None => assert false
+    }
+    s = json_state
+
+    // Chart CSV: exact normalized CSV bytes with title-derived name.
+    let (csv_state, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(chart_prefix.clone(), .Csv), thread.clone())
+    let csv_dialogs = anvil.artifacts.take_export_dialogs(mut csv_state)
+    assert csv_dialogs.len() == 1u64
+    assert csv_dialogs[0].dialog_title == "Export CSV"
+    assert csv_dialogs[0].suggested_name == "caf-spend-2026.csv"
+    assert csv_dialogs[0].content == CHART_CSV_BYTES
+    let _ = anvil.artifacts.resolve_export_dialog(mut csv_state, csv_dialogs[0].id, .Some(r###"C:\anvil-test-exports\spend.csv"###.clone()))
+    let csv_writes = anvil.artifacts.take_export_writes(mut csv_state)
+    assert csv_writes.len() == 1u64 && csv_writes[0].content == CHART_CSV_BYTES
+    anvil.artifacts.complete_export_write(mut csv_state, csv_writes[0].clone(), .Written(CHART_CSV_BYTES.len()))
+    s = csv_state
+
+    // SVG: exact raw source bytes and sanitized name.
+    let (svg_state, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(svg_prefix.clone(), .Svg), thread.clone())
+    let svg_dialogs = anvil.artifacts.take_export_dialogs(mut svg_state)
+    assert svg_dialogs[0].suggested_name == "release-metrics-v2.svg"
+    assert svg_dialogs[0].dialog_title == "Export SVG" && svg_dialogs[0].content == svg_content
+    let _ = anvil.artifacts.resolve_export_dialog(mut svg_state, svg_dialogs[0].id, .Some(r###"C:\anvil-test-exports\diagram.svg"###.clone()))
+    let svg_writes = anvil.artifacts.take_export_writes(mut svg_state)
+    assert svg_writes.len() == 1u64 && svg_writes[0].content == svg_content
+    anvil.artifacts.complete_export_write(mut svg_state, svg_writes[0].clone(), .Written(svg_content.len()))
+    s = svg_state
+
+    // HTML: exact raw source bytes; never executed or opened.
+    let (html_state, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(html_prefix.clone(), .HtmlSource), thread.clone())
+    let html_dialogs = anvil.artifacts.take_export_dialogs(mut html_state)
+    assert html_dialogs[0].suggested_name == "release-dashboard.html"
+    assert html_dialogs[0].dialog_title == "Export HTML source" && html_dialogs[0].content == html_content
+    let _ = anvil.artifacts.resolve_export_dialog(mut html_state, html_dialogs[0].id, .Some(r###"C:\anvil-test-exports\dashboard.html"###.clone()))
+    let html_writes = anvil.artifacts.take_export_writes(mut html_state)
+    assert html_writes.len() == 1u64 && html_writes[0].content == html_content
+    anvil.artifacts.complete_export_write(mut html_state, html_writes[0].clone(), .Written(html_content.len()))
+    let html_status = anvil.artifacts.export_status_for(html_state.clone(), html_prefix.clone(), .HtmlSource)
+    match html_status { .Some(value) => assert anvil.artifacts.export_status_text(value).contains("Exported dashboard.html"), .None => assert false }
+    assert html_state.pending_writes.len() == 0u64
+    let w = exp_render(html_state.clone(), thread.clone(), false, 1024.0)
+    let status_id = exp_card_id(thread.clone(), turn.clone(), "art-html".clone(), [anvil.artifacts.export_status_key(html_prefix.clone(), .HtmlSource)])
+    assert w.a11y.speak(status_id).contains("Exported dashboard.html")
+}
+
+test "cancel dialog writes nothing and invalid filename is rejected before worker write" {
+    let (s, thread, turn) = exp_sample_state("".clone())
+    let svg_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-svg".clone())
+    let svg_content = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="#245cb4"/><circle cx="8" cy="8" r="4" fill="#34d399"/></svg>"###
+
+    // Cancel is a no-op with no status.
+    let (cancel_state, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(svg_prefix.clone(), .Svg), thread.clone())
+    let dialogs = anvil.artifacts.take_export_dialogs(mut cancel_state)
+    assert dialogs.len() == 1u64
+    let none_job = anvil.artifacts.resolve_export_dialog(mut cancel_state, dialogs[0].id, .None)
+    assert none_job is .None
+    assert anvil.artifacts.take_export_writes(mut cancel_state).len() == 0u64
+    assert anvil.artifacts.export_status_for(cancel_state.clone(), svg_prefix.clone(), .Svg) is .None
+
+    // Invalid filename characters are rejected before any worker write.
+    let (bad_state, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(svg_prefix.clone(), .Svg), thread.clone())
+    let bad_dialogs = anvil.artifacts.take_export_dialogs(mut bad_state)
+    let bad_job = anvil.artifacts.resolve_export_dialog(mut bad_state, bad_dialogs[0].id, .Some(r###"C:\anvil-test-exports\bad<name>.svg"###.clone()))
+    assert bad_job is .None
+    assert anvil.artifacts.take_export_writes(mut bad_state).len() == 0u64
+    let failed_status = anvil.artifacts.export_status_for(bad_state.clone(), svg_prefix.clone(), .Svg)
+    match failed_status {
+        .Some(value) => {
+            let message = anvil.artifacts.export_status_text(value)
+            assert message.contains("Invalid export filename") && message.contains("not allowed")
+        }
+        .None => assert false
+    }
+
+    // Missing filename component is also rejected.
+    let (missing_state, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(svg_prefix.clone(), .Svg), thread.clone())
+    let missing_dialogs = anvil.artifacts.take_export_dialogs(mut missing_state)
+    let missing_job = anvil.artifacts.resolve_export_dialog(mut missing_state, missing_dialogs[0].id, .Some(r###"C:\anvil-test-exports\"###.clone()))
+    assert missing_job is .None
+    assert anvil.artifacts.take_export_writes(mut missing_state).len() == 0u64
+    let missing_status = anvil.artifacts.export_status_for(missing_state.clone(), svg_prefix.clone(), .Svg)
+    match missing_status {
+        .Some(value) => assert anvil.artifacts.export_status_text(value).contains("missing")
+        .None => assert false
+    }
+    let w = exp_render(missing_state.clone(), thread.clone(), false, 1024.0)
+    let status_id = exp_card_id(thread.clone(), turn.clone(), "art-svg".clone(), [anvil.artifacts.export_status_key(svg_prefix.clone(), .Svg)])
+    let _ = w.a11y.speak(status_id)
+    let _ = svg_content
+}
+
+test "write failure is reported and copy source stays available" {
+    let (s, thread, turn) = exp_sample_state("".clone())
+    let svg_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-svg".clone())
+    let svg_content = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16" fill="#245cb4"/><circle cx="8" cy="8" r="4" fill="#34d399"/></svg>"###
+    let (st, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(svg_prefix.clone(), .Svg), thread.clone())
+    let dialogs = anvil.artifacts.take_export_dialogs(mut st)
+    let _ = anvil.artifacts.resolve_export_dialog(mut st, dialogs[0].id, .Some(r###"C:\anvil-test-exports\fail.svg"###.clone()))
+    let writes = anvil.artifacts.take_export_writes(mut st)
+    assert writes.len() == 1u64
+    anvil.artifacts.complete_export_write(mut st, writes[0].clone(), .Failed(.Io("disk full".clone())))
+    let status = anvil.artifacts.export_status_for(st.clone(), svg_prefix.clone(), .Svg)
+    match status {
+        .Some(value) => {
+            let message = anvil.artifacts.export_status_text(value)
+            assert message.contains("Could not export") && message.contains("Could not write file") && message.contains("disk full")
+        }
+        .None => assert false
+    }
+    let (_, effects) = exp_activate(st.clone(), anvil.artifacts.copy_key(thread.clone(), turn.clone(), "art-svg".clone()), thread.clone())
+    match effects[0] {
+        .Copy(text) => assert text == svg_content
+       , _ => assert false
+    }
+}
+
+test "csv disabled suppresses csv export but keeps chart json" {
+    let thread = "thread-export-csv-off".clone()
+    let turn = "turn-export-csv-off".clone()
+    let disabled_chart = r###"{"type":"bar","title":"Hidden CSV","xKey":"q","data":[{"q":"A","v":1}],"exportCsv":false}"###.clone()
+    let invalid_chart = r###"{"type":"bar","data":[{"label":"Q1","###.clone()
+    let cards: Vec<anvil.artifacts.ArtifactCardModel> = []
+    cards.push(anvil.artifacts.ArtifactCardModel {
+        id: "art-no-csv".clone()
+        item_id: "item-no-csv".clone()
+        artifact_id: .Some("art-no-csv".clone())
+        mime_type: .Some(anvil.artifacts.CHART_ARTIFACT_MIME_TYPE.clone())
+        title: .Some("Hidden CSV".clone())
+        content: disabled_chart.clone()
+        completion: .Complete
+    })
+    cards.push(anvil.artifacts.ArtifactCardModel {
+        id: "art-invalid".clone()
+        item_id: "item-invalid".clone()
+        artifact_id: .Some("art-invalid".clone())
+        mime_type: .Some(anvil.artifacts.CHART_ARTIFACT_MIME_TYPE.clone())
+        title: .Some("Broken Chart".clone())
+        content: invalid_chart.clone()
+        completion: .Complete
+    })
+    let s = anvil.artifacts.initial()
+    anvil.artifacts.load_cards(mut s, thread.clone(), turn.clone(), cards)
+    assert anvil.artifacts.chart_csv_export_bytes(disabled_chart.clone()) is .None
+    assert anvil.artifacts.chart_csv_export_bytes(invalid_chart.clone()) is .None
+    let disabled_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-no-csv".clone())
+    let invalid_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-invalid".clone())
+    let w = exp_render(s.clone(), thread.clone(), false, 1024.0)
+    let csv_control_disabled = anvil.artifacts.export_button_key(disabled_prefix.clone(), .Csv)
+    let csv_control_invalid = anvil.artifacts.export_button_key(invalid_prefix.clone(), .Csv)
+    let json_control_disabled = anvil.artifacts.export_button_key(disabled_prefix.clone(), .ChartJson)
+    // No CSV control is registered for either card, while chart JSON remains registered.
+    let (_, no_effects) = exp_activate(s.clone(), csv_control_disabled.clone(), thread.clone())
+    assert no_effects.is_empty()
+    assert anvil.artifacts.take_export_dialogs(mut s).is_empty()
+    let csv_btn_id = exp_card_id(thread.clone(), turn.clone(), "art-no-csv".clone(), ["${disabled_prefix}-controls", csv_control_disabled.clone()])
+    assert w.a11y.speak(csv_btn_id) == ""
+    let json_btn_id = exp_card_id(thread.clone(), turn.clone(), "art-no-csv".clone(), ["${disabled_prefix}-controls", json_control_disabled.clone()])
+    assert w.a11y.speak(json_btn_id).contains("Export .json")
+    let (dialog_state, _) = exp_activate(s.clone(), json_control_disabled, thread.clone())
+    let dialogs = anvil.artifacts.take_export_dialogs(mut dialog_state)
+    assert dialogs.len() == 1u64 && dialogs[0].suggested_name == "hidden-csv.json"
+    let _ = anvil.artifacts.resolve_export_dialog(mut dialog_state, dialogs[0].id, .None)
+    assert anvil.artifacts.take_export_writes(mut dialog_state).is_empty()
+}
+
+test "existing file requires explicit overwrite confirmation and can be cancelled" {
+    let (s, thread, turn) = exp_sample_state("".clone())
+    let svg_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-svg".clone())
+    let path = r###"C:\anvil-test-exports\existing.svg"###.clone()
+    let (st, _) = exp_activate(s.clone(), anvil.artifacts.export_button_key(svg_prefix.clone(), .Svg), thread.clone())
+    let dialogs = anvil.artifacts.take_export_dialogs(mut st)
+    let _ = anvil.artifacts.resolve_export_dialog(mut st, dialogs[0].id, .Some(path.clone()))
+    let writes = anvil.artifacts.take_export_writes(mut st)
+    assert writes.len() == 1u64 && writes[0].overwrite == false
+    anvil.artifacts.complete_export_write(mut st, writes[0].clone(), .Failed(.AlreadyExists))
+    let status = anvil.artifacts.export_status_for(st.clone(), svg_prefix.clone(), .Svg)
+    match status {
+        .Some(value) => {
+            let message = anvil.artifacts.export_status_text(value)
+            assert message.contains("existing.svg already exists") && message.contains("Overwrite")
+        }
+        .None => assert false
+    }
+    let w = exp_render(st.clone(), thread.clone(), false, 1024.0)
+    let overwrite_id = exp_card_id(thread.clone(), turn.clone(), "art-svg".clone(), ["${svg_prefix}-export-confirm-svg".clone(), anvil.artifacts.export_overwrite_key(svg_prefix.clone(), .Svg)])
+    assert w.a11y.speak(overwrite_id).contains("Overwrite")
+    // Confirm overwrite writes with overwrite=true.
+    let (confirmed, _) = exp_activate(st.clone(), anvil.artifacts.export_overwrite_key(svg_prefix.clone(), .Svg), thread.clone())
+    let retry_writes = anvil.artifacts.take_export_writes(mut confirmed)
+    assert retry_writes.len() == 1u64 && retry_writes[0].overwrite == true && retry_writes[0].path == path
+    anvil.artifacts.complete_export_write(mut confirmed, retry_writes[0].clone(), .Written(retry_writes[0].content.len()))
+    let written_status = anvil.artifacts.export_status_for(confirmed.clone(), svg_prefix.clone(), .Svg)
+    match written_status { .Some(value) => assert anvil.artifacts.export_status_text(value).contains("Exported existing.svg"), .None => assert false }
+
+    // Cancel keeps the existing file untouched and clears the status.
+    let (cancelled, _) = exp_activate(st.clone(), anvil.artifacts.export_cancel_overwrite_key(svg_prefix.clone(), .Svg), thread.clone())
+    assert anvil.artifacts.take_export_writes(mut cancelled).is_empty()
+    assert anvil.artifacts.export_status_for(cancelled.clone(), svg_prefix.clone(), .Svg) is .None
+    let w_cancel = exp_render(cancelled, thread.clone(), false, 1024.0)
+    let cancel_status_id = exp_card_id(thread.clone(), turn.clone(), "art-svg".clone(), [anvil.artifacts.export_status_key(svg_prefix.clone(), .Svg)])
+    assert w_cancel.a11y.speak(cancel_status_id) == ""
+}
+
+test "suggested names are sanitized and paths validated" {
+    assert anvil.artifacts.ExportFormat.suggested_file_name(.Svg, .Some("Café / Spend <2026>!!!".clone())) == "caf-spend-2026.svg"
+    assert anvil.artifacts.ExportFormat.suggested_file_name(.ChartJson, .Some("   ---   ".clone())) == "artifact.json"
+    assert anvil.artifacts.ExportFormat.suggested_file_name(.Csv, .Some("***".clone())) == "data.csv"
+    let long_title = "a".repeat(200u64)
+    assert anvil.artifacts.ExportFormat.suggested_file_name(.HtmlSource, .Some(long_title.clone())).len() == 64u64 + 5u64
+    assert anvil.artifacts.sanitize_export_stem(r###"..\/.."###.clone(), "fallback".clone()) == "fallback"
+    for valid in ["report.svg", "quarterly-spend-2026.csv", "a.b.json"] {
+        assert anvil.artifacts.validate_export_filename(valid.clone()) is .Ok(_)
+    }
+    for invalid in ["", "   ", ".", "..", "bad<name>.svg", "bad:name.csv", "trailing.", "trailing ", "CON.csv", "nul.txt", "COM1.json", r###"line
+break.csv"###] {
+        assert anvil.artifacts.validate_export_filename(invalid.clone()) is .Err(_)
+    }
+    assert anvil.artifacts.validate_export_path(r###"C:\exports\report.svg"###.clone()) is .Ok(_)
+    assert anvil.artifacts.validate_export_path(r###"C:\"###.clone()) is .Err(_)
+    assert anvil.artifacts.validate_export_path(r###"C:\exports\"###.clone()) is .Err(_)
+    assert anvil.artifacts.validate_export_path(r###"C:\exports\bad?.svg"###.clone()) is .Err(_)
+}
+
+test "svg safety accepts local static svg and rejects active or external content" {
+    let local_svg = r###"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><defs><linearGradient id="g"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient></defs><rect width="16" height="16" fill="url(#g)"/><rect width="8" height="8" fill="#00ff00"/></svg>"###
+    assert anvil.artifacts.validate_static_svg(local_svg.clone()) is .Ok(_)
+    match anvil.artifacts.rasterize_static_svg(local_svg.clone()) {
+        .Rendered(preview) => {
+            assert preview.width > 0u32 && preview.height > 0u32
+            assert preview.width <= 512u32 && preview.height <= 512u32
+            assert preview.fills.len() > 0u64
+        }
+        .Rejected(_) => assert false
+    }
+    let store = anvil.artifacts.SvgPreviewStore {}
+    let outcome = anvil.artifacts.SvgPreviewStore.resolve(mut store, "artifact-test-local".clone(), local_svg.clone())
+    match outcome { .Rendered(_) => assert true, .Rejected(_) => assert false }
+
+    let rejected = [
+        ("malformed", "<svg><rect", "not terminated"),
+        ("script", r###"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"###, "script"),
+        ("event-handler", r###"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>"###, "event handler"),
+        ("foreignObject", r###"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><div>x</div></foreignObject></svg>"###, "foreignobject"),
+        ("external-image", r###"<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.example/x.png" width="4" height="4"/></svg>"###, "image"),
+        ("external-use", r###"<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example/x.svg#a"/></svg>"###, "use"),
+        ("css-import", r###"<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.example/x.css");</style></svg>"###, "style"),
+        ("css-url-style-attr", r###"<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:url(https://evil.example/x)" width="4" height="4"/></svg>"###, "url"),
+        ("external-paint-url", r###"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(data:image/svg+xml,x)" width="4" height="4"/></svg>"###, "data:"),
+        ("external-fragment-like-url", r###"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(http://evil.example/x)" width="4" height="4"/></svg>"###, "external url"),
+        ("css-escape", r###"<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill:\75rl(https://evil.example/x)" width="4" height="4"/></svg>"###, "escape"),
+        ("doctype-entity", r###"<!DOCTYPE svg [<!ENTITY x "y">]><svg xmlns="http://www.w3.org/2000/svg"></svg>"###, "declarations"),
+        ("unknown-element", r###"<svg xmlns="http://www.w3.org/2000/svg"><mesh/></svg>"###, "unsupported"),
+        ("text-needs-shaping", r###"<svg xmlns="http://www.w3.org/2000/svg"><text x="0" y="8">Label</text></svg>"###, "unsupported"),
+        ("javascript-url", r###"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(#ok)" width="4" height="4" onclick="javascript:alert(1)"/></svg>"###, "event handler"),
+        ("javascript-scheme", r###"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="javascript:alert(1)" width="4" height="4"/></svg>"###, "javascript:"),
+    ]
+    for item in rejected {
+        let result = anvil.artifacts.validate_static_svg(item.1.clone())
+        assert result is .Err(_)
+        let reason_opt: Option<str> = match result { .Err(reason) => .Some(reason), .Ok(_) => .None }
+        let reason = match reason_opt { .Some(found) => found, .None => "".clone() }
+        let lower = std.text.lower(reason.clone())
+        assert lower.contains(item.2.clone()) || lower.contains("not supported") || lower.contains("not allowed")
+        let outcome = anvil.artifacts.rasterize_static_svg(item.1.clone())
+        assert outcome is .Rejected(_)
+    }
+
+    let oversized = r###"<svg xmlns="http://www.w3.org/2000/svg">"###
+    oversized.push(" ".repeat(anvil.artifacts.MAX_SVG_PREVIEW_BYTES))
+    oversized.push("</svg>")
+    let oversized_result = anvil.artifacts.validate_static_svg(oversized.clone())
+    match oversized_result { .Err(reason) => assert reason.contains("exceeds"), .Ok(_) => assert false }
+    let deep = r###"<svg xmlns="http://www.w3.org/2000/svg">"###
+    deep.push("<g>".repeat(80u64))
+    deep.push(r###"<rect width="1" height="1"/>"###)
+    deep.push("</g>".repeat(80u64))
+    let deep_result = anvil.artifacts.validate_static_svg(deep.clone())
+    match deep_result { .Err(reason) => assert reason.contains("depth"), .Ok(_) => assert false }
+}
+
+test "malformed and external svg fall back to safe source and copy stays available" {
+    let thread = "thread-svg-fallback".clone()
+    let turn = "turn-svg-fallback".clone()
+    let malformed = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="4""###.clone()
+    let active = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><script>window.__anvil_executed = true;</script><rect width="4" height="4"/></svg>"###.clone()
+    let external = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><image href="https://evil.example/x.png" width="8" height="8"/><rect width="4" height="4" fill="#245cb4"/></svg>"###.clone()
+    let cards: Vec<anvil.artifacts.ArtifactCardModel> = []
+    cards.push(anvil.artifacts.ArtifactCardModel { id: "art-malformed".clone(), item_id: "i1".clone(), artifact_id: .Some("art-malformed".clone()), mime_type: .Some(anvil.artifacts.SVG_ARTIFACT_MIME_TYPE.clone()), title: .Some("Malformed SVG".clone()), content: malformed.clone(), completion: .Complete })
+    cards.push(anvil.artifacts.ArtifactCardModel { id: "art-active".clone(), item_id: "i2".clone(), artifact_id: .Some("art-active".clone()), mime_type: .Some(anvil.artifacts.SVG_ARTIFACT_MIME_TYPE.clone()), title: .Some("Active SVG".clone()), content: active.clone(), completion: .Complete })
+    cards.push(anvil.artifacts.ArtifactCardModel { id: "art-external".clone(), item_id: "i3".clone(), artifact_id: .Some("art-external".clone()), mime_type: .Some(anvil.artifacts.SVG_ARTIFACT_MIME_TYPE.clone()), title: .Some("External SVG".clone()), content: external.clone(), completion: .Complete })
+    let s = anvil.artifacts.initial()
+    anvil.artifacts.load_cards(mut s, thread.clone(), turn.clone(), cards)
+    let w = exp_render(s.clone(), thread.clone(), false, 1024.0)
+    for item in [("art-malformed", malformed.clone(), "not terminated"), ("art-active", active.clone(), "script"), ("art-external", external.clone(), "image")] {
+        let prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), item.0.clone())
+        let error_id = exp_card_id(thread.clone(), turn.clone(), item.0.clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), item.0.clone()), anvil.artifacts.svg_error_key(prefix.clone())])
+        let error_speech = w.a11y.speak(error_id)
+        assert error_speech.contains("SVG preview unavailable") && error_speech.contains("showing safe source")
+        assert std.text.lower(error_speech).contains(item.2.clone())
+        let source_id = exp_card_id(thread.clone(), turn.clone(), item.0.clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), item.0.clone()), anvil.artifacts.svg_source_key(prefix.clone())])
+        assert w.a11y.speak(source_id).contains("svg")
+        let image_id = exp_card_id(thread.clone(), turn.clone(), item.0.clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), item.0.clone()), anvil.artifacts.svg_image_key(prefix.clone())])
+        assert w.a11y.speak(image_id) == ""
+        let (_, effects) = exp_activate(s.clone(), anvil.artifacts.copy_key(thread.clone(), turn.clone(), item.0.clone()), thread.clone())
+        match effects[0] { .Copy(text) => assert text == item.1, _ => assert false }
+        let export_btn_id = exp_card_id(thread.clone(), turn.clone(), item.0.clone(), ["${prefix}-controls", anvil.artifacts.export_button_key(prefix.clone(), .Svg)])
+        assert w.a11y.speak(export_btn_id).contains("Export .svg")
+    }
+}
+
+test "svg scene is deterministic and cache and diagnostics stay bounded" {
+    let s = anvil.artifacts.scene_svg()
+    assert s.cards.len() == 4u64
+    assert anvil.artifacts.preview_invocation_count(s.clone()) == 4u64
+    let thread = "thread-svg".clone()
+    let turn = "turn-svg-export".clone()
+    let safe_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-svg-safe".clone())
+    let w1 = exp_render(s.clone(), thread.clone(), false, 1024.0)
+    let w2 = exp_render(anvil.artifacts.scene_svg(), thread.clone(), false, 1024.0)
+    assert w1.a11y_count() == w2.a11y_count()
+    let image_id = exp_card_id(thread.clone(), turn.clone(), "art-svg-safe".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-svg-safe".clone()), anvil.artifacts.svg_image_key(safe_prefix.clone())])
+    let image_speech = w1.a11y.speak(image_id)
+    assert image_speech.contains("SVG preview image: Release Metrics Diagram")
+    let svg_status_id = exp_card_id(thread.clone(), turn.clone(), "art-svg-safe".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-svg-safe".clone()), anvil.artifacts.svg_status_key(safe_prefix.clone())])
+    assert w1.a11y.speak(svg_status_id).contains("Static SVG preview")
+    let dark = exp_render(s.clone(), thread.clone(), true, 1024.0)
+    assert dark.a11y_count() > 0u64
+    let compact = exp_render(s.clone(), thread.clone(), false, 720.0)
+    assert compact.a11y_count() > 0u64
+
+    assert anvil.artifacts.svg_preview_cache_len(s.clone()) <= anvil.artifacts.MAX_SVG_PREVIEW_CACHE
+    assert anvil.artifacts.svg_preview_diagnostic_count(s.clone()) <= anvil.artifacts.MAX_SVG_PREVIEW_DIAGNOSTICS
+    let store = anvil.artifacts.SvgPreviewStore {}
+    let i: u64 = 0u64
+    while i < 80u64 {
+        let prefix = "artifact-bounded-${i}"
+        let outcome = anvil.artifacts.SvgPreviewStore.resolve(mut store, prefix, "<svg><unclosed".clone())
+        assert outcome is .Rejected(_)
+        assert store.entries.len() <= anvil.artifacts.MAX_SVG_PREVIEW_CACHE
+        assert store.diagnostics.len() <= anvil.artifacts.MAX_SVG_PREVIEW_DIAGNOSTICS
+        i += 1u64
+    }
+    let diagnostics = anvil.artifacts.SvgPreviewStore.take_diagnostics(mut store)
+    assert diagnostics.len() <= anvil.artifacts.MAX_SVG_PREVIEW_DIAGNOSTICS
+    assert store.diagnostics.len() == 0u64
+    for entry in diagnostics { assert !entry.rendered }
+}
+
+test "app_spec exposes deterministic svg scene" {
+    let s = anvil.artifacts.scene_state("svg")
+    assert s is .Some(_)
+}

@@ -1,0 +1,1144 @@
+namespace anvil.artifacts
+
+// API revision 2 view for artifacts lane. Renders artifact cards, native bar
+// and line charts, sortable tables, bounded static SVG previews, inert HTML
+// source, export status and explicit fallbacks. No host calls occur here.
+
+pub struct Palette {
+    pub bg: ui.Color
+    pub card: ui.Color
+    pub border: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub brand: ui.Color
+    pub warning: ui.Color
+    pub danger: ui.Color
+    pub syntax_tag: ui.Color
+    pub syntax_attr: ui.Color
+    pub syntax_string: ui.Color
+    pub syntax_comment: ui.Color
+    pub syntax_plain: ui.Color
+    pub syntax_doctype: ui.Color
+}
+
+pub fn palette_for(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: ui.Color.srgb(0u8, 0u8, 0u8, 1.0)
+            card: ui.Color.srgb(15u8, 15u8, 15u8, 1.0)
+            border: ui.Color.srgb(38u8, 38u8, 38u8, 1.0)
+            text: ui.Color.srgb(237u8, 237u8, 237u8, 1.0)
+            muted: ui.Color.srgb(179u8, 179u8, 179u8, 1.0)
+            brand: ui.Color.srgb(82u8, 161u8, 255u8, 1.0)
+            warning: ui.Color.srgb(241u8, 202u8, 128u8, 1.0)
+            danger: ui.Color.srgb(248u8, 113u8, 113u8, 1.0)
+            syntax_tag: ui.Color.srgb(124u8, 196u8, 255u8, 1.0)
+            syntax_attr: ui.Color.srgb(241u8, 202u8, 128u8, 1.0)
+            syntax_string: ui.Color.srgb(134u8, 239u8, 172u8, 1.0)
+            syntax_comment: ui.Color.srgb(156u8, 163u8, 175u8, 1.0)
+            syntax_plain: ui.Color.srgb(237u8, 237u8, 237u8, 1.0)
+            syntax_doctype: ui.Color.srgb(196u8, 181u8, 253u8, 1.0)
+        }
+    } else {
+        Palette {
+            bg: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            card: ui.Color.srgb(250u8, 250u8, 250u8, 1.0)
+            border: ui.Color.srgb(229u8, 229u8, 229u8, 1.0)
+            text: ui.Color.srgb(23u8, 23u8, 23u8, 1.0)
+            muted: ui.Color.srgb(82u8, 82u8, 82u8, 1.0)
+            brand: ui.Color.srgb(44u8, 103u8, 197u8, 1.0)
+            warning: ui.Color.srgb(135u8, 96u8, 22u8, 1.0)
+            danger: ui.Color.srgb(185u8, 28u8, 28u8, 1.0)
+            syntax_tag: ui.Color.srgb(36u8, 92u8, 180u8, 1.0)
+            syntax_attr: ui.Color.srgb(135u8, 96u8, 22u8, 1.0)
+            syntax_string: ui.Color.srgb(21u8, 128u8, 61u8, 1.0)
+            syntax_comment: ui.Color.srgb(107u8, 114u8, 128u8, 1.0)
+            syntax_plain: ui.Color.srgb(23u8, 23u8, 23u8, 1.0)
+            syntax_doctype: ui.Color.srgb(124u8, 58u8, 237u8, 1.0)
+        }
+    }
+}
+
+priv fn clamp_f32(value: f32, lo: f32, hi: f32) -> f32 {
+    if value < lo { return lo }
+    if value > hi { return hi }
+    value
+}
+
+priv fn clamp_f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+priv fn activate(control: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: anvil.contracts.Feature.Artifacts
+        control: control.clone()
+        value: "".clone()
+    }
+}
+
+priv fn text_style(mut v: ui.View<anvil.contracts.Intent>, color: ui.Color, mono: bool, size_pt: f32) -> ui.StyleId {
+    let font = if mono { ui.Font.sized(size_pt, ui.FACE_MONO) } else { ui.Font.sized(size_pt, ui.FACE_REGULAR) }
+    v.style(ui.Style { color: .Some(color), font: font })
+}
+
+priv fn heading_style(mut v: ui.View<anvil.contracts.Intent>, color: ui.Color, size_pt: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size_pt, ui.FACE_SEMIBOLD) })
+}
+
+priv fn button_style(mut v: ui.View<anvil.contracts.Intent>, pal: Palette, active: bool) -> ui.StyleId {
+    let bg = if active { ui.Color.over_srgb(pal.card, pal.brand, 0.18) } else { pal.card }
+    v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(ui.Color.over_srgb(bg, pal.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(bg, pal.text, 0.12))
+        border_w: 1.0
+        border: .Some(pal.border)
+        pad: ui.Insets.xy(8.0, 4.0)
+        radius: 6.0
+        color: .Some(pal.text)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+}
+
+priv fn action_button(
+    mut v: ui.View<anvil.contracts.Intent>,
+    key: str,
+    label: str,
+    style_id: ui.StyleId,
+    control: str,
+) {
+    v.button_styled(key, label, style_id, activate(control))
+}
+
+priv fn label_text(
+    mut v: ui.View<anvil.contracts.Intent>,
+    key: str,
+    text: str,
+    style_id: ui.StyleId,
+) {
+    v.text_box(key, text, .Fill, .Hug, style_id)
+}
+
+priv fn mono_block(
+    mut v: ui.View<anvil.contracts.Intent>,
+    key: str,
+    text: str,
+    pal: Palette,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(6.0)
+        color: .Some(pal.text)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+    })
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let pal = palette_for(frame.dark)
+    let root = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        color: .Some(pal.text)
+        pad: ui.Insets.all(10.0)
+    })
+    v.col("artifacts", ui.Box { h: .Fill, w: .Fill, gap: 8.0, min_w: 0.0, style: root }) { mut v =>
+        v.scroll("artifacts-list", ui.Box { h: .Fill, w: .Fill, gap: 8.0, min_w: 0.0 }) { mut v =>
+            for card in s.cards {
+                draw_card(s, frame, pal, card, mut v)
+            }
+        }
+    }
+}
+
+priv fn draw_card(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    pal: Palette,
+    card: ArtifactCardModel,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let thread = s.thread_id.clone()
+    let turn = s.turn_id.clone()
+    let aid = card.id.clone()
+    let prefix = card_prefix(thread.clone(), turn.clone(), aid.clone())
+    let ui_state = card_ui_get(s, prefix.clone())
+    let title = card_display_title(card.clone())
+    let metadata = card_metadata(card.clone())
+    let status_word = ArtifactCompletion.word(card.completion)
+    let card_style = v.style(ui.Style {
+        bg: .Some(pal.card)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 8.0
+        pad: ui.Insets.all(8.0)
+        color: .Some(pal.text)
+    })
+    v.col(card_key(thread.clone(), turn.clone(), aid.clone()), ui.Box { w: .Fill, h: .Hug, gap: 4.0, min_w: 0.0, style: card_style }) { mut v =>
+        // Header: title and completion status.
+        v.row("${prefix}-header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, min_w: 0.0, align: .Center }) { mut v =>
+            let title_st = heading_style(mut v, pal.text, 13.5)
+            v.text_box(title_key(thread.clone(), turn.clone(), aid.clone()), title.clone(), .Fill, .Hug, title_st)
+            v.describe_heading()
+            let status_st = text_style(mut v, pal.muted, false, 11.5)
+            v.text_box(status_key(thread.clone(), turn.clone(), aid.clone()), status_word.clone(), .Hug, .Hug, status_st)
+        }
+        // Metadata with explicit missing-field labels.
+        let meta_st = text_style(mut v, pal.muted, false, 11.5)
+        label_text(mut v, metadata_key(thread.clone(), turn.clone(), aid.clone()), metadata.clone(), meta_st)
+
+        // Toolbar controls.
+        let btn = button_style(mut v, pal, false)
+        let btn_active = button_style(mut v, pal, true)
+        v.row("${prefix}-controls", ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, align: .Center }) { mut v =>
+            let source_label = if ui_state.show_source { "Preview" } else { "Source" }
+            let source_desc = if ui_state.show_source {
+                "Showing raw artifact source as inert text; activate to show preview"
+            } else {
+                "Showing artifact preview; activate to show raw source as inert text"
+            }
+            action_button(mut v, source_toggle_key(thread.clone(), turn.clone(), aid.clone()), source_label, if ui_state.show_source { btn_active } else { btn }, source_toggle_key(thread.clone(), turn.clone(), aid.clone()))
+            v.describe(if ui_state.show_source { ui.EXPANDED } else { 0u8 }, source_desc)
+            let expand_label = if ui_state.expanded { "Collapse" } else { "Expand" }
+            let expand_desc = if ui_state.expanded {
+                "Artifact details expanded; activate to collapse"
+            } else {
+                "Artifact details collapsed; activate to expand full source"
+            }
+            action_button(mut v, expand_key(thread.clone(), turn.clone(), aid.clone()), expand_label, btn, expand_key(thread.clone(), turn.clone(), aid.clone()))
+            v.describe(if ui_state.expanded { ui.EXPANDED } else { 0u8 }, expand_desc)
+            action_button(mut v, copy_key(thread.clone(), turn.clone(), aid.clone()), "Copy source", btn, copy_key(thread.clone(), turn.clone(), aid.clone()))
+            v.describe(0u8, "Copy the raw artifact source to the clipboard")
+            match card.completed() {
+                .Some(done) => {
+                    let export_fmt: ExportFormat = match done.kind() {
+                        .Chart => .ChartJson
+                        .Svg => .Svg
+                        .Html => .HtmlSource
+                    }
+                    let export_key = export_button_key(prefix.clone(), export_fmt)
+                    let label = export_label(export_fmt)
+                    action_button(mut v, export_key.clone(), label, btn, export_key)
+                    v.describe(0u8, "Open a save dialog and export this artifact without opening or executing it")
+                }
+                .None => {}
+            }
+        }
+        match card.completed() {
+            .Some(done) => {
+                let primary: ExportFormat = match done.kind() {
+                    .Chart => .ChartJson
+                    .Svg => .Svg
+                    .Html => .HtmlSource
+                }
+                draw_export_status(s, prefix.clone(), primary, pal, mut v)
+            }
+            .None => {}
+        }
+
+        if ui_state.show_source {
+            draw_source_box(thread.clone(), turn.clone(), aid.clone(), prefix.clone(), "Source", source_key(thread.clone(), turn.clone(), aid.clone()), card.content.clone(), pal, mut v)
+        } else {
+            match card.completion {
+                .Complete => {
+                    match card.completed() {
+                        .Some(done) => draw_preview(s, frame, pal, prefix.clone(), card.clone(), done, mut v),
+                        .None => {
+                            let message = if card.content.is_empty() {
+                                "Artifact is empty — preview unavailable"
+                            } else if card.mime_type is .None {
+                                "Preview unavailable: missing MIME type"
+                            } else {
+                                "Preview unavailable for this unknown artifact type"
+                            }
+                            draw_note(mut v, fallback_key(thread.clone(), turn.clone(), aid.clone()), message, pal.muted, pal)
+                        }
+                    }
+                }
+                .Streaming => {
+                    let count = std.text.char_count(card.content.clone())
+                    let message = "Artifact streaming… ${count} characters received; preview waits for completion"
+                    draw_note(mut v, placeholder_key(thread.clone(), turn.clone(), aid.clone()), message, pal.muted, pal)
+                }
+                .Incomplete => {
+                    draw_note(mut v, placeholder_key(thread.clone(), turn.clone(), aid.clone()), "Artifact incomplete — preview unavailable", pal.muted, pal)
+                }
+            }
+        }
+        if ui_state.expanded {
+            draw_source_box(thread.clone(), turn.clone(), aid.clone(), prefix.clone(), "Expanded source", expanded_source_key(thread.clone(), turn.clone(), aid.clone()), card.content.clone(), pal, mut v)
+        }
+    }
+}
+
+priv fn draw_note(
+    mut v: ui.View<anvil.contracts.Intent>,
+    key: str,
+    message: str,
+    color: ui.Color,
+    pal: Palette,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(6.0)
+    })
+    v.col("${key}-box", ui.Box { w: .Fill, h: .Hug, min_w: 0.0, style: box_st }) { mut v =>
+        let st = text_style(mut v, color, false, 11.5)
+        label_text(mut v, key, message.clone(), st)
+    }
+}
+
+priv fn draw_source_box(
+    thread: str,
+    turn: str,
+    aid: str,
+    prefix: str,
+    heading: str,
+    body_key: str,
+    content: str,
+    pal: Palette,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let box_st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(6.0)
+    })
+    v.col("${body_key}-box", ui.Box { w: .Fill, h: .Hug, gap: 2.0, min_w: 0.0, style: box_st }) { mut v =>
+        let hd = text_style(mut v, pal.muted, false, 11.0)
+        label_text(mut v, "${body_key}-heading", heading.clone(), hd)
+        let body_text = if content.is_empty() { "No source available" } else { content.clone() }
+        mono_block(mut v, body_key, body_text, pal)
+    }
+}
+
+priv fn draw_export_status(
+    s: State,
+    prefix: str,
+    fmt: ExportFormat,
+    pal: Palette,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let status_opt = export_status_for(s, prefix.clone(), fmt)
+    match status_opt {
+        .None => {}
+        .Some(status) => {
+            let status_key = export_status_key(prefix.clone(), fmt)
+            match status {
+                .Writing { filename } => {
+                    let st = text_style(mut v, pal.muted, false, 11.5)
+                    label_text(mut v, status_key, "Exporting ${filename}...", st)
+                }
+                .Written { filename, bytes } => {
+                    let st = text_style(mut v, pal.brand, false, 11.5)
+                    label_text(mut v, status_key, "Exported ${filename} (${bytes} bytes)", st)
+                }
+                .Failed { message } => {
+                    let st = text_style(mut v, pal.danger, false, 11.5)
+                    label_text(mut v, status_key, message, st)
+                    v.describe_live_polite()
+                }
+                .NeedsOverwrite { filename, .. } => {
+                    let warn_st = text_style(mut v, pal.warning, false, 11.5)
+                    label_text(mut v, status_key, "${filename} already exists. Overwrite it?", warn_st)
+                    v.describe_live_polite()
+                    let btn = button_style(mut v, pal, false)
+                    v.row("${prefix}-export-confirm-${ExportFormat.extension(fmt)}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, align: .Center }) { mut v =>
+                        action_button(mut v, export_overwrite_key(prefix.clone(), fmt), "Overwrite", btn, export_overwrite_key(prefix.clone(), fmt))
+                        action_button(mut v, export_cancel_overwrite_key(prefix.clone(), fmt), "Cancel", btn, export_cancel_overwrite_key(prefix.clone(), fmt))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_preview(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    pal: Palette,
+    prefix: str,
+    card: ArtifactCardModel,
+    done: CompletedArtifact,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    match done.kind() {
+        .Chart => draw_chart_preview(s, frame, pal, prefix.clone(), card, done, mut v),
+        .Svg => draw_svg_preview(s, frame, pal, prefix.clone(), card, done, mut v),
+        .Html => draw_html_preview(s, frame, pal, prefix.clone(), card, done, mut v),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 08.03 native charts, sortable tables and fallbacks
+// ---------------------------------------------------------------------------
+
+priv fn draw_chart_preview(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    pal: Palette,
+    prefix: str,
+    card: ArtifactCardModel,
+    done: CompletedArtifact,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let error_opt = chart_error_for(s, prefix.clone())
+    if error_opt is .Some(error) {
+        let root_st = v.style(ui.Style {
+            bg: .Some(pal.bg)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: 6.0
+            pad: ui.Insets.all(8.0)
+        })
+        v.col(chart_preview_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, style: root_st }) { mut v =>
+            let warn_st = text_style(mut v, pal.warning, false, 12.0)
+            label_text(mut v, chart_error_key(prefix.clone()), "Invalid chart JSON (${error.error}) — showing formatted source.", warn_st)
+            v.describe_live_polite()
+            mono_block(mut v, chart_error_source_key(prefix.clone()), error.formatted_source.clone(), pal)
+        }
+        return
+    }
+    let spec = match chart_spec_for(s, prefix.clone()) {
+        .Some(value) => value
+        .None => return
+    }
+    let ui_state = chart_ui_get(s, prefix.clone())
+    let active_type = match ui_state.chart_type {
+        .Some(value) => value
+        .None => spec.chart_type
+    }
+    let hidden = effective_hidden_series(spec.clone(), ui_state.hidden_series.clone())
+    let visible_series: Vec<NormalizedChartSeries> = []
+    for series in spec.series.clone() {
+        let is_hidden = false
+        for key in hidden.clone() {
+            if key == series.key { is_hidden = true; break }
+        }
+        if !is_hidden { visible_series.push(series.clone()) }
+    }
+    let can_plot = spec.series.len() > 0u64
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(8.0)
+    })
+    v.col(chart_preview_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 8.0, min_w: 0.0, style: root_st }) { mut v =>
+        // Header.
+        let title_st = heading_style(mut v, pal.text, 13.0)
+        label_text(mut v, chart_title_key(prefix.clone()), spec.title.clone(), title_st)
+        v.describe_heading()
+        match spec.subtitle.clone() {
+            .Some(subtitle) => {
+                let sub_st = text_style(mut v, pal.muted, false, 11.5)
+                label_text(mut v, chart_subtitle_key(prefix.clone()), subtitle, sub_st)
+            }
+            .None => {}
+        }
+        // CSV export (honors exportCsv) plus its status.
+        if spec.export_csv {
+            let btn = button_style(mut v, pal, false)
+            let csv_key = export_button_key(prefix.clone(), .Csv)
+            v.row("${prefix}-chart-export-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, align: .Center }) { mut v =>
+                action_button(mut v, csv_key.clone(), "Export .csv", btn, csv_key)
+                v.describe(0u8, "Open a save dialog and export this chart's normalized CSV without opening it")
+            }
+            draw_export_status(s, prefix.clone(), .Csv, pal, mut v)
+        }
+        // Type switcher.
+        if can_plot {
+            let btn = button_style(mut v, pal, false)
+            let btn_active = button_style(mut v, pal, true)
+            v.row("${prefix}-chart-types", ui.Box { w: .Fill, h: .Hug, gap: 4.0, min_w: 0.0, align: .Center }) { mut v =>
+                for chart_type in [anvil.contracts.ChartType.Bar, .Line, .Area, .Pie, .Table] {
+                    let active = active_type == chart_type
+                    let label = chart_type_label(chart_type)
+                    let visible = if active { "${label} ✓" } else { label.clone() }
+                    let key = chart_type_button_key(prefix.clone(), chart_type)
+                    action_button(mut v, key.clone(), visible, if active { btn_active } else { btn }, key)
+                    let desc = if active { "Selected chart type: ${label}" } else { "Show ${label} chart" }
+                    v.describe(if active { ui.CHECKED } else { 0u8 }, desc)
+                }
+            }
+        }
+        let is_table_or_pie = active_type == .Table || active_type == .Pie
+        if can_plot && !is_table_or_pie {
+            let btn = button_style(mut v, pal, false)
+            v.row("${prefix}-chart-series", ui.Box { w: .Fill, h: .Hug, gap: 4.0, min_w: 0.0, align: .Center }) { mut v =>
+                for series in spec.series.clone() {
+                    let visible = true
+                    for key in hidden.clone() {
+                        if key == series.key { visible = false; break }
+                    }
+                    let key = chart_series_toggle_key(prefix.clone(), series.key.clone())
+                    let visible_text = if visible { "${series.label} ✓" } else { "${series.label} (hidden)" }
+                    action_button(mut v, key.clone(), visible_text, btn, key)
+                    let desc = if !visible {
+                        "Series ${series.label} hidden — activate to show"
+                    } else {
+                        "Series ${series.label} visible — activate to hide"
+                    }
+                    v.describe(if visible { ui.CHECKED } else { 0u8 }, desc)
+                }
+            }
+        }
+        let fallback_requested = active_type == .Area || active_type == .Pie
+        if fallback_requested {
+            let label = chart_type_label(active_type)
+            let msg = "Requested chart type: ${label}. Native ${label} charts are not supported — showing ${spec.title} as a table."
+            let warn_st = text_style(mut v, pal.warning, false, 12.0)
+            label_text(mut v, chart_fallback_label_key(prefix.clone()), msg, warn_st)
+            v.describe_live_polite()
+        }
+        let chart_w = clamp_f32(frame.width - 110.0, 220.0, 560.0)
+        if !fallback_requested {
+            if active_type == .Bar && can_plot && visible_series.len() > 0u64 {
+                draw_bar_charts(prefix.clone(), spec.clone(), visible_series.clone(), chart_w, pal, mut v)
+                draw_category_legend(prefix.clone(), spec.clone(), pal, mut v)
+            } else if active_type == .Line && can_plot && visible_series.len() > 0u64 {
+                draw_line_chart(prefix.clone(), spec.clone(), visible_series.clone(), chart_w, pal, mut v)
+                draw_category_legend(prefix.clone(), spec.clone(), pal, mut v)
+            }
+        }
+        let needs_table = fallback_requested || active_type == .Table || ((active_type == .Bar || active_type == .Line) && spec.show_table) || !can_plot
+        if needs_table {
+            let table_label = if fallback_requested {
+                "${spec.title} ${chart_type_label(active_type)} fallback table"
+            } else {
+                "${spec.title} data table"
+            }
+            draw_data_table(prefix.clone(), spec.clone(), ui_state.sort_column.clone(), ui_state.sort_direction, table_label, pal, mut v)
+        }
+    }
+}
+
+priv fn series_color(color: str, palette_index: u64, pal: Palette) -> ui.Color {
+    let trimmed = color.trim()
+    if trimmed == "var(--brand)" { return pal.brand }
+    if trimmed.starts_with("#") {
+        let hex = trimmed[1u64..]
+        if hex.len() == 6u64 {
+            let r = parse_hex_byte(hex.byte(0u64), hex.byte(1u64))
+            let g = parse_hex_byte(hex.byte(2u64), hex.byte(3u64))
+            let b = parse_hex_byte(hex.byte(4u64), hex.byte(5u64))
+            if r >= 0 && g >= 0 && b >= 0 {
+                return ui.Color.srgb(r.to_u8(), g.to_u8(), b.to_u8(), 1.0)
+            }
+        }
+    }
+    let fallback = CHART_PALETTE[palette_index % 6].clone()
+    if fallback == "var(--brand)" { return pal.brand }
+    if fallback.starts_with("#") {
+        let hex = fallback[1u64..]
+        if hex.len() == 6u64 {
+            let r = parse_hex_byte(hex.byte(0u64), hex.byte(1u64))
+            let g = parse_hex_byte(hex.byte(2u64), hex.byte(3u64))
+            let b = parse_hex_byte(hex.byte(4u64), hex.byte(5u64))
+            if r >= 0 && g >= 0 && b >= 0 {
+                return ui.Color.srgb(r.to_u8(), g.to_u8(), b.to_u8(), 1.0)
+            }
+        }
+    }
+    pal.brand
+}
+
+priv fn parse_hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+priv fn parse_hex_byte(hi: u8, lo: u8) -> i32 {
+    let h = parse_hex_nibble(hi)
+    let l = parse_hex_nibble(lo)
+    if h < 0 || l < 0 { return -1 }
+    h * 16 + l
+}
+
+priv fn series_palette_index(spec: NormalizedChartSpec, key: str) -> u64 {
+    let i: u64 = 0u64
+    while i < spec.series.len() {
+        if spec.series[i].key == key { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn canvas_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, color: ui.Color) {
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let p0 = ui.canvas.Pt.new(x, y)
+    let p1 = ui.canvas.Pt.new(x + w, y)
+    let p2 = ui.canvas.Pt.new(x + w, y + h)
+    let p3 = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(p0, p1, p2, color, 0u32)
+    c.tri_solid(p0, p2, p3, color, 0u32)
+}
+
+priv fn canvas_line(mut c: ui.canvas.Ctx, x1: f32, y1: f32, x2: f32, y2: f32, color: ui.Color, width: f32) {
+    let style = ui.canvas.StrokeStyle { width: width, ..ui.canvas.StrokeStyle.plain(color) }
+    c.line(ui.canvas.Pt.new(x1, y1), ui.canvas.Pt.new(x2, y2), style)
+}
+
+priv fn paint_bar_chart(mut c: ui.canvas.Ctx, values: Vec<f64>, w: f32, h: f32, color: ui.Color, grid: ui.Color) {
+    let left: f32 = 10.0
+    let right: f32 = 10.0
+    let top: f32 = 10.0
+    let bottom: f32 = 10.0
+    let plot_w = w - left - right
+    let plot_h = h - top - bottom
+    if !(plot_w > 1.0) || !(plot_h > 1.0) { return }
+    let raw_min: f64 = 0.0
+    let raw_max: f64 = 0.0
+    for value in values.clone() {
+        if value < raw_min { raw_min = value }
+        if value > raw_max { raw_max = value }
+    }
+    let mut_span = raw_max - raw_min
+    let span = if mut_span == 0.0 { 1.0 } else { mut_span }
+    let y_max = raw_max + span * 0.08
+    let y_min = if raw_min < 0.0 { raw_min - span * 0.08 } else { 0.0 }
+    let y_range = y_max - y_min
+    let zero_y: f32 = (top + plot_h - ((0.0 - y_min) / y_range).to_f32() * plot_h)
+    canvas_line(mut c, left, zero_y, w - right, zero_y, grid, 1.0)
+    canvas_line(mut c, left, top, left, top + plot_h, grid, 1.0)
+    let count = values.len()
+    if count == 0u64 { return }
+    let group_w = plot_w / count.to_f32()
+    let inner_w = group_w * 0.72
+    let bar_w = clamp_f32_max(4.0, inner_w)
+    let i: u64 = 0u64
+    while i < count {
+        let value = values[i]
+        let y_val = top + plot_h - ((value - y_min) / y_range).to_f32() * plot_h
+        let top_y = if value >= 0.0 { y_val } else { zero_y }
+        let bar_h = clamp_f32_max(1.0, std.f32.abs(y_val - zero_y))
+        let group_left = left + i.to_f32() * group_w + (group_w - inner_w) * 0.5
+        canvas_rect(mut c, group_left, top_y, bar_w, bar_h, color)
+        i += 1u64
+    }
+}
+
+priv fn draw_bar_charts(
+    prefix: str,
+    spec: NormalizedChartSpec,
+    visible_series: Vec<NormalizedChartSeries>,
+    chart_w: f32,
+    pal: Palette,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    for series in visible_series {
+        let base = chart_bar_chart_key(prefix.clone(), series.key.clone())
+        let palette_index = series_palette_index(spec.clone(), series.key.clone())
+        let color = series_color(series.color.clone(), palette_index, pal)
+        let grid = ui.Color.over_srgb(pal.bg, pal.text, 0.14)
+        let values: Vec<f64> = []
+        for row in spec.rows.clone() {
+            values.push(chart_series_value(row.clone(), series.key.clone()))
+        }
+        let accessible = chart_accessible_label(spec.clone(), .Some(series.label.clone()))
+        v.col("${base}-box", ui.Box { w: .Fill, h: .Hug, gap: 3.0, min_w: 0.0 }) { mut v =>
+            v.canvas_static(base.clone(), ui.Size { w: chart_w, h: 130.0 }, |mut c| {
+                paint_bar_chart(mut c, values.clone(), chart_w, 130.0, color, grid)
+            })
+            v.describe_image(accessible.clone())
+            let band_st = text_style(mut v, pal.muted, false, 10.5)
+            let count = spec.rows.len()
+            let r: u64 = 0u64
+            while r < count {
+                let category = display_category_label(chart_category_label(spec.rows[r].clone(), spec.x_key.clone(), r))
+                let value_text = chart_number_text(values[r])
+                let label = "${category}: ${value_text}"
+                v.text_box(chart_band_key(base.clone(), r), label.clone(), .Fill, .Hug, band_st)
+                r += 1u64
+            }
+        }
+    }
+}
+
+priv fn draw_line_chart(
+    prefix: str,
+    spec: NormalizedChartSpec,
+    visible_series: Vec<NormalizedChartSeries>,
+    chart_w: f32,
+    pal: Palette,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let base = chart_line_chart_key(prefix.clone())
+    let line_h: f32 = 140.0
+    let grid = ui.Color.over_srgb(pal.bg, pal.text, 0.14)
+    // Per-series values and colors.
+    let series_values: Vec<Vec<f64>> = []
+    let series_colors: Vec<ui.Color> = []
+    for series in visible_series.clone() {
+        let values: Vec<f64> = []
+        for row in spec.rows.clone() {
+            values.push(chart_series_value(row.clone(), series.key.clone()))
+        }
+        series_values.push(values)
+        series_colors.push(series_color(series.color.clone(), series_palette_index(spec.clone(), series.key.clone()), pal))
+    }
+    let accessible = chart_accessible_label(spec.clone(), .None)
+    v.col("${base}-box", ui.Box { w: .Fill, h: .Hug, gap: 3.0, min_w: 0.0 }) { mut v =>
+        v.canvas_static(base.clone(), ui.Size { w: chart_w, h: line_h }, |mut c| {
+            paint_line_chart(mut c, series_values.clone(), series_colors.clone(), chart_w, line_h, grid)
+        })
+        v.describe_image(accessible.clone())
+        let band_st = text_style(mut v, pal.muted, false, 10.5)
+        let count = spec.rows.len()
+        let r: u64 = 0u64
+        while r < count {
+            let category = display_category_label(chart_category_label(spec.rows[r].clone(), spec.x_key.clone(), r))
+            let label = "${category}:"
+            let first = true
+            for s_index in 0..visible_series.len() {
+                let series = visible_series[s_index]
+                let value_text = chart_number_text(series_values[s_index][r])
+                if first {
+                    label.push(" ${series.label} ${value_text}")
+                    first = false
+                } else {
+                    label.push(", ${series.label} ${value_text}")
+                }
+            }
+            v.text_box(chart_band_key(base.clone(), r), label.clone(), .Fill, .Hug, band_st)
+            r += 1u64
+        }
+    }
+}
+
+priv fn paint_line_chart(
+    mut c: ui.canvas.Ctx,
+    series_values: Vec<Vec<f64>>,
+    series_colors: Vec<ui.Color>,
+    w: f32,
+    h: f32,
+    grid: ui.Color,
+) {
+    let left: f32 = 12.0
+    let right: f32 = 12.0
+    let top: f32 = 12.0
+    let bottom: f32 = 12.0
+    let plot_w = w - left - right
+    let plot_h = h - top - bottom
+    if !(plot_w > 1.0) || !(plot_h > 1.0) { return }
+    let raw_min: f64 = 0.0
+    let raw_max: f64 = 0.0
+    for values in series_values.clone() {
+        for value in values {
+            if value < raw_min { raw_min = value }
+            if value > raw_max { raw_max = value }
+        }
+    }
+    let mut_span = raw_max - raw_min
+    let span = if mut_span == 0.0 { 1.0 } else { mut_span }
+    let y_max = raw_max + span * 0.08
+    let y_min = if raw_min < 0.0 { raw_min - span * 0.08 } else { 0.0 }
+    let y_range = y_max - y_min
+    // Grid lines.
+    for tick_index in 0..5u64 {
+        let tick = y_min + y_range * (tick_index.to_f64() / 4.0)
+        let y = (top + plot_h - ((tick - y_min) / y_range).to_f32() * plot_h)
+        canvas_line(mut c, left, y, w - right, y, grid, 1.0)
+    }
+    let zero_y = (top + plot_h - ((0.0 - y_min) / y_range).to_f32() * plot_h)
+    canvas_line(mut c, left, zero_y, w - right, zero_y, grid, 1.5)
+    let row_count = if series_values.len() > 0u64 { series_values[0].len() } else { 0u64 }
+    if row_count == 0u64 { return }
+    let s_count = series_values.len()
+    let mut_s: u64 = 0u64
+    while mut_s < s_count {
+        let values = series_values[mut_s].clone()
+        let color = series_colors[mut_s]
+        let mut_prev_x: f32 = 0.0
+        let mut_prev_y: f32 = 0.0
+        let i: u64 = 0u64
+        while i < row_count {
+            let x = if row_count == 1u64 {
+                left + plot_w * 0.5
+            } else {
+                left + (i.to_f32() / (row_count - 1u64).to_f32()) * plot_w
+            }
+            let y = top + plot_h - ((values[i] - y_min) / y_range).to_f32() * plot_h
+            if i > 0u64 {
+                canvas_line(mut c, mut_prev_x, mut_prev_y, x, y, color, 2.0)
+            }
+            canvas_rect(mut c, x - 2.5, y - 2.5, 5.0, 5.0, color)
+            mut_prev_x = x
+            mut_prev_y = y
+            i += 1u64
+        }
+        mut_s += 1u64
+    }
+}
+
+priv fn draw_category_legend(
+    prefix: str,
+    spec: NormalizedChartSpec,
+    pal: Palette,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let labels: Vec<str> = []
+    let mut_has_long = false
+    let count = spec.rows.len()
+    let r: u64 = 0u64
+    while r < count {
+        let raw = chart_category_label(spec.rows[r].clone(), spec.x_key.clone(), r)
+        if std.text.char_count(raw.clone()) > 12u64 { mut_has_long = true }
+        labels.push(raw)
+        r += 1u64
+    }
+    if !mut_has_long { return }
+    let msg = "Category labels:"
+    let out = msg.clone()
+    for label in labels {
+        out.push(" · ")
+        out.push(label)
+    }
+    let st = text_style(mut v, pal.muted, false, 11.0)
+    label_text(mut v, chart_categories_key(prefix.clone()), out, st)
+}
+
+priv fn draw_data_table(
+    prefix: str,
+    spec: NormalizedChartSpec,
+    sort_column: Option<str>,
+    sort_direction: SortDirection,
+    table_label: str,
+    pal: Palette,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let effective_column: Option<str> = .None
+    if spec.sortable {
+        if sort_column is .Some(column) {
+            for col in spec.columns.clone() {
+                if col.key == column {
+                    effective_column = .Some(column.clone())
+                    break
+                }
+            }
+        }
+    }
+    let sorted_rows = sorted_chart_rows(spec.clone(), effective_column.clone(), sort_direction)
+    let status_text = match effective_column.clone() {
+        .Some(column_key) => {
+            let label = column_key.clone()
+            for col in spec.columns.clone() {
+                if col.key == column_key { label = col.label.clone(); break }
+            }
+            let direction = if sort_direction == .Asc { "ascending" } else { "descending" }
+            "Sorted by ${label}, ${direction}"
+        }
+        .None => if spec.sortable { "Original row order".clone() } else { "Sorting disabled · original row order".clone() }
+    }
+    let table_st = v.style(ui.Style {
+        bg: .Some(pal.card)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(4.0)
+    })
+    v.col(chart_table_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 2.0, min_w: 0.0, style: table_st }) { mut v =>
+        let status_st = text_style(mut v, pal.muted, false, 11.0)
+        label_text(mut v, chart_table_status_key(prefix.clone()), status_text.clone(), status_st)
+        let btn = button_style(mut v, pal, false)
+        let btn_active = button_style(mut v, pal, true)
+        v.row(chart_table_header_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 4.0, min_w: 0.0, align: .Start }) { mut v =>
+            for column in spec.columns.clone() {
+                let is_sorted = match effective_column.clone() {
+                    .Some(key) => key == column.key
+                    .None => false
+                }
+                v.col(chart_table_column_key(prefix.clone(), column.key.clone()), ui.Box { w: .Fill, h: .Hug, gap: 2.0, min_w: 0.0 }) { mut v =>
+                    if spec.sortable {
+                        let arrow = if is_sorted {
+                            if sort_direction == .Asc { "▲" } else { "▼" }
+                        } else {
+                            "↕"
+                        }
+                        let sort_key = chart_table_sort_key(prefix.clone(), column.key.clone())
+                        action_button(mut v, sort_key.clone(), "${column.label} ${arrow}", if is_sorted { btn_active } else { btn }, sort_key)
+                        let direction_word = if sort_direction == .Asc { "ascending" } else { "descending" }
+                        let desc = if is_sorted {
+                            "Column ${column.label} sorted ${direction_word}; activate to change sort"
+                        } else {
+                            "Sort by ${column.label} ascending"
+                        }
+                        v.describe(if is_sorted { ui.CHECKED } else { 0u8 }, desc)
+                    } else {
+                        let hd = text_style(mut v, pal.text, false, 12.0)
+                        v.text_box("${column.key}-label", column.label.clone(), .Fill, .Hug, hd)
+                    }
+                }
+            }
+        }
+        let mut_row_index: u64 = 0u64
+        for row_data in sorted_rows {
+            let row_key = chart_table_row_key(prefix.clone(), mut_row_index)
+            let row_cells = row_data.clone()
+            v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, min_w: 0.0, align: .Start }) { mut v =>
+                for column in spec.columns.clone() {
+                    let cell_text = format_chart_cell(row_cells.get_cloned(column.key.clone()), column.column_type)
+                    let cell_st = text_style(mut v, pal.text, true, 11.0)
+                    v.text_box(chart_table_cell_key(prefix.clone(), mut_row_index, column.key.clone()), cell_text.clone(), .Fill, .Hug, cell_st)
+                }
+            }
+            mut_row_index += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 08.04 bounded static SVG preview
+// ---------------------------------------------------------------------------
+
+priv fn bottom_bounds(points: Vec<SvgPoint>) -> (f32, f32, f32, f32) {
+    let min_x: f32 = 0.0
+    let min_y: f32 = 0.0
+    let max_x: f32 = 1.0
+    let max_y: f32 = 1.0
+    let first = true
+    for p in points {
+        if first {
+            min_x = p.x
+            min_y = p.y
+            max_x = p.x
+            max_y = p.y
+            first = false
+        } else {
+            if p.x < min_x { min_x = p.x }
+            if p.y < min_y { min_y = p.y }
+            if p.x > max_x { max_x = p.x }
+            if p.y > max_y { max_y = p.y }
+        }
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+priv fn svg_stop_sample(stops: Vec<SvgStop>, t: f32) -> ui.Color {
+    if stops.len() == 0u64 { return ui.Color.srgb(0u8, 0u8, 0u8, 1.0) }
+    let tt = clamp_f32(t, 0.0, 1.0)
+    let first = stops[0].clone()
+    if tt <= first.offset {
+        return ui.Color.with_alpha(first.color, first.color.a * first.opacity)
+    }
+    let i: u64 = 1u64
+    while i < stops.len() {
+        let prev = stops[i - 1u64].clone()
+        let cur = stops[i].clone()
+        if tt <= cur.offset {
+            let span = cur.offset - prev.offset
+            let local = if span <= 0.0 { 0.0 } else { (tt - prev.offset) / span }
+            let c0 = ui.Color.with_alpha(prev.color, prev.color.a * prev.opacity)
+            let c1 = ui.Color.with_alpha(cur.color, cur.color.a * cur.opacity)
+            return ui.Color.mix_srgb(c0, c1, local)
+        }
+        i += 1u64
+    }
+    let last = stops[stops.len() - 1u64].clone()
+    ui.Color.with_alpha(last.color, last.color.a * last.opacity)
+}
+
+priv fn svg_paint_color(paint: SvgPaint, point: SvgPoint, bounds: (f32, f32, f32, f32)) -> ui.Color {
+    match paint {
+        .None => ui.Color.srgb(0u8, 0u8, 0u8, 0.0)
+        .Solid(color) => color
+        .LinearGradient { stops, x1, y1, x2, y2, object_units } => {
+            let (bx0, by0, bx1, by1) = bounds
+            let bw = bx1 - bx0
+            let bh = by1 - by0
+            let px = if object_units { if bw > 0.0 { (point.x - bx0) / bw } else { 0.0 } } else { point.x }
+            let py = if object_units { if bh > 0.0 { (point.y - by0) / bh } else { 0.0 } } else { point.y }
+            let dx = x2 - x1
+            let dy = y2 - y1
+            let denom = dx * dx + dy * dy
+            let t = if denom > 0.0 { ((px - x1) * dx + (py - y1) * dy) / denom } else { 0.0 }
+            svg_stop_sample(stops.clone(), t)
+        }
+    }
+}
+
+priv fn paint_svg_preview(
+    mut c: ui.canvas.Ctx,
+    preview: SvgPreview,
+    display_scale: f32,
+    fills: Vec<SvgFill>,
+    strokes: Vec<SvgStroke>,
+) {
+    for fill in fills {
+        let points = fill.points.clone()
+        if points.len() < 3u64 { continue }
+        let bounds = bottom_bounds(points.clone())
+        let p0 = ui.canvas.Pt.new(points[0].x * display_scale, points[0].y * display_scale)
+        let ink0 = ui.Color.with_alpha(svg_paint_color(fill.paint.clone(), points[0], bounds), fill.opacity)
+        let i: u64 = 1u64
+        while i + 1u64 < points.len() {
+            let p1 = ui.canvas.Pt.new(points[i].x * display_scale, points[i].y * display_scale)
+            let p2 = ui.canvas.Pt.new(points[i + 1u64].x * display_scale, points[i + 1u64].y * display_scale)
+            let ink1 = ui.Color.with_alpha(svg_paint_color(fill.paint.clone(), points[i], bounds), fill.opacity)
+            let ink2 = ui.Color.with_alpha(svg_paint_color(fill.paint.clone(), points[i + 1u64], bounds), fill.opacity)
+            c.tri(p0, p1, p2, ink0, ink1, ink2, 0u32)
+            i += 1u64
+        }
+    }
+    for stroke in strokes {
+        let points = stroke.points.clone()
+        if points.len() < 2u64 { continue }
+        let ink = ui.Color.with_alpha(stroke.color, stroke.opacity)
+        let style = ui.canvas.StrokeStyle { width: stroke.width * display_scale, ..ui.canvas.StrokeStyle.plain(ink) }
+        let i: u64 = 0u64
+        while i + 1u64 < points.len() {
+            c.line(ui.canvas.Pt.new(points[i].x * display_scale, points[i].y * display_scale), ui.canvas.Pt.new(points[i + 1u64].x * display_scale, points[i + 1u64].y * display_scale), style)
+            i += 1u64
+        }
+        if stroke.closed {
+            c.line(ui.canvas.Pt.new(points[points.len() - 1u64].x * display_scale, points[points.len() - 1u64].y * display_scale), ui.canvas.Pt.new(points[0].x * display_scale, points[0].y * display_scale), style)
+        }
+    }
+}
+
+priv fn draw_svg_preview(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    pal: Palette,
+    prefix: str,
+    card: ArtifactCardModel,
+    done: CompletedArtifact,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let title = match done.title() {
+        .Some(found) => found
+        .None => "Untitled SVG".clone()
+    }
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(6.0)
+    })
+    let outcome_opt = svg_outcome_for(s, prefix.clone())
+    match outcome_opt {
+        .Some(.Rendered(preview)) => {
+            let max_w = clamp_f32(frame.width - 120.0, 160.0, 480.0)
+            let display_w = std.num.min<f32>(preview.width.to_f32(), max_w)
+            let display_scale = display_w / preview.width.to_f32()
+            let display_h = std.num.max<f32>(1.0, preview.height.to_f32() * display_scale)
+            let fills = preview.fills.clone()
+            let strokes = preview.strokes.clone()
+            v.col(chart_preview_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 4.0, min_w: 0.0, style: root_st }) { mut v =>
+                let canvas_style = v.style(ui.Style {
+                    bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0))
+                    border_w: 1.0
+                    border: .Some(pal.border)
+                    radius: 4.0
+                })
+                v.canvas_static_styled(svg_image_key(prefix.clone()), ui.Size { w: display_w, h: display_h }, canvas_style, |mut c| {
+                    paint_svg_preview(mut c, preview.clone(), display_scale, fills.clone(), strokes.clone())
+                })
+                v.describe_image("SVG preview image: ${title}")
+                let st = text_style(mut v, pal.muted, false, 11.0)
+                label_text(mut v, svg_status_key(prefix.clone()), "Static SVG preview · ${preview.width}×${preview.height} px", st)
+            }
+        }
+        .Some(.Rejected(reason)) => {
+            v.col(chart_preview_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, style: root_st }) { mut v =>
+                let warn_st = text_style(mut v, pal.warning, false, 12.0)
+                label_text(mut v, svg_error_key(prefix.clone()), "SVG preview unavailable — showing safe source. ${reason}", warn_st)
+                v.describe_live_polite()
+                mono_block(mut v, svg_source_key(prefix.clone()), card.content.clone(), pal)
+            }
+        }
+        .None => {
+            v.col(chart_preview_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, style: root_st }) { mut v =>
+                let warn_st = text_style(mut v, pal.warning, false, 12.0)
+                label_text(mut v, svg_error_key(prefix.clone()), "SVG preview unavailable — showing safe source.", warn_st)
+                mono_block(mut v, svg_source_key(prefix.clone()), card.content.clone(), pal)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 08.05 safe HTML handoff: inert highlighted source and explicit explanation
+// ---------------------------------------------------------------------------
+
+priv fn html_token_color(kind: HtmlTokenKind, pal: Palette) -> ui.Color {
+    match kind {
+        .Tag => pal.syntax_tag
+        .Attribute => pal.syntax_attr
+        .String => pal.syntax_string
+        .Comment => pal.syntax_comment
+        .Doctype => pal.syntax_doctype
+        .Plain => pal.syntax_plain
+    }
+}
+
+pub fn html_token_color_for_test(kind: HtmlTokenKind, pal: Palette) -> ui.Color {
+    html_token_color(kind, pal)
+}
+
+priv fn draw_html_preview(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    pal: Palette,
+    prefix: str,
+    card: ArtifactCardModel,
+    done: CompletedArtifact,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let title = match done.title() {
+        .Some(found) => found
+        .None => "Untitled HTML".clone()
+    }
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        radius: 6.0
+        pad: ui.Insets.all(6.0)
+    })
+    v.col(chart_preview_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, style: root_st }) { mut v =>
+        let status_st = heading_style(mut v, pal.text, 11.5)
+        label_text(mut v, html_status_key(prefix.clone()), "HTML source · inert highlighted text (not rendered or executed)", status_st)
+        let note_st = text_style(mut v, pal.muted, false, 11.0)
+        label_text(mut v, html_handoff_note_key(prefix.clone()), HTML_HANDOFF_NOTE.clone(), note_st)
+        let _ = title
+        let source_st = v.style(ui.Style {
+            bg: .Some(pal.bg)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: 6.0
+            pad: ui.Insets.all(6.0)
+        })
+        let tokens = match html_tokens_for(s, prefix.clone()) {
+            .Some(found) => found
+            .None => highlight_html(card.content.clone())
+        }
+        v.col(html_source_key(prefix.clone()), ui.Box { w: .Fill, h: .Hug, gap: 2.0, min_w: 0.0, style: source_st }) { mut v =>
+            let max_tokens: u64 = 400u64
+            let limit = std.num.min<u64>(tokens.len(), max_tokens)
+            let i: u64 = 0u64
+            while i < limit {
+                let token = tokens[i].clone()
+                let token_st = v.style(ui.Style { color: .Some(html_token_color(token.kind, pal)), font: ui.Font.sized(11.5, ui.FACE_MONO) })
+                v.text_box("${prefix}-html-token-${i}", token.text.clone(), .Fill, .Hug, token_st)
+                i += 1u64
+            }
+            if tokens.len() > max_tokens {
+                let rest_st = text_style(mut v, pal.muted, false, 11.0)
+                v.text_box("${prefix}-html-more", "Remaining source omitted from highlight; use Copy source or Source for the exact full text.", .Fill, .Hug, rest_st)
+            }
+        }
+    }
+}

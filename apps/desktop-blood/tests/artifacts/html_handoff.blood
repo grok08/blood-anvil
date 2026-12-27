@@ -1,0 +1,412 @@
+namespace anvil.tests.artifacts.html
+
+// 08.05 acceptance: inert highlighted HTML source, explicit export/copy/source
+// fallback, no browser/embedded action, completion gates and deterministic scene.
+
+const INLINE_SCRIPT_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+  <title>Release Checklist</title>
+  <script>window.__anvil_html_executed = true;</script>
+</head>
+<body>
+  <h1>Release Checklist</h1>
+  <p>Inline script fixture stays inert.</p>
+  <script>document.body.setAttribute("data-ran", "yes");</script>
+</body>
+</html>"###
+
+const MALFORMED_HEAD_HTML: str = r###"<!doctype html>
+<html>
+<head>
+  <title>Unclosed Head Demo
+  <meta name="viewport" content="width=device-width">
+<body>
+  <h1>Unclosed head still stays inert</h1>
+  <style>body { background: #fee; }</style>
+</body>
+</html>"###
+
+const EXTERNAL_REFERENCE_HTML: str = r###"<!doctype html>
+<html>
+<head>
+  <title>External Assets</title>
+  <link rel="stylesheet" href="https://example.invalid/tracker.css">
+  <script src="https://example.invalid/tracker.js"></script>
+</head>
+<body>
+  <h1>External assets</h1>
+  <img src="https://example.invalid/pixel.png" alt="tracking pixel">
+  <a href="https://example.invalid/docs">External docs</a>
+</body>
+</html>"###
+
+const INCOMPLETE_HTML: str = r###"<section class="draft"><h1>Partial HTML draft</h1>"###
+
+priv fn html_frame(thread: str, dark: bool, width: f32) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "fixture".clone(), generation: 1u64, thread_id: .Some(thread.clone()) }
+        now_seconds: 0.0
+        width: width
+        height: 720.0
+        dark: dark
+    }
+}
+
+priv fn html_render(state: anvil.artifacts.State, thread: str, dark: bool, width: f32) -> ui.Scene<anvil.contracts.Intent> {
+    let fc = html_frame(thread, dark, width)
+    let w = ui.Scene.open<anvil.contracts.Intent>(1024u64, width, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, |s: anvil.artifacts.State, mut v: ui.View<anvil.contracts.Intent>| {
+        anvil.artifacts.view(s, fc.clone(), mut v)
+    })
+    w
+}
+
+priv fn html_activate(state: anvil.artifacts.State, control: str, thread: str) -> (anvil.artifacts.State, Vec<anvil.contracts.Effect>) {
+    let s = state.clone()
+    let fc = html_frame(thread, false, 1024.0)
+    let intent = anvil.contracts.Intent.Activate { owner: .Artifacts, control: control.clone(), value: "".clone() }
+    let effects = anvil.artifacts.update(mut s, intent, fc)
+    (s, effects)
+}
+
+priv fn html_path(thread: str, turn: str, artifact_id: str, rest: [str]) -> ui.Id {
+    let id = ui.key("artifacts").child("artifacts-list").child(anvil.artifacts.card_key(thread.clone(), turn.clone(), artifact_id.clone()))
+    let prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), artifact_id.clone())
+    let first = rest[0].clone()
+    if rest.len() == 1u64 && (first == anvil.artifacts.title_key(thread.clone(), turn.clone(), artifact_id.clone()) || first == anvil.artifacts.status_key(thread.clone(), turn.clone(), artifact_id.clone())) {
+        id = id.child("${prefix}-header")
+    }
+    for seg in rest { id = id.child(seg.clone()) }
+    id
+}
+
+priv fn html_card(id: str, item_id: str, mime: Option<str>, title: Option<str>, content: str, completion: anvil.artifacts.ArtifactCompletion) -> anvil.artifacts.ArtifactCardModel {
+    anvil.artifacts.ArtifactCardModel {
+        id: id.clone()
+        item_id: item_id.clone()
+        artifact_id: .Some(id.clone())
+        mime_type: mime.clone()
+        title: title.clone()
+        content: content.clone()
+        completion: completion
+    }
+}
+
+priv fn html_fixture_state() -> anvil.artifacts.State {
+    let cards: Vec<anvil.artifacts.ArtifactCardModel> = []
+    cards.push(html_card("art-inline".clone(), "item-art-inline".clone(), .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Release Checklist".clone()), INLINE_SCRIPT_HTML.clone(), .Complete))
+    cards.push(html_card("art-malformed".clone(), "item-art-malformed".clone(), .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Unclosed Head Demo".clone()), MALFORMED_HEAD_HTML.clone(), .Complete))
+    cards.push(html_card("art-external".clone(), "item-art-external".clone(), .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone()), .Some("External Assets".clone()), EXTERNAL_REFERENCE_HTML.clone(), .Complete))
+    let s = anvil.artifacts.initial()
+    anvil.artifacts.load_cards(mut s, "thread-html-complete".clone(), "turn-html-complete".clone(), cards)
+    s
+}
+
+priv fn html_join_tokens(tokens: Vec<anvil.artifacts.HtmlToken>) -> str {
+    let out = ""
+    for token in tokens { out.push(token.text.clone()) }
+    out
+}
+
+test "completed html artifacts render inert highlighted source without execution or network" {
+    let s = html_fixture_state()
+    assert anvil.artifacts.preview_invocation_count(s.clone()) == 3u64
+    let log = anvil.artifacts.take_preview_invocations(mut s)
+    assert log.len() == 3u64
+    for entry in log {
+        assert entry.kind == .Html
+        assert entry.artifact_id == "art-inline" || entry.artifact_id == "art-malformed" || entry.artifact_id == "art-external"
+    }
+    let thread = "thread-html-complete".clone()
+    let turn = "turn-html-complete".clone()
+    let w = html_render(s.clone(), thread.clone(), false, 1024.0)
+    for item in [
+        ("art-inline", "Release Checklist", INLINE_SCRIPT_HTML),
+        ("art-malformed", "Unclosed Head Demo", MALFORMED_HEAD_HTML),
+        ("art-external", "External Assets", EXTERNAL_REFERENCE_HTML),
+    ] {
+        let id = item.0.clone()
+        let prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), id.clone())
+        assert w.a11y.speak(html_path(thread.clone(), turn.clone(), id.clone(), [anvil.artifacts.title_key(thread.clone(), turn.clone(), id.clone())])).contains(item.1.clone())
+        assert w.a11y.speak(html_path(thread.clone(), turn.clone(), id.clone(), [anvil.artifacts.metadata_key(thread.clone(), turn.clone(), id.clone())])).contains("HTML")
+        assert w.a11y.speak(html_path(thread.clone(), turn.clone(), id.clone(), [anvil.artifacts.status_key(thread.clone(), turn.clone(), id.clone())])).contains("Complete")
+        let preview_rest = [anvil.artifacts.preview_key(thread.clone(), turn.clone(), id.clone())]
+        assert w.a11y.speak(html_path(thread.clone(), turn.clone(), id.clone(), preview_rest.clone())) != ""
+        let preview_repeat = anvil.artifacts.preview_key(thread.clone(), turn.clone(), id.clone())
+        assert w.a11y.speak(html_path(thread.clone(), turn.clone(), id.clone(), [preview_repeat.clone(), anvil.artifacts.html_status_key(prefix.clone())])).contains("inert highlighted text")
+        assert w.a11y.speak(html_path(thread.clone(), turn.clone(), id.clone(), [preview_repeat.clone(), anvil.artifacts.html_handoff_note_key(prefix.clone())])).contains("Open in Browser is unavailable")
+        assert w.a11y.speak(html_path(thread.clone(), turn.clone(), id.clone(), [preview_repeat.clone(), anvil.artifacts.html_handoff_note_key(prefix.clone())])).contains("Export .html")
+        // Token stream reconstructs exact raw source; highlighting never mutates stored content.
+        let tokens = anvil.artifacts.html_tokens_for(s.clone(), prefix.clone())
+        assert tokens is .Some(_)
+        let token_list: Vec<anvil.artifacts.HtmlToken> = match tokens { .Some(found) => found, .None => [] }
+        assert html_join_tokens(token_list.clone()) == item.2
+        assert token_list.len() > 1u64
+        // No enabled dead/browser action or embedded content control exists.
+        for control in s.controls {
+            let key_lower = std.text.lower(control.key.clone())
+            assert !key_lower.contains("open-browser") && !key_lower.contains("open_in_browser")
+        }
+        // Exact copy preserves raw bytes.
+        let (_, copy_effects) = html_activate(s.clone(), anvil.artifacts.copy_key(thread.clone(), turn.clone(), id.clone()), thread.clone())
+        match copy_effects[0] { .Copy(text) => assert text == item.2, _ => assert false }
+        // Preview region contains only text/status nodes: the status and note are text leaves.
+        let status_id = html_path(thread.clone(), turn.clone(), id.clone(), [preview_repeat.clone(), anvil.artifacts.html_status_key(prefix.clone())])
+        let status_speech = w.a11y.speak(status_id)
+        assert !status_speech.contains("button") && !status_speech.contains("image")
+        let _ = prefix
+    }
+    let text = std.text.lower(w.a11y.speak(html_path(thread.clone(), turn.clone(), "art-inline".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-inline".clone())])))
+    assert !text.contains("iframe") && !text.contains("webview")
+
+    // Export writes exact raw bytes.
+    let inline_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-inline".clone())
+    let (exp_state, _) = html_activate(s.clone(), anvil.artifacts.export_button_key(inline_prefix.clone(), .HtmlSource), thread.clone())
+    let dialogs = anvil.artifacts.take_export_dialogs(mut exp_state)
+    assert dialogs.len() == 1u64
+    assert dialogs[0].dialog_title == "Export HTML source" && dialogs[0].suggested_name == "release-checklist.html"
+    assert dialogs[0].content == INLINE_SCRIPT_HTML
+    let _ = anvil.artifacts.resolve_export_dialog(mut exp_state, dialogs[0].id, .Some(r###"C:\anvil-test-exports\checklist.html"###.clone()))
+    let writes = anvil.artifacts.take_export_writes(mut exp_state)
+    assert writes.len() == 1u64 && writes[0].content == INLINE_SCRIPT_HTML && writes[0].overwrite == false
+    anvil.artifacts.complete_export_write(mut exp_state, writes[0].clone(), .Written(INLINE_SCRIPT_HTML.len()))
+    let w_exp = html_render(exp_state.clone(), thread.clone(), false, 1024.0)
+    let status_export_id = html_path(thread.clone(), turn.clone(), "art-inline".clone(), [anvil.artifacts.export_status_key(inline_prefix.clone(), .HtmlSource)])
+    assert w_exp.a11y.speak(status_export_id).contains("Exported checklist.html")
+}
+
+test "highlighted html source uses theme syntax colors without changing raw copy" {
+    let tokens = anvil.artifacts.highlight_html(INLINE_SCRIPT_HTML.clone())
+    assert tokens.len() > 5u64
+    let kinds: Vec<anvil.artifacts.HtmlTokenKind> = []
+    for token in tokens {
+        if !kinds.contains(token.kind) { kinds.push(token.kind) }
+    }
+    assert kinds.contains(.Tag) && kinds.contains(.Attribute) && kinds.contains(.String) && kinds.contains(.Doctype)
+    let light = anvil.artifacts.palette_for(false)
+    let dark = anvil.artifacts.palette_for(true)
+    assert light.syntax_tag != dark.syntax_tag
+    assert light.syntax_string != dark.syntax_string
+    assert light.syntax_attr != dark.syntax_attr
+    assert light.bg != dark.bg && light.text != dark.text
+    assert anvil.artifacts.html_token_color_for_test(.Tag, light) != anvil.artifacts.html_token_color_for_test(.Tag, dark)
+    let s = html_fixture_state()
+    let thread = "thread-html-complete".clone()
+    let turn = "turn-html-complete".clone()
+    let w_light = html_render(s.clone(), thread.clone(), false, 1024.0)
+    let w_dark = html_render(s.clone(), thread.clone(), true, 1024.0)
+    let prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-inline".clone())
+    let status_path = [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-inline".clone()), anvil.artifacts.html_status_key(prefix.clone())]
+    assert w_light.a11y.speak(html_path(thread.clone(), turn.clone(), "art-inline".clone(), status_path.clone())).contains("inert highlighted")
+    assert w_dark.a11y.speak(html_path(thread.clone(), turn.clone(), "art-inline".clone(), status_path)).contains("inert highlighted")
+    let (_, effects) = html_activate(s.clone(), anvil.artifacts.copy_key(thread.clone(), turn.clone(), "art-inline".clone()), thread.clone())
+    match effects[0] { .Copy(text) => assert text == INLINE_SCRIPT_HTML, _ => assert false }
+    let stored = s.cards[0].content.clone()
+    assert stored == INLINE_SCRIPT_HTML
+}
+
+test "csp srcdoc injection matches the web isolation policy" {
+    let doc = anvil.artifacts.build_artifact_srcdoc(r###"<!DOCTYPE html><html lang="en"><head><title>Chart</title><script>run()</script></head><body></body></html>"###.clone(), "text/html".clone())
+    assert doc.starts_with(r###"<!DOCTYPE html><html lang="en"><head><meta http-equiv="Content-Security-Policy""###)
+    assert std.text.count(doc.clone(), "<html") == 1u64
+    assert std.text.count(std.text.lower(doc.clone()), "<!doctype") == 1u64
+    let csp_pos = std.text.find(doc.clone(), "Content-Security-Policy") catch { _ => 999999u64 }
+    let script_pos = std.text.find(doc.clone(), "<script>") catch { _ => 0u64 }
+    assert csp_pos < script_pos
+    let headless = anvil.artifacts.build_artifact_srcdoc("<html><body><p>x</p></body></html>".clone(), "text/html".clone())
+    assert headless.starts_with(r###"<html><head><meta http-equiv="Content-Security-Policy""###)
+    assert std.text.count(headless.clone(), "<html") == 1u64
+    let fragment = anvil.artifacts.build_artifact_srcdoc("<div id=app></div><script>1</script>".clone(), "text/html".clone())
+    assert fragment.starts_with(r###"<!doctype html><html><head><meta http-equiv="Content-Security-Policy""###)
+    let svg = anvil.artifacts.build_artifact_srcdoc(r###"<?xml version="1.0"?><svg viewBox="0 0 1 1"></svg>"###.clone(), "image/svg+xml".clone())
+    assert svg.contains("<body><svg") && !svg.contains("<?xml")
+    let early = anvil.artifacts.build_artifact_srcdoc("<!doctype html><script>early()</script><html><head></head></html>".clone(), "text/html".clone())
+    let early_csp = std.text.find(early.clone(), "Content-Security-Policy") catch { _ => 999999u64 }
+    let early_script = std.text.find(early.clone(), "<script>") catch { _ => 0u64 }
+    assert early_csp < early_script
+    assert !anvil.artifacts.ARTIFACT_CSP.contains("navigate-to")
+    assert anvil.artifacts.ARTIFACT_CSP.contains("connect-src 'none'")
+}
+
+test "incomplete unknown missing and live html artifacts stay inert until complete" {
+    let thread = "thread-html-gates".clone()
+    let turn = "turn-html-gates-complete".clone()
+    let cards: Vec<anvil.artifacts.ArtifactCardModel> = []
+    cards.push(html_card("art-valid".clone(), "item-gate-valid".clone(), .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Completed HTML".clone()), INLINE_SCRIPT_HTML.clone(), .Complete))
+    let unknown_content = "<script>window.__anvil_unknown = true;</script><div>widget</div>".clone()
+    let missing_content = "<script>window.__anvil_missing = true;</script><p>unlabeled</p>".clone()
+    let unknown = html_card("art-unknown".clone(), "item-gate-unknown".clone(), .Some("application/x-anvil-widget".clone()), .Some("Unknown Widget".clone()), unknown_content.clone(), .Complete)
+    cards.push(unknown)
+    let missing = anvil.artifacts.ArtifactCardModel {
+        id: "item-gate-missing".clone()
+        item_id: "item-gate-missing".clone()
+        artifact_id: .None
+        mime_type: .None
+        title: .None
+        content: missing_content.clone()
+        completion: .Complete
+    }
+    cards.push(missing)
+    cards.push(html_card("art-empty".clone(), "item-gate-empty".clone(), .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Empty HTML".clone()), "".clone(), .Complete))
+    cards.push(html_card("art-incomplete".clone(), "item-gate-incomplete".clone(), .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Interrupted HTML".clone()), INCOMPLETE_HTML.clone(), .Incomplete))
+    let s = anvil.artifacts.initial()
+    anvil.artifacts.load_cards(mut s, thread.clone(), turn.clone(), cards)
+    assert anvil.artifacts.preview_invocation_count(s.clone()) == 1u64
+    let log = anvil.artifacts.take_preview_invocations(mut s)
+    assert log.len() == 1u64 && log[0].artifact_id == "art-valid" && log[0].kind == .Html
+    let w = html_render(s.clone(), thread.clone(), false, 1024.0)
+    let valid_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-valid".clone())
+    let valid_tokens = match anvil.artifacts.html_tokens_for(s.clone(), valid_prefix.clone()) { .Some(found) => found, .None => [] }
+    let token_limit = std.num.min<u64>(valid_tokens.len(), 5u64)
+    let found_doctype_token = false
+    let ti: u64 = 0u64
+    while ti < token_limit {
+        let tpath = html_path(thread.clone(), turn.clone(), "art-valid".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-valid".clone()), anvil.artifacts.html_source_key(valid_prefix.clone()), "${valid_prefix}-html-token-${ti}".clone()])
+        if std.text.lower(w.a11y.speak(tpath.clone())).contains("doctype") { found_doctype_token = true }
+        ti += 1u64
+    }
+    assert found_doctype_token
+    for item in [("art-unknown", "Preview unavailable for this unknown artifact type"), ("item-gate-missing", "Preview unavailable: missing MIME type"), ("art-empty", "Artifact is empty")] {
+        let prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), item.0.clone())
+        let fk = anvil.artifacts.fallback_key(thread.clone(), turn.clone(), item.0.clone())
+        let fallback = html_path(thread.clone(), turn.clone(), item.0.clone(), ["${fk}-box", fk.clone()])
+        assert w.a11y.speak(fallback).contains(item.1.clone())
+        let preview = html_path(thread.clone(), turn.clone(), item.0.clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), item.0.clone())])
+        assert w.a11y.speak(preview) == ""
+        let status = html_path(thread.clone(), turn.clone(), item.0.clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), item.0.clone()), anvil.artifacts.html_status_key(prefix.clone())])
+        assert w.a11y.speak(status) == ""
+    }
+    let incomplete_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-incomplete".clone())
+    assert w.a11y.speak(html_path(thread.clone(), turn.clone(), "art-incomplete".clone(), [anvil.artifacts.status_key(thread.clone(), turn.clone(), "art-incomplete".clone())])).contains("Incomplete")
+    let pk = anvil.artifacts.placeholder_key(thread.clone(), turn.clone(), "art-incomplete".clone())
+    let ph = html_path(thread.clone(), turn.clone(), "art-incomplete".clone(), ["${pk}-box", pk.clone()])
+    assert w.a11y.speak(ph).contains("Artifact incomplete")
+    let exp_btn_id = html_path(thread.clone(), turn.clone(), "art-incomplete".clone(), ["${incomplete_prefix}-controls", anvil.artifacts.export_button_key(incomplete_prefix.clone(), .HtmlSource)])
+    assert w.a11y.speak(exp_btn_id) == ""
+
+    // Live streaming HTML stays inert; abort leaves it incomplete.
+    let live_thread = "thread-html-live".clone()
+    let live_turn = "turn-html-live".clone()
+    let live = anvil.artifacts.initial()
+    let partial = "<!doctype html><html><head><script>window.__anvil_live = true;".clone()
+    anvil.artifacts.apply_turn_event(mut live, anvil.contracts.TurnEvent.ArtifactDelta {
+        thread_id: live_thread.clone(),
+        turn_id: live_turn.clone(),
+        item_id: "item-live".clone(),
+        artifact_id: "art-live".clone(),
+        mime_type: anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone(),
+        title: "Streaming HTML".clone(),
+        delta: partial.clone(),
+    })
+    assert live.cards.len() == 1u64 && live.cards[0].completion == .Streaming
+    assert anvil.artifacts.preview_invocation_count(live.clone()) == 0u64
+    let w_live = html_render(live.clone(), live_thread.clone(), false, 1024.0)
+    let live_prefix = anvil.artifacts.card_prefix(live_thread.clone(), live_turn.clone(), "art-live".clone())
+    assert w_live.a11y.speak(html_path(live_thread.clone(), live_turn.clone(), "art-live".clone(), [anvil.artifacts.status_key(live_thread.clone(), live_turn.clone(), "art-live".clone())])).contains("Streaming")
+    assert w_live.a11y.speak(html_path(live_thread.clone(), live_turn.clone(), "art-live".clone(), [anvil.artifacts.preview_key(live_thread.clone(), live_turn.clone(), "art-live".clone()), anvil.artifacts.html_source_key(live_prefix.clone())])).is_empty()
+    anvil.artifacts.apply_turn_event(mut live, anvil.contracts.TurnEvent.TurnCompleted {
+        thread_id: live_thread.clone(),
+        turn_id: live_turn.clone(),
+        status: .Failed,
+        usage: .None,
+        error: .None,
+    })
+    assert live.cards[0].completion == .Incomplete
+    assert anvil.artifacts.preview_invocation_count(live.clone()) == 0u64
+
+    // Completing the live item and turn exposes the same inert handoff surface.
+    let live2_thread = "thread-html-live-complete".clone()
+    let live2_turn = "turn-html-live-complete".clone()
+    let live2 = anvil.artifacts.initial()
+    anvil.artifacts.apply_turn_event(mut live2, anvil.contracts.TurnEvent.ArtifactDelta {
+        thread_id: live2_thread.clone(),
+        turn_id: live2_turn.clone(),
+        item_id: "item-live-2".clone(),
+        artifact_id: "art-live-2".clone(),
+        mime_type: anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone(),
+        title: "Completed Live HTML".clone(),
+        delta: INLINE_SCRIPT_HTML.clone(),
+    })
+    anvil.artifacts.apply_turn_event(mut live2, anvil.contracts.TurnEvent.ItemCompleted { thread_id: live2_thread.clone(), turn_id: live2_turn.clone(), item_id: "item-live-2".clone() })
+    anvil.artifacts.apply_turn_event(mut live2, anvil.contracts.TurnEvent.TurnCompleted { thread_id: live2_thread.clone(), turn_id: live2_turn.clone(), status: .Completed, usage: .None, error: .None })
+    assert live2.cards[0].completion == .Complete
+    assert anvil.artifacts.preview_invocation_count(live2.clone()) == 1u64
+    let w_live2 = html_render(live2.clone(), live2_thread.clone(), false, 1024.0)
+    let prefix2 = anvil.artifacts.card_prefix(live2_thread.clone(), live2_turn.clone(), "art-live-2".clone())
+    assert w_live2.a11y.speak(html_path(live2_thread.clone(), live2_turn.clone(), "art-live-2".clone(), [anvil.artifacts.preview_key(live2_thread.clone(), live2_turn.clone(), "art-live-2".clone()), anvil.artifacts.html_status_key(prefix2.clone())])).contains("inert highlighted text")
+}
+
+test "offline fallback exposes source copy and export without browser or network" {
+    let s = html_fixture_state()
+    let thread = "thread-html-complete".clone()
+    let turn = "turn-html-complete".clone()
+    let w = html_render(s.clone(), thread.clone(), false, 1024.0)
+    let prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-inline".clone())
+    assert w.a11y.speak(html_path(thread.clone(), turn.clone(), "art-inline".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-inline".clone()), anvil.artifacts.html_handoff_note_key(prefix.clone())])).contains("Open in Browser is unavailable")
+    // Source and expand toggles work without any network state.
+    let (mut_source, _) = html_activate(s.clone(), anvil.artifacts.source_toggle_key(thread.clone(), turn.clone(), "art-inline".clone()), thread.clone())
+    let w_source = html_render(mut_source.clone(), thread.clone(), false, 1024.0)
+    let isk = anvil.artifacts.source_key(thread.clone(), turn.clone(), "art-inline".clone())
+    let source_id = html_path(thread.clone(), turn.clone(), "art-inline".clone(), ["${isk}-box", isk.clone()])
+    assert w_source.a11y.speak(source_id).contains("doctype html")
+    let preview_id = html_path(thread.clone(), turn.clone(), "art-inline".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-inline".clone())])
+    assert w_source.a11y.speak(preview_id) == ""
+    let (mut_expanded, _) = html_activate(s.clone(), anvil.artifacts.expand_key(thread.clone(), turn.clone(), "art-inline".clone()), thread.clone())
+    let w_expanded = html_render(mut_expanded.clone(), thread.clone(), false, 1024.0)
+    let iek = anvil.artifacts.expanded_source_key(thread.clone(), turn.clone(), "art-inline".clone())
+    let expanded_id = html_path(thread.clone(), turn.clone(), "art-inline".clone(), ["${iek}-box", iek.clone()])
+    assert w_expanded.a11y.speak(expanded_id).contains("doctype html")
+    // Exact copy and export work offline.
+    let (_, copy_effects) = html_activate(s.clone(), anvil.artifacts.copy_key(thread.clone(), turn.clone(), "art-inline".clone()), thread.clone())
+    match copy_effects[0] { .Copy(text) => assert text == INLINE_SCRIPT_HTML, _ => assert false }
+    let (export_state, _) = html_activate(s.clone(), anvil.artifacts.export_button_key(prefix.clone(), .HtmlSource), thread.clone())
+    let dialogs = anvil.artifacts.take_export_dialogs(mut export_state)
+    let _ = anvil.artifacts.resolve_export_dialog(mut export_state, dialogs[0].id, .Some(r###"C:\anvil-test-exports\offline-checklist.html"###.clone()))
+    let writes = anvil.artifacts.take_export_writes(mut export_state)
+    assert writes.len() == 1u64 && writes[0].content == INLINE_SCRIPT_HTML
+    anvil.artifacts.complete_export_write(mut export_state, writes[0].clone(), .Written(INLINE_SCRIPT_HTML.len()))
+    let status = anvil.artifacts.export_status_for(export_state.clone(), prefix.clone(), .HtmlSource)
+    match status { .Some(value) => assert anvil.artifacts.export_status_text(value).contains("offline-checklist.html"), .None => assert false }
+}
+
+test "html scene is deterministic and covers handoff cases" {
+    let s = anvil.artifacts.scene_html()
+    assert s.thread_id == "thread-html" && s.turn_id == "turn-html-complete"
+    assert s.cards.len() == 4u64
+    assert anvil.artifacts.preview_invocation_count(s.clone()) == 3u64
+    let thread = "thread-html".clone()
+    let turn = "turn-html-complete".clone()
+    let w1 = html_render(anvil.artifacts.scene_html(), thread.clone(), false, 1024.0)
+    let w2 = html_render(anvil.artifacts.scene_html(), thread.clone(), false, 1024.0)
+    assert w1.a11y_count() == w2.a11y_count()
+    for item in [
+        ("art-html-inline", "Release Checklist", "window.__anvil_html_executed = true;"),
+        ("art-html-malformed", "Unclosed Head Demo", "<title>Unclosed Head Demo"),
+        ("art-html-external", "External Assets", "https://example.invalid/tracker.js"),
+    ] {
+        let prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), item.0.clone())
+        assert w1.a11y.speak(html_path(thread.clone(), turn.clone(), item.0.clone(), [anvil.artifacts.title_key(thread.clone(), turn.clone(), item.0.clone())])).contains(item.1.clone())
+        assert w1.a11y.speak(html_path(thread.clone(), turn.clone(), item.0.clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), item.0.clone()), anvil.artifacts.html_status_key(prefix.clone())])).contains("inert highlighted text")
+        let tokens = anvil.artifacts.html_tokens_for(s.clone(), prefix.clone())
+        match tokens {
+            .Some(found) => assert html_join_tokens(found).contains(item.2.clone()),
+            .None => assert false
+        }
+        let exp_id = html_path(thread.clone(), turn.clone(), item.0.clone(), ["${prefix}-controls", anvil.artifacts.export_button_key(prefix.clone(), .HtmlSource)])
+        assert w1.a11y.speak(exp_id).contains("Export .html")
+    }
+    let incomplete_prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-html-incomplete".clone())
+    assert w1.a11y.speak(html_path(thread.clone(), turn.clone(), "art-html-incomplete".clone(), [anvil.artifacts.status_key(thread.clone(), turn.clone(), "art-html-incomplete".clone())])).contains("Incomplete")
+    assert w1.a11y.speak(html_path(thread.clone(), turn.clone(), "art-html-incomplete".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-html-incomplete".clone()), anvil.artifacts.html_source_key(incomplete_prefix.clone())])).is_empty()
+    for control in s.controls {
+        let key_lower = std.text.lower(control.key.clone())
+        assert !key_lower.contains("open-browser") && !key_lower.contains("open_in_browser")
+    }
+    let dark = html_render(anvil.artifacts.scene_html(), thread.clone(), true, 1024.0)
+    assert dark.a11y_count() > 0u64
+    let compact = html_render(anvil.artifacts.scene_html(), thread.clone(), false, 720.0)
+    assert compact.a11y_count() > 0u64
+    assert anvil.artifacts.scene_state("html") is .Some(_)
+}

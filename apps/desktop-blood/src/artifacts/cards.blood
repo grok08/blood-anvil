@@ -1,0 +1,500 @@
+namespace anvil.artifacts
+
+// 08.02 completed artifact assembly: live and saved models, completion gate,
+// MIME dispatch, card keys and child renderer seams (08.03-08.05).
+
+pub const CHART_ARTIFACT_MIME_TYPE: str = "application/vnd.anvil.chart+json"
+pub const SVG_ARTIFACT_MIME_TYPE: str = "image/svg+xml"
+pub const HTML_ARTIFACT_MIME_TYPE: str = "text/html"
+
+pub const HTML_HANDOFF_NOTE: str = "Open in Browser is unavailable: the web client has no route to open this saved artifact in its sandboxed preview, and desktop never renders, executes, or launches model HTML. Select or copy the inert highlighted source below, or use Export .html to save the exact file."
+
+@derive(Copy, Eq)
+pub enum ArtifactPreviewKind {
+    Chart
+    Svg
+    Html
+}
+
+pub fn ArtifactPreviewKind.label(kind: ArtifactPreviewKind) -> str {
+    match kind {
+        .Chart => "Chart".clone()
+        .Svg => "SVG".clone()
+        .Html => "HTML".clone()
+    }
+}
+
+pub fn ArtifactPreviewKind.mime_type(kind: ArtifactPreviewKind) -> str {
+    match kind {
+        .Chart => CHART_ARTIFACT_MIME_TYPE.clone()
+        .Svg => SVG_ARTIFACT_MIME_TYPE.clone()
+        .Html => HTML_ARTIFACT_MIME_TYPE.clone()
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ArtifactCompletion {
+    Complete
+    Streaming
+    Incomplete
+}
+
+pub fn ArtifactCompletion.word(completion: ArtifactCompletion) -> str {
+    match completion {
+        .Complete => "Complete".clone()
+        .Streaming => "Streaming".clone()
+        .Incomplete => "Incomplete".clone()
+    }
+}
+
+pub struct ArtifactCardModel {
+    pub id: str
+    pub item_id: str
+    pub artifact_id: Option<str> = .None
+    pub mime_type: Option<str> = .None
+    pub title: Option<str> = .None
+    pub content: str
+    pub completion: ArtifactCompletion = .Incomplete
+}
+
+/// Completed, non-empty, recognized artifact data for child renderers.
+/// Private fields and the sole constructor (ArtifactCardModel.completed) enforce
+/// the completion gate.
+pub struct CompletedArtifact {
+    priv id: str
+    priv kind: ArtifactPreviewKind
+    priv mime_type: str
+    priv title: Option<str>
+    priv content: str
+}
+
+pub fn CompletedArtifact.id(a: CompletedArtifact) -> str {
+    a.id.clone()
+}
+
+pub fn CompletedArtifact.kind(a: CompletedArtifact) -> ArtifactPreviewKind {
+    a.kind
+}
+
+pub fn CompletedArtifact.mime_type(a: CompletedArtifact) -> str {
+    a.mime_type.clone()
+}
+
+pub fn CompletedArtifact.title(a: CompletedArtifact) -> Option<str> {
+    a.title.clone()
+}
+
+pub fn CompletedArtifact.content(a: CompletedArtifact) -> str {
+    a.content.clone()
+}
+
+pub struct PreviewInvocation {
+    pub key: str
+    pub artifact_id: str
+    pub kind: ArtifactPreviewKind
+}
+
+pub fn preview_kind_for_mime(mime: str) -> Option<ArtifactPreviewKind> {
+    let base = ""
+    for c in mime.chars() {
+        if c == ';' { break }
+        std.text.push_scalar(mut base, c)
+    }
+    let trimmed = base.trim()
+    let lower = ""
+    for c in trimmed.chars() {
+        if c >= 'A' && c <= 'Z' {
+            std.text.push_scalar(mut lower, c + 32u32)
+        } else {
+            std.text.push_scalar(mut lower, c)
+        }
+    }
+    if lower == CHART_ARTIFACT_MIME_TYPE { return .Some(.Chart) }
+    if lower == SVG_ARTIFACT_MIME_TYPE { return .Some(.Svg) }
+    if lower == HTML_ARTIFACT_MIME_TYPE { return .Some(.Html) }
+    .None
+}
+
+pub fn clean_artifact_metadata(value: Option<str>) -> Option<str> {
+    if value is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { return .None }
+        return .Some(trimmed.clone())
+    }
+    .None
+}
+
+pub fn ArtifactCardModel.completed(model: ArtifactCardModel) -> Option<CompletedArtifact> {
+    if model.completion != .Complete || model.content.is_empty() { return .None }
+    let mime_raw = match model.mime_type.clone() {
+        .Some(found) => found.clone()
+        .None => return .None
+    }
+    let mime = mime_raw.trim()
+    if mime.is_empty() { return .None }
+    let kind_opt = preview_kind_for_mime(mime)
+    if kind_opt is .None { return .None }
+    let kind = match kind_opt {
+        .Some(found) => found
+        .None => return .None
+    }
+    .Some(CompletedArtifact {
+        id: model.id.clone()
+        kind: kind
+        mime_type: mime.clone()
+        title: model.title.clone()
+        content: model.content.clone()
+    })
+}
+
+pub struct LiveArtifact {
+    pub id: str
+    pub item_id: str
+    pub mime_type: str
+    pub title: str
+    pub content: str
+    pub complete: bool = false
+}
+
+pub struct LiveArtifactTurn {
+    pub thread_id: str
+    pub turn_id: str
+    pub status: anvil.contracts.TurnStatus = .Running
+    pub final_status_applied: bool = false
+    pub artifacts: Vec<LiveArtifact> = []
+}
+
+pub fn live_artifact_models(live: LiveArtifactTurn) -> Vec<ArtifactCardModel> {
+    let models: Vec<ArtifactCardModel> = []
+    let streaming_turn = live.status == anvil.contracts.TurnStatus.Running && !live.final_status_applied
+    for artifact in live.artifacts {
+        let artifact_id = clean_artifact_metadata(.Some(artifact.id.clone()))
+        let id = match artifact_id.clone() {
+            .Some(found) => found
+            .None => artifact.item_id.clone()
+        }
+        let completion: ArtifactCompletion = if artifact.complete {
+            .Complete
+        } else if streaming_turn {
+            .Streaming
+        } else {
+            .Incomplete
+        }
+        models.push(ArtifactCardModel {
+            id: id.clone()
+            item_id: artifact.item_id.clone()
+            artifact_id: artifact_id
+            mime_type: clean_artifact_metadata(.Some(artifact.mime_type.clone()))
+            title: clean_artifact_metadata(.Some(artifact.title.clone()))
+            content: artifact.content.clone()
+            completion: completion
+        })
+    }
+    models
+}
+
+pub fn saved_artifact_models(turn: anvil.contracts.TurnRecord) -> Vec<ArtifactCardModel> {
+    let artifact_items: Vec<anvil.contracts.TurnItemRecord> = []
+    for item in turn.items {
+        if item.kind == anvil.contracts.TurnItemKind.Artifact {
+            artifact_items.push(item.clone())
+        }
+    }
+    // Stable insertion sort by (seq, original item order).
+    let items = artifact_items
+    let i: u64 = 1u64
+    while i < items.len() {
+        let moved = items[i].clone()
+        let j: u64 = i
+        while j > 0u64 {
+            if items[j - 1u64].seq <= moved.seq { break }
+            let previous = items[j - 1u64].clone()
+            items[j] = previous
+            j -= 1u64
+        }
+        items[j] = moved
+        i += 1u64
+    }
+    let completion: ArtifactCompletion = if turn.status == anvil.contracts.TurnStatus.Completed { .Complete } else { .Incomplete }
+    let models: Vec<ArtifactCardModel> = []
+    for item in items.clone() {
+        let artifact_id = clean_artifact_metadata(item.content.artifact_id.clone())
+        let id = match artifact_id.clone() {
+            .Some(found) => found
+            .None => item.id.clone()
+        }
+        models.push(ArtifactCardModel {
+            id: id.clone()
+            item_id: item.id.clone()
+            artifact_id: artifact_id
+            mime_type: clean_artifact_metadata(item.content.mime_type.clone())
+            title: clean_artifact_metadata(item.content.title.clone())
+            content: item.content.text.clone()
+            completion: completion
+        })
+    }
+    models
+}
+
+pub fn card_metadata(model: ArtifactCardModel) -> str {
+    let parts: Vec<str> = []
+    if model.mime_type is .Some(mime) {
+        let kind_opt = preview_kind_for_mime(mime)
+        if kind_opt is .Some(kind) {
+            let kind_label = ArtifactPreviewKind.label(kind)
+            parts.push("${kind_label} · ${mime}")
+        } else {
+            parts.push("Unknown type · ${mime}")
+        }
+    } else {
+        parts.push("Missing MIME type".clone())
+    }
+    if model.artifact_id is .None { parts.push("Missing artifact ID".clone()) }
+    if model.title is .None { parts.push("Missing title".clone()) }
+    let out = ""
+    for part in parts {
+        if !out.is_empty() { out.push(" · ") }
+        out.push(part)
+    }
+    out
+}
+
+pub fn card_display_title(model: ArtifactCardModel) -> str {
+    if model.title is .Some(title) { return title.clone() }
+    "Untitled artifact".clone()
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic keys (reference-compatible names)
+// ---------------------------------------------------------------------------
+
+priv fn fnv1a_hex(text: str) -> str {
+    let hash: u64 = 14695981039346656037u64
+    for i in 0..text.len() {
+        hash ^= text.byte(i).to_u64()
+        hash = hash.wrapping_mul(1099511628211u64)
+    }
+    let out = ""
+    let shift: u64 = 60u64
+    while shift >= 0u64 {
+        let nibble = ((hash >> shift) & 15u64).to_u8()
+        let c: u8 = if nibble < 10u8 { 48u8 + nibble } else { 97u8 + (nibble - 10u8) }
+        std.text.push_char(mut out, std.text.Char(c.to_u32()))
+        if shift < 4u64 { break }
+        shift -= 4u64
+    }
+    out
+}
+
+pub fn sanitize_artifact_key(value: str) -> str {
+    let safe = ""
+    for c in value.chars() {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            std.text.push_scalar(mut safe, c)
+        } else if !safe.ends_with("-") {
+            safe.push("-")
+        }
+    }
+    let trimmed = safe.trim()
+    let start: u64 = 0u64
+    while start < trimmed.len() && trimmed.byte(start) == '-' { start += 1u64 }
+    let end: u64 = trimmed.len()
+    while end > start && trimmed.byte(end - 1u64) == '-' { end -= 1u64 }
+    if end <= start { return "item".clone() }
+    trimmed[start..end].clone()
+}
+
+pub fn card_prefix(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    let thread = sanitize_artifact_key(thread_id)
+    let turn = sanitize_artifact_key(turn_id)
+    let artifact = sanitize_artifact_key(artifact_key)
+    let identity = thread_id.clone()
+    identity.push("\n")
+    identity.push(turn_id)
+    identity.push("\n")
+    identity.push(artifact_key)
+    let suffix = fnv1a_hex(identity)
+    "artifact-${thread}-${turn}-${artifact}-${suffix}"
+}
+
+pub fn list_key(thread_id: str, turn_id: str) -> str {
+    let thread = sanitize_artifact_key(thread_id)
+    let turn = sanitize_artifact_key(turn_id)
+    "timeline-artifacts-${thread}-${turn}"
+}
+
+pub fn card_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-card"
+}
+
+pub fn title_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-title"
+}
+
+pub fn metadata_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-metadata"
+}
+
+pub fn status_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-status"
+}
+
+pub fn placeholder_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-placeholder"
+}
+
+pub fn fallback_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-fallback"
+}
+
+pub fn preview_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-preview"
+}
+
+pub fn source_toggle_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-source-toggle"
+}
+
+pub fn source_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-source"
+}
+
+pub fn copy_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-copy"
+}
+
+pub fn expand_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-expand"
+}
+
+pub fn expanded_source_key(thread_id: str, turn_id: str, artifact_key: str) -> str {
+    "${card_prefix(thread_id, turn_id, artifact_key)}-expanded-source"
+}
+
+pub fn svg_image_key(prefix: str) -> str {
+    "${prefix}-svg-image"
+}
+
+pub fn svg_status_key(prefix: str) -> str {
+    "${prefix}-svg-status"
+}
+
+pub fn svg_error_key(prefix: str) -> str {
+    "${prefix}-svg-error"
+}
+
+pub fn svg_source_key(prefix: str) -> str {
+    "${prefix}-svg-source"
+}
+
+pub fn html_status_key(prefix: str) -> str {
+    "${prefix}-html-status"
+}
+
+pub fn html_handoff_note_key(prefix: str) -> str {
+    "${prefix}-html-note"
+}
+
+pub fn html_source_key(prefix: str) -> str {
+    "${prefix}-html-source"
+}
+
+// ---------------------------------------------------------------------------
+// Chart view keys
+// ---------------------------------------------------------------------------
+
+pub fn chart_type_label(chart_type: anvil.contracts.ChartType) -> str {
+    match chart_type {
+        .Bar => "Bar".clone()
+        .Line => "Line".clone()
+        .Area => "Area".clone()
+        .Pie => "Pie".clone()
+        .Table => "Table".clone()
+    }
+}
+
+pub fn chart_type_slug(chart_type: anvil.contracts.ChartType) -> str {
+    match chart_type {
+        .Bar => "bar".clone()
+        .Line => "line".clone()
+        .Area => "area".clone()
+        .Pie => "pie".clone()
+        .Table => "table".clone()
+    }
+}
+
+pub fn chart_preview_key(prefix: str) -> str {
+    "${prefix}-preview"
+}
+
+pub fn chart_title_key(prefix: str) -> str {
+    "${prefix}-chart-title"
+}
+
+pub fn chart_subtitle_key(prefix: str) -> str {
+    "${prefix}-chart-subtitle"
+}
+
+pub fn chart_type_button_key(prefix: str, chart_type: anvil.contracts.ChartType) -> str {
+    "${prefix}-chart-type-${chart_type_slug(chart_type)}"
+}
+
+pub fn chart_series_toggle_key(prefix: str, series_key: str) -> str {
+    "${prefix}-series-toggle-${series_key}"
+}
+
+pub fn chart_bar_chart_key(prefix: str, series_key: str) -> str {
+    "${prefix}-bar-${series_key}"
+}
+
+pub fn chart_line_chart_key(prefix: str) -> str {
+    "${prefix}-line"
+}
+
+pub fn chart_band_key(base: str, row_index: u64) -> str {
+    "${base}-band-${row_index}"
+}
+
+pub fn chart_categories_key(prefix: str) -> str {
+    "${prefix}-chart-categories"
+}
+
+pub fn chart_fallback_label_key(prefix: str) -> str {
+    "${prefix}-chart-fallback-label"
+}
+
+pub fn chart_error_key(prefix: str) -> str {
+    "${prefix}-chart-error"
+}
+
+pub fn chart_error_source_key(prefix: str) -> str {
+    "${prefix}-chart-error-source"
+}
+
+pub fn chart_table_key(prefix: str) -> str {
+    "${prefix}-table"
+}
+
+pub fn chart_table_header_key(prefix: str) -> str {
+    "${prefix}-table-header"
+}
+
+pub fn chart_table_column_key(prefix: str, column_key: str) -> str {
+    "${prefix}-table-col-${column_key}"
+}
+
+pub fn chart_table_sort_key(prefix: str, column_key: str) -> str {
+    "${prefix}-table-sort-${column_key}"
+}
+
+pub fn chart_table_row_key(prefix: str, row_index: u64) -> str {
+    "${prefix}-table-row-${row_index}"
+}
+
+pub fn chart_table_cell_key(prefix: str, row_index: u64, column_key: str) -> str {
+    "${prefix}-table-cell-${row_index}-${column_key}"
+}
+
+pub fn chart_table_status_key(prefix: str) -> str {
+    "${prefix}-table-status"
+}

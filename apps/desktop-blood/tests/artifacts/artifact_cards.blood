@@ -1,0 +1,397 @@
+namespace anvil.tests.artifacts.cards
+
+// 08.02 acceptance: live/saved artifact assembly, completion gate, inert
+// fallbacks, copy/source/expand controls and deterministic scene.
+
+priv fn cards_artifact_item(
+    id: str,
+    turn_id: str,
+    seq: u64,
+    artifact_id: Option<str>,
+    mime_type: Option<str>,
+    title: Option<str>,
+    content: str,
+) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone()
+        turn_id: turn_id.clone()
+        seq: seq
+        role: .Keep
+        kind: .Artifact
+        content: anvil.contracts.TurnItemContent {
+            text: content.clone()
+            summary_index: .None
+            artifact_id: artifact_id.clone()
+            mime_type: mime_type.clone()
+            title: title.clone()
+        }
+        created_at: "2026-12-18T10:00:04.000Z".clone()
+    }
+}
+
+priv fn cards_text_item(
+    id: str,
+    turn_id: str,
+    seq: u64,
+    kind: anvil.contracts.TurnItemKind,
+    text: str,
+) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone()
+        turn_id: turn_id.clone()
+        seq: seq
+        role: .Bubble
+        kind: kind
+        content: anvil.contracts.TurnItemContent {
+            text: text.clone()
+            summary_index: .None
+            artifact_id: .None
+            mime_type: .None
+            title: .None
+        }
+        created_at: "2026-12-18T10:00:04.000Z".clone()
+    }
+}
+
+priv fn cards_turn(
+    thread_id: str,
+    turn_id: str,
+    status: anvil.contracts.TurnStatus,
+    items: Vec<anvil.contracts.TurnItemRecord>,
+) -> anvil.contracts.TurnRecord {
+    anvil.contracts.TurnRecord {
+        id: turn_id.clone()
+        thread_id: thread_id.clone()
+        parent_turn_id: .None
+        client_message_id: "client-${turn_id}"
+        user_text: "Create an artifact request".clone()
+        status: status
+        route: .None
+        model_id: "opencode-go/deepseek-v4.1-flash".clone()
+        usage: .None
+        error: .None
+        created_at: "2026-12-18T10:00:00.000Z".clone()
+        completed_at: if status != .Running { .Some("2026-12-18T10:00:05.000Z".clone()) } else { .None }
+        items: items.clone()
+        sources: []
+        memory_citations: []
+        attachments: []
+    }
+}
+
+priv fn cards_frame(thread: str, dark: bool, width: f32) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "fixture".clone(), generation: 1u64, thread_id: .Some(thread.clone()) }
+        now_seconds: 0.0
+        width: width
+        height: 720.0
+        dark: dark
+    }
+}
+
+priv fn cards_path(thread: str, turn: str, artifact: str, rest: [str]) -> ui.Id {
+    let id = ui.key("artifacts").child("artifacts-list").child(anvil.artifacts.card_key(thread.clone(), turn.clone(), artifact.clone()))
+    let prefix = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), artifact.clone())
+    let first = rest[0].clone()
+    if rest.len() == 1u64 && (first == anvil.artifacts.title_key(thread.clone(), turn.clone(), artifact.clone()) || first == anvil.artifacts.status_key(thread.clone(), turn.clone(), artifact.clone())) {
+        id = id.child("${prefix}-header")
+    }
+    for seg in rest {
+        id = id.child(seg.clone())
+    }
+    id
+}
+
+priv fn cards_render(state: anvil.artifacts.State, thread: str, dark: bool, width: f32) -> ui.Scene<anvil.contracts.Intent> {
+    let fc = cards_frame(thread, dark, width)
+    let w = ui.Scene.open<anvil.contracts.Intent>(512u64, width, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, |s: anvil.artifacts.State, mut v: ui.View<anvil.contracts.Intent>| {
+        anvil.artifacts.view(s, fc.clone(), mut v)
+    })
+    w
+}
+
+priv fn cards_activate(state: anvil.artifacts.State, control: str, thread: str) -> (anvil.artifacts.State, Vec<anvil.contracts.Effect>) {
+    let mut_state = state.clone()
+    let fc = cards_frame(thread, false, 1024.0)
+    let intent = anvil.contracts.Intent.Activate { owner: .Artifacts, control: control.clone(), value: "".clone() }
+    let effects = anvil.artifacts.update(mut mut_state, intent, fc)
+    (mut_state, effects)
+}
+
+priv fn cards_delta(
+    thread: str,
+    turn: str,
+    item: str,
+    artifact: str,
+    mime: str,
+    title: str,
+    delta: str,
+) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ArtifactDelta {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        artifact_id: artifact.clone()
+        mime_type: mime.clone()
+        title: title.clone().clone()
+        delta: delta.clone()
+    }
+}
+
+priv fn cards_item_done(thread: str, turn: str, item: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ItemCompleted {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+    }
+}
+
+priv fn cards_turn_done(thread: str, turn: str, status: anvil.contracts.TurnCompletionStatus) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.TurnCompleted {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        status: status
+        usage: .None
+        error: .None
+    }
+}
+
+test "interleaved artifacts group stably and dispatch only after item completion" {
+    let thread = "thread-art-interleave".clone()
+    let turn = "turn-art-interleave".clone()
+    let s = anvil.artifacts.initial()
+    let chart_a = r###"{"type":"bar","title":"Spend","###.clone()
+    let chart_b = r###""data":[{"q":"Q1","v":12}]}"###.clone()
+    let svg_a = r###"<svg viewBox="0 0 10 10"><path d="M0 0"###.clone()
+    let svg_b = r###"L10 10"/></svg>"###.clone()
+    anvil.artifacts.apply_turn_event(mut s, cards_delta(thread.clone(), turn.clone(), "item-a".clone(), "art-a".clone(), anvil.artifacts.CHART_ARTIFACT_MIME_TYPE.clone(), "Spend Chart".clone(), chart_a.clone()))
+    anvil.artifacts.apply_turn_event(mut s, cards_delta(thread.clone(), turn.clone(), "item-b".clone(), "art-b".clone(), anvil.artifacts.SVG_ARTIFACT_MIME_TYPE.clone(), "System Map".clone(), svg_a.clone()))
+    anvil.artifacts.apply_turn_event(mut s, cards_delta(thread.clone(), turn.clone(), "item-a".clone(), "art-a".clone(), anvil.artifacts.CHART_ARTIFACT_MIME_TYPE.clone(), "Spend Chart".clone(), chart_b.clone()))
+    anvil.artifacts.apply_turn_event(mut s, cards_delta(thread.clone(), turn.clone(), "item-b".clone(), "art-b".clone(), anvil.artifacts.SVG_ARTIFACT_MIME_TYPE.clone(), "System Map".clone(), svg_b.clone()))
+    assert s.cards.len() == 2
+    assert s.cards[0].id == "art-a" && s.cards[1].id == "art-b"
+    let chart_content = "${chart_a}${chart_b}"
+    let svg_content = "${svg_a}${svg_b}"
+    assert s.cards[0].content == chart_content
+    assert s.cards[1].content == svg_content
+    assert s.cards[0].completion == .Streaming && s.cards[1].completion == .Streaming
+    assert s.cards[0].completed() is .None
+    assert s.cards[1].completed() is .None
+    assert anvil.artifacts.preview_invocation_count(s) == 0u64
+
+    let w = cards_render(s.clone(), thread.clone(), false, 1024.0)
+    assert w.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-a".clone(), [anvil.artifacts.title_key(thread.clone(), turn.clone(), "art-a".clone())])).contains("Spend Chart")
+    assert w.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-a".clone(), [anvil.artifacts.status_key(thread.clone(), turn.clone(), "art-a".clone())])).contains("Streaming")
+    assert w.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-a".clone(), [anvil.artifacts.metadata_key(thread.clone(), turn.clone(), "art-a".clone())])).contains("application/vnd.anvil.chart+json")
+    assert w.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-b".clone(), [anvil.artifacts.metadata_key(thread.clone(), turn.clone(), "art-b".clone())])).contains("SVG")
+    let pk = anvil.artifacts.placeholder_key(thread.clone(), turn.clone(), "art-a".clone())
+    let placeholder_path = cards_path(thread.clone(), turn.clone(), "art-a".clone(), ["${pk}-box", pk.clone()])
+    assert w.a11y.speak(placeholder_path).contains("Artifact streaming")
+    let preview_path = cards_path(thread.clone(), turn.clone(), "art-a".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-a".clone())])
+    assert w.a11y.speak(preview_path) == ""
+
+    // Source toggle shows exact inert source without invoking a preview.
+    let source_control = anvil.artifacts.source_toggle_key(thread.clone(), turn.clone(), "art-a".clone())
+    let (mut_after_source, effects) = cards_activate(s.clone(), source_control.clone(), thread.clone())
+    assert effects.is_empty()
+    let w_source = cards_render(mut_after_source.clone(), thread.clone(), false, 1024.0)
+    let sk = anvil.artifacts.source_key(thread.clone(), turn.clone(), "art-a".clone())
+    let source_path = cards_path(thread.clone(), turn.clone(), "art-a".clone(), ["${sk}-box", sk.clone()])
+    let source_speech = w_source.a11y.speak(source_path)
+    assert source_speech.contains("Spend") && source_speech.contains("data")
+    assert anvil.artifacts.preview_invocation_count(mut_after_source.clone()) == 0u64
+
+    // Completing item A dispatches only artifact A; artifact B stays inert.
+    anvil.artifacts.apply_turn_event(mut s, cards_item_done(thread.clone(), turn.clone(), "item-a".clone()))
+    assert anvil.artifacts.preview_invocation_count(s) == 1u64
+    let log = anvil.artifacts.take_preview_invocations(mut s)
+    assert log.len() == 1u64
+    assert log[0].artifact_id == "art-a" && log[0].kind == .Chart
+    assert s.cards[0].completion == .Complete && s.cards[1].completion == .Streaming
+    let w_done = cards_render(s.clone(), thread.clone(), false, 1024.0)
+    assert w_done.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-a".clone(), [anvil.artifacts.status_key(thread.clone(), turn.clone(), "art-a".clone())])).contains("Complete")
+    assert w_done.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-b".clone(), [anvil.artifacts.status_key(thread.clone(), turn.clone(), "art-b".clone())])).contains("Streaming")
+    assert w_done.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-a".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-a".clone())])).is_empty() == false
+    let prefix_a = anvil.artifacts.card_prefix(thread.clone(), turn.clone(), "art-a".clone())
+    let bar_key = anvil.artifacts.chart_bar_chart_key(prefix_a.clone(), "v".clone())
+    let band_path = cards_path(thread.clone(), turn.clone(), "art-a".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-a".clone()), "${bar_key}-box", anvil.artifacts.chart_band_key(bar_key.clone(), 0u64)])
+    assert w_done.a11y.speak(band_path).contains("Q1: 12")
+    let cell_path = cards_path(thread.clone(), turn.clone(), "art-a".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-a".clone()), anvil.artifacts.chart_table_key(prefix_a.clone()), anvil.artifacts.chart_table_row_key(prefix_a.clone(), 0u64), anvil.artifacts.chart_table_cell_key(prefix_a.clone(), 0u64, "q".clone())])
+    assert w_done.a11y.speak(cell_path).contains("Q1")
+
+    anvil.artifacts.apply_turn_event(mut s, cards_item_done(thread.clone(), turn.clone(), "item-b".clone()))
+    anvil.artifacts.apply_turn_event(mut s, cards_turn_done(thread.clone(), turn.clone(), .Completed))
+    assert s.cards[1].completion == .Complete
+    let log2 = anvil.artifacts.take_preview_invocations(mut s)
+    assert log2.len() == 2u64
+    let kinds: Vec<anvil.artifacts.ArtifactPreviewKind> = []
+    for entry in log2 { kinds.push(entry.kind) }
+    assert kinds.contains(.Chart) && kinds.contains(.Svg)
+
+    // Copy exact content per artifact and expand/collapse.
+    let copy_a = anvil.artifacts.copy_key(thread.clone(), turn.clone(), "art-a".clone())
+    let (_, copy_effects) = cards_activate(s.clone(), copy_a, thread.clone())
+    assert copy_effects.len() == 1u64
+    match copy_effects[0] {
+        .Copy(text) => assert text == chart_content
+        _ => assert false
+    }
+    let copy_b = anvil.artifacts.copy_key(thread.clone(), turn.clone(), "art-b".clone())
+    let (_, copy_b_effects) = cards_activate(s.clone(), copy_b, thread.clone())
+    match copy_b_effects[0] {
+        .Copy(text) => assert text == svg_content
+        _ => assert false
+    }
+    let expand_a = anvil.artifacts.expand_key(thread.clone(), turn.clone(), "art-a".clone())
+    let (mut_expanded, _) = cards_activate(s.clone(), expand_a.clone(), thread.clone())
+    let w_expanded = cards_render(mut_expanded.clone(), thread.clone(), false, 1024.0)
+    let ek = anvil.artifacts.expanded_source_key(thread.clone(), turn.clone(), "art-a".clone())
+    let expanded_path = cards_path(thread.clone(), turn.clone(), "art-a".clone(), ["${ek}-box", ek.clone()])
+    assert w_expanded.a11y.speak(expanded_path).contains("${chart_a}")
+    let (mut_collapsed, _) = cards_activate(mut_expanded.clone(), expand_a, thread.clone())
+    let w_collapsed = cards_render(mut_collapsed, thread.clone(), false, 1024.0)
+    assert w_collapsed.a11y.speak(expanded_path).is_empty()
+}
+
+test "aborted midway stays inert and reload reconstructs completed artifacts" {
+    let thread = "thread-art-abort".clone()
+    let turn = "turn-art-abort".clone()
+    let s = anvil.artifacts.initial()
+    let partial = r###"{"type":"bar","data":[{"q":"Q1","###.clone()
+    anvil.artifacts.apply_turn_event(mut s, cards_delta(thread.clone(), turn.clone(), "item-abort".clone(), "art-abort".clone(), anvil.artifacts.CHART_ARTIFACT_MIME_TYPE.clone(), "Aborted Chart".clone(), partial.clone()))
+    anvil.artifacts.apply_turn_event(mut s, cards_turn_done(thread.clone(), turn.clone(), .Failed))
+    assert s.cards.len() == 1u64
+    assert s.cards[0].completion == .Incomplete
+    assert s.cards[0].completed() is .None
+    assert anvil.artifacts.preview_invocation_count(s) == 0u64
+    let w = cards_render(s.clone(), thread.clone(), false, 1024.0)
+    assert w.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-abort".clone(), [anvil.artifacts.status_key(thread.clone(), turn.clone(), "art-abort".clone())])).contains("Incomplete")
+    let pk2 = anvil.artifacts.placeholder_key(thread.clone(), turn.clone(), "art-abort".clone())
+    let ph_path = cards_path(thread.clone(), turn.clone(), "art-abort".clone(), ["${pk2}-box", pk2.clone()])
+    assert w.a11y.speak(ph_path).contains("Artifact incomplete")
+    let preview_path = cards_path(thread.clone(), turn.clone(), "art-abort".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-abort".clone())])
+    assert w.a11y.speak(preview_path) == ""
+    let (mut_source, _) = cards_activate(s.clone(), anvil.artifacts.source_toggle_key(thread.clone(), turn.clone(), "art-abort".clone()), thread.clone())
+    let w_source = cards_render(mut_source.clone(), thread.clone(), false, 1024.0)
+    let sk2 = anvil.artifacts.source_key(thread.clone(), turn.clone(), "art-abort".clone())
+    let source_path = cards_path(thread.clone(), turn.clone(), "art-abort".clone(), ["${sk2}-box", sk2.clone()])
+    assert w_source.a11y.speak(source_path).contains(r###"{"type":"bar""###)
+    assert anvil.artifacts.preview_invocation_count(mut_source) == 0u64
+
+    // Reload a completed turn with artifact items out of seq order.
+    let saved_thread = "thread-art-reload".clone()
+    let saved_turn = "turn-art-reload".clone()
+    let chart_content = r###"{"type":"line","title":"Reloaded","data":[{"x":"A","y":1}]}"###.clone()
+    let svg_content = r###"<svg xmlns="http://www.w3.org/2000/svg"><rect width="4" height="4"/></svg>"###.clone()
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(cards_text_item("item-reload-user", saved_turn.clone(), 1u64, .UserMessage, "Reload artifacts".clone()))
+    items.push(cards_text_item("item-reload-answer", saved_turn.clone(), 2u64, .AgentMessage, "Reloaded answer prose.".clone()))
+    items.push(cards_artifact_item("item-reload-svg", saved_turn.clone(), 4u64, .Some("art-reload-svg".clone()), .Some(anvil.artifacts.SVG_ARTIFACT_MIME_TYPE.clone()), .Some("Reloaded Diagram".clone()), svg_content.clone()))
+    items.push(cards_artifact_item("item-reload-chart", saved_turn.clone(), 3u64, .Some("art-reload-chart".clone()), .Some(anvil.artifacts.CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Reloaded Chart".clone()), chart_content.clone()))
+    let turn_record = cards_turn(saved_thread.clone(), saved_turn.clone(), .Completed, items)
+    let saved_state = anvil.artifacts.initial()
+    anvil.artifacts.load_saved_turn(mut saved_state, saved_thread.clone(), turn_record.clone())
+    assert saved_state.cards.len() == 2u64
+    assert saved_state.cards[0].id == "art-reload-chart" && saved_state.cards[1].id == "art-reload-svg"
+    assert saved_state.cards[0].completion == .Complete && saved_state.cards[1].completion == .Complete
+    assert anvil.artifacts.preview_invocation_count(saved_state.clone()) == 2u64
+    let w_saved = cards_render(saved_state.clone(), saved_thread.clone(), false, 1024.0)
+    assert w_saved.a11y.speak(cards_path(saved_thread.clone(), saved_turn.clone(), "art-reload-chart".clone(), [anvil.artifacts.title_key(saved_thread.clone(), saved_turn.clone(), "art-reload-chart".clone())])).contains("Reloaded Chart")
+    assert w_saved.a11y.speak(cards_path(saved_thread.clone(), saved_turn.clone(), "art-reload-svg".clone(), [anvil.artifacts.title_key(saved_thread.clone(), saved_turn.clone(), "art-reload-svg".clone())])).contains("Reloaded Diagram")
+    let line_prefix = anvil.artifacts.card_prefix(saved_thread.clone(), saved_turn.clone(), "art-reload-chart".clone())
+    let line_key = anvil.artifacts.chart_line_chart_key(line_prefix.clone())
+    let band_path = cards_path(saved_thread.clone(), saved_turn.clone(), "art-reload-chart".clone(), [anvil.artifacts.preview_key(saved_thread.clone(), saved_turn.clone(), "art-reload-chart".clone()), "${line_key}-box", anvil.artifacts.chart_band_key(line_key.clone(), 0u64)])
+    assert w_saved.a11y.speak(band_path).contains("A: y 1")
+}
+
+test "unknown content and missing metadata are inert and labeled" {
+    let thread = "thread-art-fallback".clone()
+    let turn = "turn-art-fallback".clone()
+    let unknown_content = "<script>window.__anvil_executed = true</script><div>widget</div>".clone()
+    let missing_content = "raw unlabeled payload".clone()
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(cards_text_item("item-fallback-user", turn.clone(), 1u64, .UserMessage, "Show fallback artifacts".clone()))
+    items.push(cards_artifact_item("item-fallback-unknown", turn.clone(), 2u64, .Some("art-unknown".clone()), .Some("application/x-anvil-widget".clone()), .Some("Custom Widget".clone()), unknown_content.clone()))
+    items.push(cards_artifact_item("item-fallback-missing", turn.clone(), 3u64, .None, .None, .None, missing_content.clone()))
+    items.push(cards_artifact_item("item-fallback-empty", turn.clone(), 4u64, .Some("art-empty".clone()), .Some(anvil.artifacts.CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Empty Chart".clone()), "".clone()))
+    let turn_record = cards_turn(thread.clone(), turn.clone(), .Completed, items)
+    let s = anvil.artifacts.initial()
+    anvil.artifacts.load_saved_turn(mut s, thread.clone(), turn_record)
+    assert s.cards.len() == 3u64
+    assert s.cards[0].completed() is .None && s.cards[1].completed() is .None && s.cards[2].completed() is .None
+    assert anvil.artifacts.preview_invocation_count(s.clone()) == 0u64
+    let w = cards_render(s.clone(), thread.clone(), false, 1024.0)
+    assert w.a11y.speak(cards_path(thread.clone(), turn.clone(), "item-fallback-missing".clone(), [anvil.artifacts.title_key(thread.clone(), turn.clone(), "item-fallback-missing".clone())])).contains("Untitled artifact")
+    let meta_missing = w.a11y.speak(cards_path(thread.clone(), turn.clone(), "item-fallback-missing".clone(), [anvil.artifacts.metadata_key(thread.clone(), turn.clone(), "item-fallback-missing".clone())]))
+    assert meta_missing.contains("Missing MIME type") && meta_missing.contains("Missing artifact ID") && meta_missing.contains("Missing title")
+    assert w.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-unknown".clone(), [anvil.artifacts.metadata_key(thread.clone(), turn.clone(), "art-unknown".clone())])).contains("Unknown type")
+    let fku = anvil.artifacts.fallback_key(thread.clone(), turn.clone(), "art-unknown".clone())
+    let fb_unknown = cards_path(thread.clone(), turn.clone(), "art-unknown".clone(), ["${fku}-box", fku.clone()])
+    assert w.a11y.speak(fb_unknown).contains("Preview unavailable for this unknown artifact type")
+    let fkm = anvil.artifacts.fallback_key(thread.clone(), turn.clone(), "item-fallback-missing".clone())
+    let fb_missing = cards_path(thread.clone(), turn.clone(), "item-fallback-missing".clone(), ["${fkm}-box", fkm.clone()])
+    assert w.a11y.speak(fb_missing).contains("Preview unavailable: missing MIME type")
+    let fke = anvil.artifacts.fallback_key(thread.clone(), turn.clone(), "art-empty".clone())
+    let fb_empty = cards_path(thread.clone(), turn.clone(), "art-empty".clone(), ["${fke}-box", fke.clone()])
+    assert w.a11y.speak(fb_empty).contains("Artifact is empty")
+    let unknown_preview = cards_path(thread.clone(), turn.clone(), "art-unknown".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-unknown".clone())])
+    assert w.a11y.speak(unknown_preview) == ""
+
+    let (mut_src, _) = cards_activate(s.clone(), anvil.artifacts.source_toggle_key(thread.clone(), turn.clone(), "art-unknown".clone()), thread.clone())
+    let w_src = cards_render(mut_src, thread.clone(), false, 1024.0)
+    let osk = anvil.artifacts.source_key(thread.clone(), turn.clone(), "art-unknown".clone())
+    let src_path = cards_path(thread.clone(), turn.clone(), "art-unknown".clone(), ["${osk}-box", osk.clone()])
+    assert w_src.a11y.speak(src_path).contains("window.__anvil_executed")
+    let (_, copy_unknown) = cards_activate(s.clone(), anvil.artifacts.copy_key(thread.clone(), turn.clone(), "art-unknown".clone()), thread.clone())
+    match copy_unknown[0] {
+        .Copy(text) => assert text == unknown_content
+        _ => assert false
+    }
+    let (_, copy_missing) = cards_activate(s.clone(), anvil.artifacts.copy_key(thread.clone(), turn.clone(), "item-fallback-missing".clone()), thread.clone())
+    match copy_missing[0] {
+        .Copy(text) => assert text == missing_content
+        _ => assert false
+    }
+
+    // Failed saved turns keep recognized content inert.
+    let failed_thread = "thread-art-failed-saved".clone()
+    let failed_turn = "turn-art-failed-saved".clone()
+    let failed_items: Vec<anvil.contracts.TurnItemRecord> = []
+    failed_items.push(cards_artifact_item("item-failed-artifact", failed_turn.clone(), 2u64, .Some("art-failed".clone()), .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Interrupted HTML".clone()), "<div>partial html</div>".clone()))
+    let failed = cards_turn(failed_thread.clone(), failed_turn.clone(), .Failed, failed_items)
+    let failed_state = anvil.artifacts.initial()
+    anvil.artifacts.load_saved_turn(mut failed_state, failed_thread.clone(), failed)
+    assert failed_state.cards.len() == 1u64
+    assert failed_state.cards[0].completion == .Incomplete
+    assert failed_state.cards[0].completed() is .None
+    assert anvil.artifacts.preview_invocation_count(failed_state.clone()) == 0u64
+    let w_failed = cards_render(failed_state, failed_thread.clone(), false, 1024.0)
+    let fpk = anvil.artifacts.placeholder_key(failed_thread.clone(), failed_turn.clone(), "art-failed".clone())
+    let failed_ph = cards_path(failed_thread.clone(), failed_turn.clone(), "art-failed".clone(), ["${fpk}-box", fpk.clone()])
+    assert w_failed.a11y.speak(failed_ph).contains("Artifact incomplete")
+}
+
+test "artifacts scene is deterministic and covers cards" {
+    let s = anvil.artifacts.scene_artifacts()
+    assert s.thread_id == "thread-artifacts" && s.turn_id == "turn-artifacts-saved"
+    assert s.cards.len() == 4u64
+    assert anvil.artifacts.preview_invocation_count(s.clone()) == 2u64
+    let log = anvil.artifacts.take_preview_invocations(mut s)
+    assert log.len() == 2u64
+    let thread = "thread-artifacts".clone()
+    let turn = "turn-artifacts-saved".clone()
+    let w1 = cards_render(anvil.artifacts.scene_artifacts(), thread.clone(), false, 1024.0)
+    let w2 = cards_render(anvil.artifacts.scene_artifacts(), thread.clone(), false, 1024.0)
+    assert w1.a11y_count() == w2.a11y_count()
+    assert w1.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-spend".clone(), [anvil.artifacts.title_key(thread.clone(), turn.clone(), "art-spend".clone())])).contains("Quarterly Spend")
+    assert w1.a11y.speak(cards_path(thread.clone(), turn.clone(), "art-dashboard".clone(), [anvil.artifacts.status_key(thread.clone(), turn.clone(), "art-dashboard".clone())])).contains("Complete")
+    assert w1.a11y.speak(cards_path(thread.clone(), turn.clone(), "item-artifacts-unlabeled".clone(), [anvil.artifacts.metadata_key(thread.clone(), turn.clone(), "item-artifacts-unlabeled".clone())])).contains("Missing MIME type")
+    let lpk = anvil.artifacts.placeholder_key(thread.clone(), turn.clone(), "art-live-draft".clone())
+    let live_ph = cards_path(thread.clone(), turn.clone(), "art-live-draft".clone(), ["${lpk}-box", lpk.clone()])
+    assert w1.a11y.speak(live_ph).contains("Artifact incomplete")
+    let dark = cards_render(anvil.artifacts.scene_artifacts(), thread.clone(), true, 720.0)
+    assert dark.a11y_count() > 0u64
+    assert anvil.artifacts.scene_state("artifacts") is .Some(_)
+}

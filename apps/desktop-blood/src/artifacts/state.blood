@@ -1,0 +1,868 @@
+namespace anvil.artifacts
+
+// Artifacts lane state (API revision 2): feature state, update, receive and
+// public ingestion/export adapter seams. Every transition is deterministic and
+// free of host I/O and rendering calls.
+
+@derive(Copy, Eq)
+pub struct CardUiState {
+    pub show_source: bool = false
+    pub expanded: bool = false
+}
+
+pub struct CardUiEntry {
+    pub prefix: str
+    pub ui: CardUiState
+}
+
+pub struct ChartUiState {
+    pub chart_type: Option<anvil.contracts.ChartType> = .None
+    pub hidden_series: Vec<str> = []
+    pub sort_column: Option<str> = .None
+    pub sort_direction: SortDirection = .Asc
+}
+
+pub struct ChartUiEntry {
+    pub prefix: str
+    pub ui: ChartUiState
+}
+
+pub struct ChartParseEntry {
+    pub prefix: str
+    pub result: ChartParseResult
+}
+
+pub struct SvgOutcomeEntry {
+    pub prefix: str
+    pub outcome: SvgPreviewOutcome
+}
+
+pub struct HtmlTokenEntry {
+    pub prefix: str
+    pub tokens: Vec<HtmlToken>
+}
+
+pub struct ExportStatusEntry {
+    pub key: str
+    pub status: ExportStatus
+}
+
+pub struct LiveGroupEntry {
+    pub key: str
+    pub turn: LiveArtifactTurn
+}
+
+pub enum ControlTarget {
+    ToggleSource(str)
+    ToggleExpand(str)
+    CopySource(str)
+    SetChartType { prefix: str, chart_type: anvil.contracts.ChartType }
+    ToggleSeries { prefix: str, series_key: str }
+    SortColumn { prefix: str, column_key: str }
+    Export { prefix: str, format: ExportFormat }
+    ConfirmOverwrite { prefix: str, format: ExportFormat }
+    CancelOverwrite { prefix: str, format: ExportFormat }
+}
+
+pub struct ControlEntry {
+    pub key: str
+    pub target: ControlTarget
+}
+
+pub struct State {
+    pub thread_id: str = ""
+    pub turn_id: str = ""
+    pub cards: Vec<ArtifactCardModel> = []
+    pub card_states: Vec<CardUiEntry> = []
+    pub chart_states: Vec<ChartUiEntry> = []
+    pub chart_parses: Vec<ChartParseEntry> = []
+    pub svg_store: SvgPreviewStore = SvgPreviewStore {}
+    pub svg_outcomes: Vec<SvgOutcomeEntry> = []
+    pub html_tokens: Vec<HtmlTokenEntry> = []
+    pub export_statuses: Vec<ExportStatusEntry> = []
+    pub pending_dialogs: Vec<ExportDialogRequest> = []
+    pub pending_writes: Vec<ExportWriteJob> = []
+    pub next_export_id: u64 = 1u64
+    pub preview_log: Vec<PreviewInvocation> = []
+    pub live_groups: Vec<LiveGroupEntry> = []
+    pub active_live_key: Option<str> = .None
+    pub controls: Vec<ControlEntry> = []
+}
+
+pub fn initial() -> State {
+    State {}
+}
+
+// ---------------------------------------------------------------------------
+// Card and chart UI state accessors
+// ---------------------------------------------------------------------------
+
+pub fn card_ui_get(s: State, prefix: str) -> CardUiState {
+    for entry in s.card_states {
+        if entry.prefix == prefix { return entry.ui }
+    }
+    CardUiState {}
+}
+
+priv fn card_ui_set(mut s: State, prefix: str, value: CardUiState) {
+    for entry in mut s.card_states {
+        if entry.prefix == prefix {
+            entry.ui = value.clone()
+            return
+        }
+    }
+    s.card_states.push(CardUiEntry { prefix: prefix.clone(), ui: value.clone() })
+}
+
+pub fn chart_ui_get(s: State, prefix: str) -> ChartUiState {
+    for entry in s.chart_states {
+        if entry.prefix == prefix { return entry.ui.clone() }
+    }
+    ChartUiState {}
+}
+
+priv fn chart_ui_set(mut s: State, prefix: str, value: ChartUiState) {
+    for entry in mut s.chart_states {
+        if entry.prefix == prefix {
+            entry.ui = value.clone()
+            return
+        }
+    }
+    s.chart_states.push(ChartUiEntry { prefix: prefix.clone(), ui: value.clone() })
+}
+
+pub fn chart_spec_for(s: State, prefix: str) -> Option<NormalizedChartSpec> {
+    for entry in s.chart_parses {
+        if entry.prefix == prefix {
+            match entry.result.clone() {
+                .Ok(spec) => return .Some(spec.clone()),
+                .Err(_) => return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn chart_error_for(s: State, prefix: str) -> Option<ChartParseError> {
+    for entry in s.chart_parses {
+        if entry.prefix == prefix {
+            match entry.result.clone() {
+                .Err(error) => return .Some(error.clone()),
+                .Ok(_) => return .None
+            }
+        }
+    }
+    .None
+}
+
+pub fn svg_outcome_for(s: State, prefix: str) -> Option<SvgPreviewOutcome> {
+    for entry in s.svg_outcomes {
+        if entry.prefix == prefix { return .Some(entry.outcome.clone()) }
+    }
+    .None
+}
+
+pub fn html_tokens_for(s: State, prefix: str) -> Option<Vec<HtmlToken>> {
+    for entry in s.html_tokens {
+        if entry.prefix == prefix { return .Some(entry.tokens.clone()) }
+    }
+    .None
+}
+
+pub fn export_status_for(s: State, prefix: str, fmt: ExportFormat) -> Option<ExportStatus> {
+    let key = export_scope_key(prefix, fmt)
+    for entry in s.export_statuses {
+        if entry.key == key { return .Some(entry.status.clone()) }
+    }
+    .None
+}
+
+pub fn preview_invocation_count(s: State) -> u64 {
+    s.preview_log.len()
+}
+
+pub fn take_preview_invocations(mut s: State) -> Vec<PreviewInvocation> {
+    let out = s.preview_log.clone()
+    s.preview_log.clear()
+    out
+}
+
+pub fn svg_preview_cache_len(s: State) -> u64 {
+    s.svg_store.entries.len()
+}
+
+pub fn svg_preview_diagnostic_count(s: State) -> u64 {
+    s.svg_store.diagnostics.len()
+}
+
+pub fn take_svg_preview_diagnostics(mut s: State) -> Vec<SvgPreviewDiagnostic> {
+    let out = s.svg_store.diagnostics.clone()
+    s.svg_store.diagnostics.clear()
+    out
+}
+
+pub fn reset_svg_preview_state(mut s: State) {
+    s.svg_store = SvgPreviewStore {}
+}
+
+pub fn effective_hidden_series(spec: NormalizedChartSpec, hidden: Vec<str>) -> Vec<str> {
+    let filtered: Vec<str> = []
+    for key in hidden {
+        for series in spec.series {
+            if series.key == key {
+                filtered.push(key.clone())
+                break
+            }
+        }
+    }
+    if spec.series.len() > 0u64 && filtered.len() >= spec.series.len() {
+        return []
+    }
+    filtered
+}
+
+priv fn vec_contains_str(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle { return true }
+    }
+    false
+}
+
+priv fn vec_remove_str(mut values: Vec<str>, needle: str) {
+    let i: u64 = 0u64
+    while i < values.len() {
+        if values[i] == needle {
+            let last = values.len() - 1u64
+            let k: u64 = i
+            while k < last {
+                values[k] = values[k + 1u64].clone()
+                k += 1u64
+            }
+            values.truncate(last)
+            return
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ingestion and cache assembly
+// ---------------------------------------------------------------------------
+
+pub fn reset_card_state(mut s: State) {
+    s.card_states.clear()
+    s.chart_states.clear()
+    s.chart_parses.clear()
+    s.svg_outcomes.clear()
+    s.html_tokens.clear()
+    s.export_statuses.clear()
+    s.pending_dialogs.clear()
+    s.pending_writes.clear()
+    s.preview_log.clear()
+    s.controls.clear()
+    s.svg_store = SvgPreviewStore {}
+}
+
+pub fn load_saved_turn(mut s: State, thread_id: str, turn: anvil.contracts.TurnRecord) {
+    s.thread_id = thread_id.clone()
+    s.turn_id = turn.id.clone()
+    s.active_live_key = .None
+    s.cards = saved_artifact_models(turn)
+    reset_card_state(mut s)
+    rebuild_for_cards(mut s)
+}
+
+pub fn load_cards(mut s: State, thread_id: str, turn_id: str, cards: Vec<ArtifactCardModel>) {
+    s.thread_id = thread_id.clone()
+    s.turn_id = turn_id.clone()
+    s.active_live_key = .None
+    s.cards = cards.clone()
+    reset_card_state(mut s)
+    rebuild_for_cards(mut s)
+}
+
+priv fn live_turn_key(thread_id: str, turn_id: str) -> str {
+    let key = thread_id.clone()
+    key.push("|")
+    key.push(turn_id)
+    key
+}
+pub fn apply_turn_event(mut s: State, event: anvil.contracts.TurnEvent) {
+    match event {
+        .TurnStarted { thread_id, turn_id, .. } => {
+            let key = live_turn_key(thread_id.clone(), turn_id.clone())
+            let idx = ensure_live_group(mut s, key, thread_id, turn_id)
+            s.live_groups[idx].turn.status = .Running
+            s.live_groups[idx].turn.final_status_applied = false
+            activate_live(mut s, key)
+            refresh_active_live(mut s)
+        }
+        .ArtifactDelta { thread_id, turn_id, item_id, artifact_id, mime_type, title, delta, .. } => {
+            let key = live_turn_key(thread_id.clone(), turn_id.clone())
+            let idx = ensure_live_group(mut s, key, thread_id, turn_id)
+            let group = s.live_groups[idx].turn.clone()
+            let found = false
+            for artifact in mut group.artifacts {
+                if artifact.id == artifact_id {
+                    artifact.content.push(delta.clone())
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                group.artifacts.push(LiveArtifact {
+                    id: artifact_id.clone()
+                    item_id: item_id.clone()
+                    mime_type: mime_type.clone()
+                    title: title.clone()
+                    content: delta.clone()
+                    complete: false
+                })
+            }
+            s.live_groups[idx].turn = group
+            if s.active_live_key is .None {
+                s.active_live_key = .Some(key.clone())
+            }
+            refresh_active_live(mut s)
+        }
+        .ItemCompleted { thread_id, turn_id, item_id, .. } => {
+            let key = live_turn_key(thread_id.clone(), turn_id.clone())
+            let idx = ensure_live_group(mut s, key, thread_id, turn_id)
+            let group = s.live_groups[idx].turn.clone()
+            for artifact in mut group.artifacts {
+                if artifact.item_id == item_id {
+                    artifact.complete = true
+                }
+            }
+            s.live_groups[idx].turn = group
+            if s.active_live_key is .None {
+                s.active_live_key = .Some(key.clone())
+            }
+            refresh_active_live(mut s)
+        }
+        .TurnCompleted { thread_id, turn_id, status, .. } => {
+            let key = live_turn_key(thread_id.clone(), turn_id.clone())
+            let idx = ensure_live_group(mut s, key, thread_id, turn_id)
+            let group = s.live_groups[idx].turn.clone()
+            match status {
+                .Completed => group.status = .Completed
+                .Interrupted => group.status = .Interrupted
+                .Failed => group.status = .Failed
+            }
+            group.final_status_applied = true
+            s.live_groups[idx].turn = group
+            refresh_active_live(mut s)
+        }
+        _ => {}
+    }
+}
+
+pub fn select_live_turn(mut s: State, thread_id: str, turn_id: str) {
+    let key = live_turn_key(thread_id.clone(), turn_id.clone())
+    let found = false
+    for entry in s.live_groups {
+        if entry.key == key { found = true; break }
+    }
+    if found {
+        activate_live(mut s, key)
+        refresh_active_live(mut s)
+    } else {
+        s.cards = []
+        s.thread_id = thread_id.clone()
+        s.turn_id = turn_id.clone()
+        rebuild_for_cards(mut s)
+    }
+}
+
+priv fn activate_live(mut s: State, key: str) {
+    let active_opt = s.active_live_key.clone()
+    let same = match active_opt {
+        .Some(current) => current == key
+        .None => false
+    }
+    if !same {
+        s.preview_log.clear()
+        s.active_live_key = .Some(key.clone())
+    }
+}
+
+priv fn ensure_live_group(mut s: State, key: str, thread_id: str, turn_id: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.live_groups.len() {
+        if s.live_groups[i].key == key { return i }
+        i += 1u64
+    }
+    s.live_groups.push(LiveGroupEntry {
+        key: key.clone()
+        turn: LiveArtifactTurn { thread_id: thread_id.clone(), turn_id: turn_id.clone() }
+    })
+    s.live_groups.len() - 1u64
+}
+
+priv fn refresh_active_live(mut s: State) {
+    let active_opt = s.active_live_key.clone()
+    let active = match active_opt {
+        .Some(key) => key.clone()
+        .None => return
+    }
+    let turn_opt: Option<LiveArtifactTurn> = .None
+    for entry in s.live_groups {
+        if entry.key == active {
+            turn_opt = .Some(entry.turn.clone())
+            break
+        }
+    }
+    if turn_opt is .Some(turn) {
+        s.thread_id = turn.thread_id.clone()
+        s.turn_id = turn.turn_id.clone()
+        s.cards = live_artifact_models(turn)
+        rebuild_for_cards(mut s)
+    }
+}
+
+priv fn find_card_index(s: State, prefix: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < s.cards.len() {
+        let card_prefix_value = card_prefix(s.thread_id, s.turn_id, s.cards[i].id)
+        if card_prefix_value == prefix { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn add_control(mut controls: Vec<ControlEntry>, key: str, target: ControlTarget) {
+    let mut_i: u64 = 0u64
+    while mut_i < controls.len() {
+        if controls[mut_i].key == key {
+            controls[mut_i].target = target.clone()
+            return
+        }
+        mut_i += 1u64
+    }
+    controls.push(ControlEntry { key: key.clone(), target: target.clone() })
+}
+
+priv fn rebuild_for_cards(mut s: State) {
+    let cards = s.cards.clone()
+    let controls: Vec<ControlEntry> = []
+    let parses: Vec<ChartParseEntry> = []
+    let outcomes: Vec<SvgOutcomeEntry> = []
+    let tokens: Vec<HtmlTokenEntry> = []
+    for card in cards {
+        let prefix = card_prefix(s.thread_id, s.turn_id, card.id)
+        // Ensure a card UI entry exists.
+        let has_ui = false
+        for entry in s.card_states {
+            if entry.prefix == prefix { has_ui = true; break }
+        }
+        if !has_ui {
+            s.card_states.push(CardUiEntry { prefix: prefix.clone(), ui: CardUiState {} })
+        }
+        add_control(mut controls, source_toggle_key(s.thread_id, s.turn_id, card.id), .ToggleSource(prefix.clone()))
+        add_control(mut controls, expand_key(s.thread_id, s.turn_id, card.id), .ToggleExpand(prefix.clone()))
+        add_control(mut controls, copy_key(s.thread_id, s.turn_id, card.id), .CopySource(prefix.clone()))
+
+        let completed = card.completed()
+        if completed is .Some(done) {
+            let kind = done.kind()
+            let done_id = done.id()
+            match kind {
+                .Chart => add_control(mut controls, export_button_key(prefix.clone(), .ChartJson), .Export { prefix: prefix.clone(), format: .ChartJson })
+                .Svg => add_control(mut controls, export_button_key(prefix.clone(), .Svg), .Export { prefix: prefix.clone(), format: .Svg })
+                .Html => add_control(mut controls, export_button_key(prefix.clone(), .HtmlSource), .Export { prefix: prefix.clone(), format: .HtmlSource })
+            }
+            // Preview dispatch log: one entry per completed scoped card, bounded.
+            let logged = false
+            for entry in mut s.preview_log {
+                if entry.key == prefix {
+                    entry.artifact_id = done_id.clone()
+                    entry.kind = kind
+                    logged = true
+                    break
+                }
+            }
+            if !logged {
+                s.preview_log.push(PreviewInvocation { key: prefix.clone(), artifact_id: done_id.clone(), kind: kind })
+            }
+            match kind {
+                .Chart => {
+                    let parsed = parse_chart_artifact(card.content.clone())
+                    match parsed {
+                        .Ok(spec) => {
+                            if spec.series.len() > 0u64 {
+                                for chart_type in [anvil.contracts.ChartType.Bar, .Line, .Area, .Pie, .Table] {
+                                    add_control(mut controls, chart_type_button_key(prefix.clone(), chart_type), .SetChartType { prefix: prefix.clone(), chart_type: chart_type })
+                                }
+                                for series in spec.series {
+                                    add_control(mut controls, chart_series_toggle_key(prefix.clone(), series.key.clone()), .ToggleSeries { prefix: prefix.clone(), series_key: series.key.clone() })
+                                }
+                            }
+                            if spec.export_csv {
+                                add_control(mut controls, export_button_key(prefix.clone(), .Csv), .Export { prefix: prefix.clone(), format: .Csv })
+                            }
+                            if spec.sortable {
+                                for column in spec.columns {
+                                    add_control(mut controls, chart_table_sort_key(prefix.clone(), column.key.clone()), .SortColumn { prefix: prefix.clone(), column_key: column.key.clone() })
+                                }
+                            }
+                            parses.push(ChartParseEntry { prefix: prefix.clone(), result: .Ok(spec) })
+                        }
+                        .Err(error) => parses.push(ChartParseEntry { prefix: prefix.clone(), result: .Err(error) })
+                    }
+                }
+                .Svg => {
+                    let outcome = s.svg_store.resolve(prefix.clone(), card.content.clone())
+                    outcomes.push(SvgOutcomeEntry { prefix: prefix.clone(), outcome: outcome })
+                }
+                .Html => {
+                    let toks = highlight_html(card.content.clone())
+                    tokens.push(HtmlTokenEntry { prefix: prefix.clone(), tokens: toks })
+                }
+            }
+        }
+    }
+    s.controls = controls
+    s.chart_parses = parses
+    s.svg_outcomes = outcomes
+    s.html_tokens = tokens
+    // Keep diagnostics bounded and clean up export controls for open overwrite prompts.
+    let extra_controls: Vec<ControlEntry> = []
+    for entry in s.export_statuses {
+        match entry.status.clone() {
+            .NeedsOverwrite { .. } => {
+                let found_prefix = "".clone()
+                let found_format: ExportFormat = .Csv
+                for card in s.cards {
+                    let prefix = card_prefix(s.thread_id, s.turn_id, card.id)
+                    for fmt in [ExportFormat.Csv, .ChartJson, .Svg, .HtmlSource] {
+                        if export_scope_key(prefix.clone(), fmt) == entry.key {
+                            found_prefix = prefix.clone()
+                            found_format = fmt
+                        }
+                    }
+                }
+                if !found_prefix.is_empty() {
+                    add_control(mut extra_controls, export_overwrite_key(found_prefix.clone(), found_format), .ConfirmOverwrite { prefix: found_prefix.clone(), format: found_format })
+                    add_control(mut extra_controls, export_cancel_overwrite_key(found_prefix.clone(), found_format), .CancelOverwrite { prefix: found_prefix.clone(), format: found_format })
+                }
+            }
+            _ => {}
+        }
+    }
+    for entry in extra_controls {
+        add_control(mut s.controls, entry.key.clone(), entry.target.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Export adapter transitions
+// ---------------------------------------------------------------------------
+
+pub fn take_export_dialogs(mut s: State) -> Vec<ExportDialogRequest> {
+    s.pending_dialogs.clone()
+}
+
+pub fn take_export_writes(mut s: State) -> Vec<ExportWriteJob> {
+    let out = s.pending_writes.clone()
+    s.pending_writes.clear()
+    out
+}
+
+pub fn resolve_export_dialog(mut s: State, dialog_id: u64, path: Option<str>) -> Option<ExportWriteJob> {
+    let found: Option<ExportDialogRequest> = .None
+    let i: u64 = 0u64
+    while i < s.pending_dialogs.len() {
+        if s.pending_dialogs[i].id == dialog_id {
+            found = .Some(s.pending_dialogs[i].clone())
+            let last = s.pending_dialogs.len() - 1u64
+            let k: u64 = i
+            while k < last {
+                s.pending_dialogs[k] = s.pending_dialogs[k + 1u64].clone()
+                k += 1u64
+            }
+            s.pending_dialogs.truncate(last)
+            break
+        }
+        i += 1u64
+    }
+    let dialog = match found {
+        .Some(value) => value
+        .None => return .None
+    }
+    let chosen = match path.clone() {
+        .None => return .None
+        .Some(value) => value.clone()
+    }
+    match validate_export_path(chosen) {
+        .Err(detail) => {
+            let key = export_scope_key(dialog.prefix.clone(), dialog.format)
+            set_export_status(mut s, key, ExportStatus.Failed { message: export_invalid_filename_message(detail) })
+            return .None
+        }
+        .Ok(_) => {}
+    }
+    let filename = export_file_name(chosen)
+    let key = export_scope_key(dialog.prefix.clone(), dialog.format)
+    set_export_status(mut s, key, ExportStatus.Writing { filename: filename.clone() })
+    let job = ExportWriteJob {
+        id: dialog.id
+        prefix: dialog.prefix.clone()
+        format: dialog.format
+        path: chosen.clone()
+        filename: filename.clone()
+        content: dialog.content.clone()
+        overwrite: false
+    }
+    s.pending_writes.push(job.clone())
+    .Some(job)
+}
+
+pub fn complete_export_write(mut s: State, job: ExportWriteJob, result: ExportWriteResult) {
+    let key = export_scope_key(job.prefix.clone(), job.format)
+    match result {
+        .Written(bytes) => {
+            set_export_status(mut s, key, ExportStatus.Written { filename: job.filename.clone(), bytes: bytes })
+        }
+        .Failed(error) => {
+            match error {
+                .AlreadyExists => {
+                    if job.overwrite {
+                        let message = export_failure_message(job.filename.clone(), export_write_error_text(.AlreadyExists))
+                        set_export_status(mut s, key, ExportStatus.Failed { message: message })
+                    } else {
+                        set_export_status(mut s, key, ExportStatus.NeedsOverwrite {
+                            filename: job.filename.clone()
+                            format: job.format
+                            path: job.path.clone()
+                            content: job.content.clone()
+                        })
+                    }
+                }
+                other => {
+                    let message = export_failure_message(job.filename.clone(), export_write_error_text(other))
+                    set_export_status(mut s, key, ExportStatus.Failed { message: message })
+                }
+            }
+        }
+    }
+    append_overwrite_controls(mut s, job.prefix.clone(), job.format)
+}
+
+priv fn append_overwrite_controls(mut s: State, prefix: str, fmt: ExportFormat) {
+    let status = export_status_for(s, prefix.clone(), fmt)
+    if status is .Some(ExportStatus.NeedsOverwrite { .. }) {
+        add_control(mut s.controls, export_overwrite_key(prefix.clone(), fmt), .ConfirmOverwrite { prefix: prefix.clone(), format: fmt })
+        add_control(mut s.controls, export_cancel_overwrite_key(prefix.clone(), fmt), .CancelOverwrite { prefix: prefix.clone(), format: fmt })
+    }
+}
+
+priv fn set_export_status(mut s: State, key: str, status: ExportStatus) {
+    let i: u64 = 0u64
+    while i < s.export_statuses.len() {
+        if s.export_statuses[i].key == key {
+            s.export_statuses[i].status = status.clone()
+            return
+        }
+        i += 1u64
+    }
+    s.export_statuses.push(ExportStatusEntry { key: key.clone(), status: status.clone() })
+}
+
+priv fn remove_export_status(mut s: State, key: str) {
+    let i: u64 = 0u64
+    while i < s.export_statuses.len() {
+        if s.export_statuses[i].key == key {
+            let last = s.export_statuses.len() - 1u64
+            let k: u64 = i
+            while k < last {
+                s.export_statuses[k] = s.export_statuses[k + 1u64].clone()
+                k += 1u64
+            }
+            s.export_statuses.truncate(last)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn begin_export(mut s: State, prefix: str, format: ExportFormat) {
+    let card_index = match find_card_index(s, prefix.clone()) {
+        .Some(index) => index
+        .None => return
+    }
+    let card = s.cards[card_index].clone()
+    if card.completed() is .None { return }
+    let title: Option<str> = card.title.clone()
+    let content = card.content.clone()
+    let mime_text = match card.mime_type {
+        .Some(value) => value.clone()
+        .None => "".clone()
+    }
+    match format {
+        .ChartJson => {
+            if preview_kind_for_mime(mime_text.clone()) != .Some(.Chart) { return }
+        }
+        .Svg => {
+            if preview_kind_for_mime(mime_text.clone()) != .Some(.Svg) { return }
+        }
+        .HtmlSource => {
+            if preview_kind_for_mime(mime_text.clone()) != .Some(.Html) { return }
+        }
+        .Csv => {
+            let spec = chart_spec_for(s, prefix.clone())
+            if spec is .None { return }
+            match chart_csv_export_bytes(card.content.clone()) {
+                .Some(csv) => {
+                    content = csv
+                    match spec {
+                        .Some(found) => title = .Some(found.title.clone()),
+                        .None => {}
+                    }
+                }
+                .None => return
+            }
+        }
+    }
+    let suggested = ExportFormat.suggested_file_name(format, title.clone())
+    let request = ExportDialogRequest {
+        id: s.next_export_id
+        prefix: prefix.clone()
+        format: format
+        title: title.clone()
+        suggested_name: suggested.clone()
+        dialog_title: ExportFormat.dialog_title(format)
+        filter_name: ExportFormat.filter_name(format)
+        extension: ExportFormat.extension(format)
+        content: content
+    }
+    s.next_export_id += 1u64
+    s.pending_dialogs.push(request)
+}
+
+priv fn confirm_overwrite(mut s: State, prefix: str, format: ExportFormat) {
+    let key = export_scope_key(prefix.clone(), format)
+    let status = match export_status_for(s, prefix.clone(), format) {
+        .Some(value) => value
+        .None => return
+    }
+    match status {
+        .NeedsOverwrite { filename, path, content, .. } => {
+            let job = ExportWriteJob {
+                id: s.next_export_id
+                prefix: prefix.clone()
+                format: format
+                path: path
+                filename: filename.clone()
+                content: content
+                overwrite: true
+            }
+            s.next_export_id += 1u64
+            set_export_status(mut s, key, ExportStatus.Writing { filename: filename })
+            s.pending_writes.push(job)
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// API revision 2 feature functions
+// ---------------------------------------------------------------------------
+
+pub fn update(
+    mut s: State,
+    intent: anvil.contracts.Intent,
+    _frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    match intent {
+        .Activate { owner, control, value } => {
+            if owner != .Artifacts { return effects }
+            let _ = value
+            let target: Option<ControlTarget> = .None
+            for entry in s.controls {
+                if entry.key == control {
+                    target = .Some(entry.target.clone())
+                    break
+                }
+            }
+            if target is .None { return effects }
+            match target {
+                .Some(.ToggleSource(prefix)) => {
+                    let ui = card_ui_get(s, prefix.clone())
+                    ui.show_source = !ui.show_source
+                    card_ui_set(mut s, prefix.clone(), ui)
+                }
+                .Some(.ToggleExpand(prefix)) => {
+                    let ui = card_ui_get(s, prefix.clone())
+                    ui.expanded = !ui.expanded
+                    card_ui_set(mut s, prefix.clone(), ui)
+                }
+                .Some(.CopySource(prefix)) => {
+                    if find_card_index(s, prefix.clone()) is .Some(idx) {
+                        effects.push(anvil.contracts.Effect.Copy(s.cards[idx].content.clone()))
+                    }
+                }
+                .Some(.SetChartType { prefix, chart_type }) => {
+                    let ui = chart_ui_get(s, prefix.clone())
+                    ui.chart_type = .Some(chart_type)
+                    chart_ui_set(mut s, prefix.clone(), ui)
+                }
+                .Some(.ToggleSeries { prefix, series_key }) => {
+                    let spec = match chart_spec_for(s, prefix.clone()) {
+                        .Some(value) => value
+                        .None => return effects
+                    }
+                    let ui = chart_ui_get(s, prefix.clone())
+                    let hidden = effective_hidden_series(spec.clone(), ui.hidden_series.clone())
+                    if vec_contains_str(hidden.clone(), series_key.clone()) {
+                        vec_remove_str(mut hidden, series_key.clone())
+                    } else if spec.series.len() > 0u64 && hidden.len() + 1u64 < spec.series.len() {
+                        hidden.push(series_key.clone())
+                    }
+                    ui.hidden_series = hidden
+                    chart_ui_set(mut s, prefix.clone(), ui)
+                }
+                .Some(.SortColumn { prefix, column_key }) => {
+                    let ui = chart_ui_get(s, prefix.clone())
+                    let same_column = match ui.sort_column.clone() {
+                        .Some(current) => current == column_key
+                        .None => false
+                    }
+                    if same_column {
+                        if ui.sort_direction == .Asc {
+                            ui.sort_direction = .Desc
+                        } else {
+                            ui.sort_column = .None
+                            ui.sort_direction = .Asc
+                        }
+                    } else {
+                        ui.sort_column = .Some(column_key.clone())
+                        ui.sort_direction = .Asc
+                    }
+                    chart_ui_set(mut s, prefix.clone(), ui)
+                }
+                .Some(.Export { prefix, format }) => {
+                    begin_export(mut s, prefix.clone(), format)
+                }
+                .Some(.ConfirmOverwrite { prefix, format }) => {
+                    confirm_overwrite(mut s, prefix.clone(), format)
+                }
+                .Some(.CancelOverwrite { prefix, format }) => {
+                    let key = export_scope_key(prefix.clone(), format)
+                    remove_export_status(mut s, key)
+                }
+                .None => {}
+            }
+        }
+        _ => {}
+    }
+    effects
+}
+
+pub fn receive(
+    _s: State,
+    _msg: anvil.contracts.BackendMsg,
+    _frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    []
+}

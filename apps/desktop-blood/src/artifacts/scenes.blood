@@ -1,0 +1,212 @@
+namespace anvil.artifacts
+
+// Deterministic scene states for the four artifact scenes. The lead owns scene
+// registration; these helpers return isolated State values with synthetic data.
+
+priv fn scene_item(
+    id: str,
+    turn_id: str,
+    seq: u64,
+    role: anvil.contracts.ItemDisplayRole,
+    kind: anvil.contracts.TurnItemKind,
+    text: str,
+    artifact_id: Option<str>,
+    mime_type: Option<str>,
+    title: Option<str>,
+) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone()
+        turn_id: turn_id.clone()
+        seq: seq
+        role: role
+        kind: kind
+        content: anvil.contracts.TurnItemContent {
+            text: text.clone()
+            summary_index: .None
+            artifact_id: artifact_id.clone()
+            mime_type: mime_type.clone()
+            title: title.clone()
+        }
+        created_at: "2026-12-18T10:00:04.000Z".clone()
+    }
+}
+
+priv fn scene_turn(
+    thread_id: str,
+    turn_id: str,
+    status: anvil.contracts.TurnStatus,
+    items: Vec<anvil.contracts.TurnItemRecord>,
+) -> anvil.contracts.TurnRecord {
+    anvil.contracts.TurnRecord {
+        id: turn_id.clone()
+        thread_id: thread_id.clone()
+        parent_turn_id: .None
+        client_message_id: "client-${turn_id}"
+        user_text: "Create artifacts.".clone()
+        status: status
+        route: .None
+        model_id: "opencode-go/deepseek-v4.1-flash".clone()
+        usage: .None
+        error: .None
+        created_at: "2026-12-18T10:00:00.000Z".clone()
+        completed_at: if status == .Running { .None } else { .Some("2026-12-18T10:00:05.000Z".clone()) }
+        items: items.clone()
+        sources: []
+        memory_citations: []
+        attachments: []
+    }
+}
+
+pub fn scene_artifacts() -> State {
+    let thread = "thread-artifacts".clone()
+    let turn_id = "turn-artifacts-saved".clone()
+    let chart = r###"{"type":"bar","title":"Quarterly Spend","xKey":"quarter","data":[{"quarter":"Q1","spend":1200},{"quarter":"Q2","spend":1750}]}"###
+    let html = r###"<div class="dashboard"><h1>Release Health</h1><p>All systems nominal.</p></div>"###
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(scene_item("item-artifacts-user", turn_id.clone(), 1u64, .Bubble, .UserMessage, "Build a quarterly spend chart and a release dashboard.", .None, .None, .None))
+    items.push(scene_item("item-artifacts-answer", turn_id.clone(), 2u64, .Bubble, .AgentMessage, "Here are the completed artifacts.", .None, .None, .None))
+    items.push(scene_item("item-artifacts-spend", turn_id.clone(), 3u64, .Keep, .Artifact, chart, .Some("art-spend".clone()), .Some(CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Quarterly Spend".clone())))
+    items.push(scene_item("item-artifacts-dashboard", turn_id.clone(), 4u64, .Keep, .Artifact, html, .Some("art-dashboard".clone()), .Some(HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Release Dashboard".clone())))
+    items.push(scene_item("item-artifacts-unlabeled", turn_id.clone(), 5u64, .Keep, .Artifact, "unlabeled artifact payload", .None, .None, .None))
+    let turn = scene_turn(thread.clone(), turn_id.clone(), .Completed, items)
+    let cards = saved_artifact_models(turn.clone())
+    cards.push(ArtifactCardModel {
+        id: "art-live-draft".clone()
+        item_id: "item-artifacts-live".clone()
+        artifact_id: .Some("art-live-draft".clone())
+        mime_type: .Some(CHART_ARTIFACT_MIME_TYPE.clone())
+        title: .Some("Draft chart".clone())
+        content: r###"{"type":"bar","data":[{"label":"Q1","###.clone()
+        completion: .Incomplete
+    })
+    let s = State {}
+    load_cards(mut s, thread, turn_id, cards)
+    s
+}
+
+pub fn scene_charts() -> State {
+    let thread = "thread-charts".clone()
+    let turn_id = "turn-charts-saved".clone()
+    let bar = r###"{"type":"bar","title":"Latency by release train","subtitle":"Lower is better","xLabel":"Release train","yLabel":"Milliseconds","xKey":"train","columns":[{"key":"train","label":"Release train"},{"key":"compute","label":"Compute","type":"number"},{"key":"network","label":"Network","type":"number"}],"series":[{"key":"compute","label":"Compute","color":"var(--brand)"},{"key":"network","label":"Network","color":"#38bdf8"}],"data":[{"train":"2026 Q1 Windows baseline build","compute":-12,"network":16},{"train":"2026 Q2 cached catalog refresh","compute":24,"network":30},{"train":"2026 Q3 background index warm","compute":null,"network":-4},{"train":"2026 Q4 short","compute":8,"network":0}],"sortable":true,"exportCsv":true}"###
+    let line = r###"{"type":"line","title":"Cached response trend","xKey":"day","columns":[{"key":"day","label":"Day"},{"key":"cached","label":"Cached seconds"},{"key":"uncached","label":"Uncached seconds"}],"series":[{"key":"cached","label":"Cached"},{"key":"uncached","label":"Uncached"}],"data":[{"day":"Mon 2026-12-14","cached":0.4,"uncached":1.2},{"day":"Tue 2026-12-15","cached":null,"uncached":0.9},{"day":"Wed 2026-12-16","cached":0.2,"uncached":null},{"day":"Thu 2026-12-17","cached":0.1,"uncached":-0.3}],"sortable":false,"showTable":false,"exportCsv":false}"###
+    let area = r###"{"type":"area","title":"Storage growth","xKey":"day","data":[{"day":"Mon","used":12},{"day":"Tue","used":18},{"day":"Wed","used":15}],"sortable":true}"###
+    let pie = r###"{"type":"pie","title":"Share split","data":[{"name":"Alpha","value":40},{"name":"Beta","value":60}],"sortable":true}"###
+    let table = r###"{"type":"table","title":"Mixed cells","columns":[{"key":"item","label":"Item"},{"key":"cost","label":"Cost, USD","type":"currency"},{"key":"rate","label":"Rate","type":"percent"},{"key":"note","label":"Note"}],"rows":[{"item":"Alpha","cost":1200,"rate":0.125,"note":null},{"item":"Beta, Inc.","cost":"$1,450.50","rate":"12.5%","note":true},{"item":"Gamma \"quoted\"","cost":0,"rate":"n/a","note":"line1\nline2"}],"sortable":false,"exportCsv":true}"###
+    let invalid = r###"{"type":"bar","data":[{"label":"Q1",""###
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(scene_item("item-charts-user", turn_id.clone(), 1u64, .Bubble, .UserMessage, "Render every chart type with native views and sortable tables.", .None, .None, .None))
+    items.push(scene_item("item-charts-answer", turn_id.clone(), 2u64, .Bubble, .AgentMessage, "Here are the chart and table artifacts.", .None, .None, .None))
+    items.push(scene_item("item-charts-bar", turn_id.clone(), 3u64, .Keep, .Artifact, bar, .Some("art-chart-bar".clone()), .Some(CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Latency by release train".clone())))
+    items.push(scene_item("item-charts-line", turn_id.clone(), 4u64, .Keep, .Artifact, line, .Some("art-chart-line".clone()), .Some(CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Cached response trend".clone())))
+    items.push(scene_item("item-charts-area", turn_id.clone(), 5u64, .Keep, .Artifact, area, .Some("art-chart-area".clone()), .Some(CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Storage growth".clone())))
+    items.push(scene_item("item-charts-pie", turn_id.clone(), 6u64, .Keep, .Artifact, pie, .Some("art-chart-pie".clone()), .Some(CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Share split".clone())))
+    items.push(scene_item("item-charts-table", turn_id.clone(), 7u64, .Keep, .Artifact, table, .Some("art-chart-table".clone()), .Some(CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Mixed cells".clone())))
+    items.push(scene_item("item-charts-invalid", turn_id.clone(), 8u64, .Keep, .Artifact, invalid, .Some("art-chart-invalid".clone()), .Some(CHART_ARTIFACT_MIME_TYPE.clone()), .Some("Broken chart".clone())))
+    let turn = scene_turn(thread.clone(), turn_id.clone(), .Completed, items)
+    let s = State {}
+    load_saved_turn(mut s, thread, turn)
+    s
+}
+
+pub fn scene_svg() -> State {
+    let thread = "thread-svg".clone()
+    let turn_id = "turn-svg-export".clone()
+    let safe = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 120" width="320" height="120">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#245cb4"/>
+      <stop offset="1" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="320" height="120" rx="12" fill="#f8fafc"/>
+  <rect x="18" y="22" width="84" height="76" rx="8" fill="url(#sky)"/>
+  <circle cx="150" cy="60" r="32" fill="#34d399"/>
+  <path d="M200 88 L238 26 L276 88 Z" fill="#fb7185"/>
+  <line x1="18" y1="104" x2="302" y2="104" stroke="#171717" stroke-width="2"/>
+</svg>"###
+    let malformed = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="20" height="20""###
+    let active = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" onload="alert(1)"><script>window.__anvil_executed = true;</script><rect width="32" height="32" fill="#245cb4"/></svg>"###
+    let external = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><image href="https://example.invalid/tracker.png" width="32" height="32"/><rect width="16" height="16" fill="#34d399"/></svg>"###
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(scene_item("item-svg-user", turn_id.clone(), 1u64, .Bubble, .UserMessage, "Render a local SVG diagram and test unsafe SVG fallbacks.", .None, .None, .None))
+    items.push(scene_item("item-svg-answer", turn_id.clone(), 2u64, .Bubble, .AgentMessage, "Here are the static SVG previews and safe source fallbacks.", .None, .None, .None))
+    items.push(scene_item("item-svg-safe", turn_id.clone(), 3u64, .Keep, .Artifact, safe, .Some("art-svg-safe".clone()), .Some(SVG_ARTIFACT_MIME_TYPE.clone()), .Some("Release Metrics Diagram".clone())))
+    items.push(scene_item("item-svg-malformed", turn_id.clone(), 4u64, .Keep, .Artifact, malformed, .Some("art-svg-malformed".clone()), .Some(SVG_ARTIFACT_MIME_TYPE.clone()), .Some("Broken Vector".clone())))
+    items.push(scene_item("item-svg-active", turn_id.clone(), 5u64, .Keep, .Artifact, active, .Some("art-svg-active".clone()), .Some(SVG_ARTIFACT_MIME_TYPE.clone()), .Some("Active Markup Attempt".clone())))
+    items.push(scene_item("item-svg-external", turn_id.clone(), 6u64, .Keep, .Artifact, external, .Some("art-svg-external".clone()), .Some(SVG_ARTIFACT_MIME_TYPE.clone()), .Some("External Resource Attempt".clone())))
+    let turn = scene_turn(thread.clone(), turn_id.clone(), .Completed, items)
+    let s = State {}
+    load_saved_turn(mut s, thread, turn)
+    s
+}
+
+pub fn scene_html() -> State {
+    let thread = "thread-html".clone()
+    let turn_id = "turn-html-complete".clone()
+    let inline_script = r###"<!doctype html>
+<html lang="en">
+<head>
+  <title>Release Checklist</title>
+  <script>window.__anvil_html_executed = true;</script>
+</head>
+<body>
+  <h1>Release Checklist</h1>
+  <p>Inline script fixture stays inert.</p>
+  <script>document.body.setAttribute("data-ran", "yes");</script>
+</body>
+</html>"###
+    let malformed_head = r###"<!doctype html>
+<html>
+<head>
+  <title>Unclosed Head Demo
+  <meta name="viewport" content="width=device-width">
+<body>
+  <h1>Unclosed head still stays inert</h1>
+  <style>body { background: #fee; }</style>
+</body>
+</html>"###
+    let external_refs = r###"<!doctype html>
+<html>
+<head>
+  <title>External Assets</title>
+  <link rel="stylesheet" href="https://example.invalid/tracker.css">
+  <script src="https://example.invalid/tracker.js"></script>
+</head>
+<body>
+  <h1>External assets</h1>
+  <img src="https://example.invalid/pixel.png" alt="tracking pixel">
+  <a href="https://example.invalid/docs">External docs</a>
+</body>
+</html>"###
+    let incomplete = r###"<section class="draft"><h1>Partial HTML draft</h1>"###
+    let items: Vec<anvil.contracts.TurnItemRecord> = []
+    items.push(scene_item("item-html-user", turn_id.clone(), 1u64, .Bubble, .UserMessage, "Build benign HTML artifacts with scripts, a malformed head and external references.", .None, .None, .None))
+    items.push(scene_item("item-html-answer", turn_id.clone(), 2u64, .Bubble, .AgentMessage, "Completed HTML artifacts stay inert in desktop; review the highlighted source or export the file.", .None, .None, .None))
+    items.push(scene_item("item-html-inline", turn_id.clone(), 3u64, .Keep, .Artifact, inline_script, .Some("art-html-inline".clone()), .Some(HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Release Checklist".clone())))
+    items.push(scene_item("item-html-malformed", turn_id.clone(), 4u64, .Keep, .Artifact, malformed_head, .Some("art-html-malformed".clone()), .Some(HTML_ARTIFACT_MIME_TYPE.clone()), .Some("Unclosed Head Demo".clone())))
+    items.push(scene_item("item-html-external", turn_id.clone(), 5u64, .Keep, .Artifact, external_refs, .Some("art-html-external".clone()), .Some(HTML_ARTIFACT_MIME_TYPE.clone()), .Some("External Assets".clone())))
+    let turn = scene_turn(thread.clone(), turn_id.clone(), .Completed, items)
+    let cards = saved_artifact_models(turn)
+    cards.push(ArtifactCardModel {
+        id: "art-html-incomplete".clone()
+        item_id: "item-html-incomplete".clone()
+        artifact_id: .Some("art-html-incomplete".clone())
+        mime_type: .Some(HTML_ARTIFACT_MIME_TYPE.clone())
+        title: .Some("Incomplete HTML Draft".clone())
+        content: incomplete
+        completion: .Incomplete
+    })
+    let s = State {}
+    load_cards(mut s, thread, turn_id, cards)
+    s
+}
+
+pub fn scene_state(name: str) -> Option<State> {
+    match name {
+        "artifacts" => .Some(scene_artifacts())
+        "charts" => .Some(scene_charts())
+        "svg" => .Some(scene_svg())
+        "html" => .Some(scene_html())
+        _ => .None
+    }
+}

@@ -1,0 +1,200 @@
+namespace anvil.tests.artifacts.views
+
+// 08.03 acceptance: native bar/line charts, sortable tables, explicit Area/Pie
+// fallbacks, invalid JSON failure and selection persistence.
+
+priv fn views_frame(dark: bool, width: f32) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "fixture".clone(), generation: 1u64, thread_id: .Some("thread-charts".clone()) }
+        now_seconds: 0.0
+        width: width
+        height: 720.0
+        dark: dark
+    }
+}
+
+priv fn views_render(state: anvil.artifacts.State, dark: bool, width: f32) -> ui.Scene<anvil.contracts.Intent> {
+    let fc = views_frame(dark, width)
+    let w = ui.Scene.open<anvil.contracts.Intent>(1024u64, width, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, |s: anvil.artifacts.State, mut v: ui.View<anvil.contracts.Intent>| {
+        anvil.artifacts.view(s, fc.clone(), mut v)
+    })
+    w
+}
+
+priv fn views_card_id(artifact_id: str, rest: [str]) -> ui.Id {
+    let prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), artifact_id.clone())
+    let mut_id = ui.key("artifacts").child("artifacts-list").child(anvil.artifacts.card_key("thread-charts".clone(), "turn-charts-saved".clone(), artifact_id.clone()))
+    for seg in rest { mut_id = mut_id.child(seg.clone()) }
+    mut_id
+}
+
+priv fn views_preview_id(artifact_id: str, rest: [str]) -> ui.Id {
+    let preview = anvil.artifacts.preview_key("thread-charts".clone(), "turn-charts-saved".clone(), artifact_id.clone())
+    let all: Vec<str> = [preview]
+    for seg in rest { all.push(seg.clone()) }
+    views_card_id(artifact_id, all)
+}
+
+priv fn views_activate(state: anvil.artifacts.State, control: str) -> (anvil.artifacts.State, Vec<anvil.contracts.Effect>) {
+    let s = state.clone()
+    let fc = views_frame(false, 1024.0)
+    let intent = anvil.contracts.Intent.Activate { owner: .Artifacts, control: control.clone(), value: "".clone() }
+    let effects = anvil.artifacts.update(mut s, intent, fc)
+    (s, effects)
+}
+
+priv fn views_cell_speech(w: ui.Scene<anvil.contracts.Intent>, artifact_id: str, row: u64, column: str) -> str {
+    let prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), artifact_id.clone())
+    let path = views_preview_id(artifact_id, [anvil.artifacts.chart_table_key(prefix.clone()), anvil.artifacts.chart_table_row_key(prefix.clone(), row), anvil.artifacts.chart_table_cell_key(prefix.clone(), row, column.clone())])
+    w.a11y.speak(path)
+}
+
+test "renders all five chart types and fallback labels from fixtures" {
+    let s = anvil.artifacts.scene_charts()
+    assert anvil.artifacts.preview_invocation_count(s.clone()) == 6u64
+    assert anvil.artifacts.take_preview_invocations(mut s).len() == 6u64
+    let w = views_render(s.clone(), false, 1024.0)
+    assert w.a11y_count() > 20u64
+
+    // Bar card: title, two native bar series, band labels, formatted table.
+    let bar_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-bar".clone())
+    assert w.a11y.speak(views_preview_id("art-chart-bar".clone(), [anvil.artifacts.chart_title_key(bar_prefix.clone())])).contains("Latency by release train")
+    let compute_key = anvil.artifacts.chart_bar_chart_key(bar_prefix.clone(), "compute".clone())
+    let network_key = anvil.artifacts.chart_bar_chart_key(bar_prefix.clone(), "network".clone())
+    assert w.a11y.speak(views_preview_id("art-chart-bar".clone(), ["${compute_key}-box", compute_key.clone()])).contains("Latency by release train ??? Compute")
+    let compute_band0 = views_preview_id("art-chart-bar".clone(), ["${compute_key}-box", anvil.artifacts.chart_band_key(compute_key.clone(), 0u64)])
+    assert w.a11y.speak(compute_band0).contains("2026 Q1 Win???: -12")
+    let compute_band2 = views_preview_id("art-chart-bar".clone(), ["${compute_key}-box", anvil.artifacts.chart_band_key(compute_key.clone(), 2u64)])
+    assert w.a11y.speak(compute_band2).contains("2026 Q3 bac???: 0")
+    let network_band2 = views_preview_id("art-chart-bar".clone(), ["${network_key}-box", anvil.artifacts.chart_band_key(network_key.clone(), 2u64)])
+    assert w.a11y.speak(network_band2).contains("2026 Q3 bac???: -4")
+    assert views_cell_speech(w, "art-chart-bar".clone(), 0u64, "train".clone()).contains("2026 Q1 Windows baseline build")
+    assert views_cell_speech(w, "art-chart-bar".clone(), 2u64, "compute".clone()).contains("???")
+
+    // Line card: two native series, long labels, no table because showTable=false.
+    let line_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-line".clone())
+    let line_key = anvil.artifacts.chart_line_chart_key(line_prefix.clone())
+    let line_band0 = views_preview_id("art-chart-line".clone(), ["${line_key}-box", anvil.artifacts.chart_band_key(line_key.clone(), 0u64)])
+    assert w.a11y.speak(line_band0).contains("Mon 2026-12???: Cached 0.4, Uncached 1.2")
+    let line_band3 = views_preview_id("art-chart-line".clone(), ["${line_key}-box", anvil.artifacts.chart_band_key(line_key.clone(), 3u64)])
+    assert w.a11y.speak(line_band3).contains("Thu 2026-12???: Cached 0.1, Uncached -0.3")
+    let line_categories = views_preview_id("art-chart-line".clone(), [anvil.artifacts.chart_categories_key(line_prefix.clone())])
+    let cat_speech = w.a11y.speak(line_categories)
+    assert cat_speech.contains("Mon 2026-12-14") && cat_speech.contains("Thu 2026-12-17")
+    let line_table = views_preview_id("art-chart-line".clone(), [anvil.artifacts.chart_table_key(line_prefix.clone())])
+    assert w.a11y.speak(line_table) == ""
+
+    // Area and Pie: labeled table fallback, requested type preserved.
+    let area_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-area".clone())
+    let area_label = w.a11y.speak(views_preview_id("art-chart-area".clone(), [anvil.artifacts.chart_fallback_label_key(area_prefix.clone())]))
+    assert area_label.contains("Requested chart type: Area") && area_label.contains("not supported") && area_label.contains("Storage growth")
+    assert views_cell_speech(w, "art-chart-area".clone(), 0u64, "day".clone()).contains("Mon")
+    assert views_cell_speech(w, "art-chart-area".clone(), 2u64, "used".clone()).contains("15")
+    let area_line_key = anvil.artifacts.chart_line_chart_key(area_prefix.clone())
+    let area_line = views_preview_id("art-chart-area".clone(), ["${area_line_key}-box", area_line_key.clone()])
+    assert w.a11y.speak(area_line) == ""
+
+    let pie_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-pie".clone())
+    let pie_label = w.a11y.speak(views_preview_id("art-chart-pie".clone(), [anvil.artifacts.chart_fallback_label_key(pie_prefix.clone())]))
+    assert pie_label.contains("Requested chart type: Pie") && pie_label.contains("not supported")
+    assert views_cell_speech(w, "art-chart-pie".clone(), 1u64, "value".clone()).contains("60")
+
+    // Mixed table formats currency, percent, missing, booleans and multi-line text.
+    assert views_cell_speech(w, "art-chart-table".clone(), 0u64, "cost".clone()).contains("$1,200.00")
+    assert views_cell_speech(w, "art-chart-table".clone(), 1u64, "cost".clone()).contains("$1,450.50")
+    assert views_cell_speech(w, "art-chart-table".clone(), 2u64, "cost".clone()).contains("$0.00")
+    assert views_cell_speech(w, "art-chart-table".clone(), 0u64, "rate".clone()).contains("0.1%")
+    assert views_cell_speech(w, "art-chart-table".clone(), 0u64, "note".clone()).contains("???")
+    assert views_cell_speech(w, "art-chart-table".clone(), 2u64, "item".clone()).contains(r###"Gamma "quoted""###)
+    let table_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-table".clone())
+    let table_status = w.a11y.speak(views_preview_id("art-chart-table".clone(), [anvil.artifacts.chart_table_key(table_prefix.clone()), anvil.artifacts.chart_table_status_key(table_prefix.clone())]))
+    assert table_status.contains("Sorting disabled")
+    let sort_absent = views_preview_id("art-chart-table".clone(), [anvil.artifacts.chart_table_key(table_prefix.clone()), anvil.artifacts.chart_table_header_key(table_prefix.clone()), anvil.artifacts.chart_table_column_key(table_prefix.clone(), "cost".clone()), anvil.artifacts.chart_table_sort_key(table_prefix.clone(), "cost".clone())])
+    assert w.a11y.speak(sort_absent) == ""
+
+    // Invalid JSON shows readable failure and formatted source, no controls.
+    let invalid_error = w.a11y.speak(views_preview_id("art-chart-invalid".clone(), [anvil.artifacts.chart_error_key(anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-invalid".clone()))]))
+    assert invalid_error.contains("Invalid chart JSON") && invalid_error.contains("showing formatted source")
+    let invalid_src = w.a11y.speak(views_preview_id("art-chart-invalid".clone(), [anvil.artifacts.chart_error_source_key(anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-invalid".clone()))]))
+    assert invalid_src.contains("Q1")
+    let invalid_type_btn = views_preview_id("art-chart-invalid".clone(), [anvil.artifacts.chart_type_button_key(anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-invalid".clone()), .Bar)])
+    assert w.a11y.speak(invalid_type_btn) == ""
+
+    // Dark and compact renders stay non-empty.
+    let dark = views_render(s.clone(), true, 1024.0)
+    assert dark.a11y_count() > 20u64
+    let compact = views_render(s.clone(), false, 720.0)
+    assert compact.a11y_count() > 20u64
+}
+
+test "type switching series visibility and sorting preserve selections" {
+    let s = anvil.artifacts.scene_charts()
+    let bar_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-bar".clone())
+
+    // Type switch Bar -> Line.
+    let line_control = anvil.artifacts.chart_type_button_key(bar_prefix.clone(), .Line)
+    let (mut_sw, _) = views_activate(s.clone(), line_control.clone())
+    assert anvil.artifacts.chart_ui_get(mut_sw.clone(), bar_prefix.clone()).chart_type is .Some(.Line)
+    let w_line = views_render(mut_sw.clone(), false, 1024.0)
+    let line_key = anvil.artifacts.chart_line_chart_key(bar_prefix.clone())
+    let line_band0 = views_preview_id("art-chart-bar".clone(), ["${line_key}-box", anvil.artifacts.chart_band_key(line_key.clone(), 0u64)])
+    assert w_line.a11y.speak(line_band0).contains("2026 Q1 Win???: Compute -12, Network 16")
+    let old_bar_key = anvil.artifacts.chart_bar_chart_key(bar_prefix.clone(), "compute".clone())
+    let old_bar = views_preview_id("art-chart-bar".clone(), ["${old_bar_key}-box", old_bar_key.clone()])
+    assert w_line.a11y.speak(old_bar) == ""
+
+    // Hide Network; hide last visible Compute is refused.
+    let (mut_hidden, _) = views_activate(mut_sw.clone(), anvil.artifacts.chart_series_toggle_key(bar_prefix.clone(), "network".clone()))
+    assert anvil.artifacts.chart_ui_get(mut_hidden.clone(), bar_prefix.clone()).hidden_series.contains("network")
+    let w_hidden = views_render(mut_hidden.clone(), false, 1024.0)
+    let band0_hidden = w_hidden.a11y.speak(line_band0.clone())
+    assert band0_hidden.contains("Compute -12") && !band0_hidden.contains("Network")
+    let (mut_only, _) = views_activate(mut_hidden.clone(), anvil.artifacts.chart_series_toggle_key(bar_prefix.clone(), "compute".clone()))
+    let hidden_after = anvil.artifacts.chart_ui_get(mut_only.clone(), bar_prefix.clone()).hidden_series
+    assert hidden_after.len() == 1u64 && hidden_after.contains("network")
+    let (mut_restored, _) = views_activate(mut_only.clone(), anvil.artifacts.chart_series_toggle_key(bar_prefix.clone(), "network".clone()))
+    assert anvil.artifacts.chart_ui_get(mut_restored.clone(), bar_prefix.clone()).hidden_series.len() == 0u64
+
+    // Sort the fallback table on the area card: ascending, descending, original.
+    let area_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-area".clone())
+    let sort_day = anvil.artifacts.chart_table_sort_key(area_prefix.clone(), "day".clone())
+    let (mut_asc, _) = views_activate(mut_restored.clone(), sort_day.clone())
+    let w_asc = views_render(mut_asc.clone(), false, 1024.0)
+    assert views_cell_speech(w_asc, "art-chart-area".clone(), 0u64, "day".clone()).contains("Mon")
+    let status_path = views_preview_id("art-chart-area".clone(), [anvil.artifacts.chart_table_key(area_prefix.clone()), anvil.artifacts.chart_table_status_key(area_prefix.clone())])
+    assert w_asc.a11y.speak(status_path.clone()).contains("Sorted by day, ascending")
+    let (mut_desc, _) = views_activate(mut_asc.clone(), sort_day.clone())
+    let w_desc = views_render(mut_desc.clone(), false, 1024.0)
+    assert views_cell_speech(w_desc, "art-chart-area".clone(), 0u64, "day".clone()).contains("Wed")
+    assert w_desc.a11y.speak(status_path.clone()).contains("Sorted by day, descending")
+    let (mut_orig, _) = views_activate(mut_desc.clone(), sort_day.clone())
+    let w_orig = views_render(mut_orig.clone(), false, 1024.0)
+    assert views_cell_speech(w_orig, "art-chart-area".clone(), 0u64, "day".clone()).contains("Mon")
+    assert w_orig.a11y.speak(status_path.clone()).contains("Original row order")
+
+    // Disabled sorting fixture ignores sort controls (none are registered).
+    let etable_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-table".clone())
+    let (mut_disabled, _) = views_activate(mut_orig.clone(), anvil.artifacts.chart_table_sort_key(etable_prefix.clone(), "cost".clone()))
+    let w_disabled = views_render(mut_disabled.clone(), false, 1024.0)
+    assert views_cell_speech(w_disabled, "art-chart-table".clone(), 0u64, "item".clone()).contains("Alpha")
+    let disabled_status_path = views_preview_id("art-chart-table".clone(), [anvil.artifacts.chart_table_key(etable_prefix.clone()), anvil.artifacts.chart_table_status_key(etable_prefix.clone())])
+    assert w_disabled.a11y.speak(disabled_status_path).contains("Sorting disabled")
+
+    // Theme and resize keep persisted state in the state object.
+    let dark = views_render(mut_restored.clone(), true, 720.0)
+    let line_band0_restored = views_preview_id("art-chart-bar".clone(), ["${line_key}-box", anvil.artifacts.chart_band_key(line_key.clone(), 0u64)])
+    assert dark.a11y.speak(line_band0_restored).contains("Compute -12, Network 16")
+}
+
+test "invalid chart JSON and completion gates stay closed" {
+    let s = anvil.artifacts.scene_charts()
+    let invalid_prefix = anvil.artifacts.card_prefix("thread-charts".clone(), "turn-charts-saved".clone(), "art-chart-invalid".clone())
+    let parse_error = anvil.artifacts.chart_error_for(s.clone(), invalid_prefix.clone())
+    assert parse_error is .Some(_)
+    assert anvil.artifacts.chart_spec_for(s.clone(), invalid_prefix.clone()) is .None
+    let w = views_render(s.clone(), false, 1024.0)
+    let src = views_preview_id("art-chart-invalid".clone(), [anvil.artifacts.chart_error_source_key(invalid_prefix.clone())])
+    assert w.a11y.speak(src).contains(r###"{"type":"bar""###)
+}
