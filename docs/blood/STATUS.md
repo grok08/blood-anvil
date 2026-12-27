@@ -91,10 +91,10 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 |---|---|---|---|---|---|---|---|
 | 1 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Adf23e764-23f4-46f0-83b6-c3049e26f52b | host | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 2 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A67cfce80-5ec0-4da8-b1e5-12fd7a23f00d | schema | Repairing | partial | check failed | pending | ownership and failure propagation |
-| 3 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A72dee8e5-53c5-47ad-a068-c39eb5091af6 | transport | Awaiting build | source submitted | pending | pending | compiler queue |
+| 3 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A72dee8e5-53c5-47ad-a068-c39eb5091af6 | transport | Repairing | source submitted | check exit 1 | pending | stale retry |
 | 4 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A7d272c2e-4f36-40b2-baba-c2af275a2a0a | runtime | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 5 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A843b329a-743d-4e3b-9982-bed64c4b1087 | shell | Awaiting build | pending review | pending | pending | results outstanding |
-| 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Awaiting build | pending review | pending | pending | results outstanding |
+| 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Repairing | source submitted | test exit 2 | pending | pointer selection and draft persistence |
 | 7 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Afea97c4a-55f2-43df-877c-b297c2ee826e | chat | Repairing | partial | Bun 5 passed, Blood check failed | pending | compiler errors |
 | 8 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A94a3b34e-42b0-498c-8b54-0b51183b8ae8 | rich | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 9 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A5dc1a5cc-2886-4638-8c25-6acf90c110cc | answers | Repairing | partial | test exit 2 | pending | diagnostics requested |
@@ -186,3 +186,11 @@ and executed exactly two tests, both passed with no cached results.
 All 18 lanes now have non-preview snapshot inputs. Seven additional owners
 received repair notices for failed invocations. Queued or started records
 without exits are inconclusive. No worker build accepted from receipts alone.
+
+### Transport and release replay review
+
+Both initial checks exited 1. Both queued snapshots predate changes in source
+and tests. Their fixture hashes match. Require fresh isolated replays after
+diagnostics. Release has 20 declared tests. Windows build.ps1 passed PowerShell
+syntax parsing. Installer build, clean installation and rollback remain
+unverified. No release approval.
