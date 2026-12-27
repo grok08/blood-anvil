@@ -1,0 +1,189 @@
+namespace anvil.rich
+
+// Native view for the rich Markdown lane: one stack per item, paint_rect
+// backgrounds/selection/highlights, paint_text glyph runs, canvas diagram
+// strokes/tris, and real accessible copy buttons.
+
+priv fn view_intent(control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate { owner: .Rich, control: control.clone(), value: value.clone() }
+}
+
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let dark = frame.dark
+    let p = palette(dark)
+    let now = frame.now_seconds
+    let width = if frame.width > 1.0 { frame.width } else { 752.0 }
+    let root_style = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.text), pad: ui.Insets.xy(0.0, 6.0) })
+    v.col("rich-root", ui.Box { w: .Fill, h: .Hug, gap: 10.0, style: root_style }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods { cmd: true }, view_intent("rich:copy_focused", ""))
+        v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true }, view_intent("rich:select_all_focused", ""))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, view_intent("rich:dismiss", ""))
+
+        // Explicit confirmation for external HTTP(S) navigation.
+        if s.pending_external is .Some(pending) {
+            let banner_st = v.style(ui.Style {
+                bg: .Some(p.surface)
+                border_w: 1.0
+                border: .Some(p.border)
+                radius: 8.0
+                pad: ui.Insets.all(10.0)
+            })
+            let btext_st = v.style(ui.Style {
+                color: .Some(p.text)
+                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            })
+            v.col("rich-external-banner", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: banner_st }) { mut v =>
+                let msg = "Open external link? ${pending.label} (${pending.url})"
+                v.text_box("rich-external-text", msg, .Fill, .Hug, btext_st)
+                v.row("rich-external-actions", ui.Box { gap: 8.0, h: .Hug }) { mut v =>
+                    let btn_st = v.style(ui.Style {
+                        bg: .Some(p.bg)
+                        border_w: 1.0
+                        border: .Some(p.border)
+                        color: .Some(p.link)
+                        radius: 5.0
+                        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                    })
+                    v.button_box("rich-external-open", "Open external link", .Hug, .Hug, btn_st, view_intent("rich:confirm_external", ""))
+                    v.button_box("rich-external-cancel", "Cancel", .Hug, .Hug, btn_st, view_intent("rich:cancel_external", ""))
+                }
+            }
+        }
+
+        for i in 0..s.items.len() {
+            let item_key = s.items[i].key.clone()
+            let source = s.items[i].source.clone()
+            let dragging = s.selection_dragging
+            let lay = layout_item(mut v, s, i, width, dark, now)
+            let item_style = v.style(ui.Style { bg: .Some(p.bg) })
+            v.col_ctx("rich-item-${item_key}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: item_style }, lay, |mut v, lay| {
+                paint_item(mut v, item_key, source, lay, dragging, p, width)
+            })
+        }
+    }
+}
+
+priv fn paint_item(
+    mut v: ui.View<anvil.contracts.Intent>,
+    item_key: str,
+    source: str,
+    lay: ItemLayout,
+    dragging: bool,
+    p: Palette,
+    stack_width: f32,
+) {
+    let h: f32 = if lay.height > 1.0 { lay.height } else { 1.0 }
+    let stack_st = v.style(ui.Style { bg: .Some(p.bg), clip_children: true })
+    let g = v.open_stack("doc", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: stack_st })
+    for i in 0..lay.rects.len() {
+        let r = lay.rects[i]
+        if r.w > 0.0 && r.h > 0.0 {
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(r.x, r.y, r.w, r.h)
+                fill: r.color
+                radius: r.radius
+                border_w: r.border_w
+                border_color: r.border_color
+            })
+        }
+    }
+    for i in 0..lay.runs.len() {
+        let r = lay.runs[i].clone()
+        if r.w > 0.0 && r.h > 0.0 && r.text.len() > 0u64 {
+            let slack: f32 = if r.selectable { 2.0 } else { 1.0 }
+            let _ = v.paint_text(r.text, ui.PaintText {
+                at: ui.Rect.new(r.x, r.y, r.w + slack, r.h)
+                color: r.color
+                font: r.font
+            })
+        }
+    }
+    if lay.strokes.len() > 0u64 || lay.tris.len() > 0u64 {
+        let csize = ui.Size { w: stack_width, h: h }
+        v.canvas("rich-diagrams", csize, |mut ctx, _t| {
+            for i in 0..lay.strokes.len() {
+                let st = lay.strokes[i]
+                let caps: u32 = (if st.round_cap { ui.CAP_ROUND } else { 0u32 })
+                    | (if st.dash_period > 0.05 { ui.CAP_DASH } else { 0u32 })
+                let sst = ui.canvas.StrokeStyle {
+                    width: st.width
+                    ink: st.color
+                    dash_period: st.dash_period
+                    dash_duty: st.dash_duty
+                    caps: caps
+                }
+                match st.kind {
+                    .Line => ctx.line(ui.canvas.Pt.new(st.ax, st.ay), ui.canvas.Pt.new(st.bx, st.by), sst)
+                    .QuadBezier => ctx.quad_bezier(ui.canvas.Pt.new(st.ax, st.ay), ui.canvas.Pt.new(st.cx, st.cy), ui.canvas.Pt.new(st.bx, st.by), sst)
+                    .Arc => ctx.arc(ui.canvas.Pt.new(st.ax, st.ay), st.bx, st.cx, st.cy, sst)
+                }
+            }
+            for i in 0..lay.tris.len() {
+                let tr = lay.tris[i]
+                ctx.tri_solid(ui.canvas.Pt.new(tr.ax, tr.ay), ui.canvas.Pt.new(tr.bx, tr.by), ui.canvas.Pt.new(tr.cx, tr.cy), tr.color, 0u32)
+            }
+        })
+    }
+    for i in 0..lay.buttons.len() {
+        let b = lay.buttons[i].clone()
+        let slot_st = v.style(ui.Style {
+            pad: ui.Insets { left: b.x, top: b.y, right: 0.0, bottom: 0.0 }
+        })
+        let sg = v.open_stack("copy-slot-${i}", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: slot_st })
+        let btn_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            border_w: 1.0
+            border: .Some(p.border)
+            color: .Some(p.text)
+            radius: 4.0
+            font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+            pad: ui.Insets.xy(6.0, 2.0)
+        })
+        let ctrl = "rich:copy:${item_key}"
+        v.button_box("copy-${i}", b.label, .Fixed { pt: b.w }, .Fixed { pt: b.h }, btn_st, view_intent(ctrl, b.block_key))
+        v.end(move sg)
+    }
+    v.end(move g)
+    v.on_input(|move ev| -> ui.Reply<anvil.contracts.Intent> {
+        let px = ev.x
+        let py = ev.y
+        match ev.kind {
+            .Down { button, clicks: _ } => {
+                if button is .Left {
+                    let hit = anvil.rich.hit_test_layout(lay, source, px, py)
+                    if hit.link_index != NO_LINK {
+                        let vstr = "${hit.block_index}:${hit.link_index}"
+                        ui.Reply.Send(view_intent("rich:link:${item_key}", vstr))
+                    } else {
+                        let vstr = "${hit.offset}"
+                        ui.Reply.Send(view_intent("rich:down:${item_key}", vstr))
+                    }
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            .Move => {
+                if dragging {
+                    let hit = anvil.rich.hit_test_layout(lay, source, px, py)
+                    let vstr = "${hit.offset}"
+                    ui.Reply.Send(view_intent("rich:drag:${item_key}", vstr))
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            .Up { button } => {
+                if dragging && button is .Left {
+                    let hit = anvil.rich.hit_test_layout(lay, source, px, py)
+                    let vstr = "${hit.offset}"
+                    ui.Reply.Send(view_intent("rich:up:${item_key}", vstr))
+                } else {
+                    ui.Reply.Pass
+                }
+            }
+            .Cancel => {
+                if dragging { ui.Reply.Send(view_intent("rich:cancel_drag", "")) } else { ui.Reply.Pass }
+            }
+            _ => ui.Reply.Pass
+        }
+    })
+}

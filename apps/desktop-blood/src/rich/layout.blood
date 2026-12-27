@@ -1,0 +1,1218 @@
+namespace anvil.rich
+
+// Deterministic native layout for rich Markdown blocks. All text is painted
+// through ui.View.paint_text marks and all decorations through paint_rect, so
+// one retained stack node owns selectable native text without HTML conversion.
+
+@derive(Copy)
+pub struct Palette {
+    pub bg: ui.Color = ui.Color.clear()
+    pub surface: ui.Color = ui.Color.clear()
+    pub border: ui.Color = ui.Color.clear()
+    pub text: ui.Color = ui.Color.clear()
+    pub muted: ui.Color = ui.Color.clear()
+    pub link: ui.Color = ui.Color.clear()
+    pub warning: ui.Color = ui.Color.clear()
+    pub code_bg: ui.Color = ui.Color.clear()
+    pub code_border: ui.Color = ui.Color.clear()
+    pub selection: ui.Color = ui.Color.clear()
+    pub math_bg: ui.Color = ui.Color.clear()
+    pub quote_bg: ui.Color = ui.Color.clear()
+    pub table_header: ui.Color = ui.Color.clear()
+    pub kw: ui.Color = ui.Color.clear()
+    pub ty: ui.Color = ui.Color.clear()
+    pub fun: ui.Color = ui.Color.clear()
+    pub lit: ui.Color = ui.Color.clear()
+    pub strc: ui.Color = ui.Color.clear()
+    pub com: ui.Color = ui.Color.clear()
+    pub code_plain: ui.Color = ui.Color.clear()
+}
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: ui.Color.from_rgb(0x000000u32, 1.0)
+            surface: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            border: ui.Color.from_rgb(0x262626u32, 1.0)
+            text: ui.Color.from_rgb(0xedededu32, 1.0)
+            muted: ui.Color.from_rgb(0xb3b3b3u32, 1.0)
+            link: ui.Color.from_rgb(0x52a1ffu32, 1.0)
+            warning: ui.Color.from_rgb(0xf1ca80u32, 1.0)
+            code_bg: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            code_border: ui.Color.from_rgb(0x262626u32, 1.0)
+            selection: ui.Color.from_rgb(0x2c67c5u32, 0.55)
+            math_bg: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            quote_bg: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            table_header: ui.Color.from_rgb(0x191919u32, 1.0)
+            kw: ui.Color.from_rgb(0x7aa2f7u32, 1.0)
+            ty: ui.Color.from_rgb(0x4ec9b0u32, 1.0)
+            fun: ui.Color.from_rgb(0xc586c0u32, 1.0)
+            lit: ui.Color.from_rgb(0xe0ae57u32, 1.0)
+            strc: ui.Color.from_rgb(0x7ccd8eu32, 1.0)
+            com: ui.Color.from_rgb(0x8b949eu32, 1.0)
+            code_plain: ui.Color.from_rgb(0xedededu32, 1.0)
+        }
+    } else {
+        Palette {
+            bg: ui.Color.from_rgb(0xffffffu32, 1.0)
+            surface: ui.Color.from_rgb(0xfafafau32, 1.0)
+            border: ui.Color.from_rgb(0xe5e5e5u32, 1.0)
+            text: ui.Color.from_rgb(0x171717u32, 1.0)
+            muted: ui.Color.from_rgb(0x525252u32, 1.0)
+            link: ui.Color.from_rgb(0x245cb4u32, 1.0)
+            warning: ui.Color.from_rgb(0x876016u32, 1.0)
+            code_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0)
+            code_border: ui.Color.from_rgb(0xe5e5e5u32, 1.0)
+            selection: ui.Color.from_rgb(0x2c67c5u32, 0.28)
+            math_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0)
+            quote_bg: ui.Color.from_rgb(0xf6f8fau32, 1.0)
+            table_header: ui.Color.from_rgb(0xf0f0f0u32, 1.0)
+            kw: ui.Color.from_rgb(0x215da5u32, 1.0)
+            ty: ui.Color.from_rgb(0x0b6e8au32, 1.0)
+            fun: ui.Color.from_rgb(0x8250dfu32, 1.0)
+            lit: ui.Color.from_rgb(0x7e4f04u32, 1.0)
+            strc: ui.Color.from_rgb(0x116329u32, 1.0)
+            com: ui.Color.from_rgb(0x6e7781u32, 1.0)
+            code_plain: ui.Color.from_rgb(0x1f2328u32, 1.0)
+        }
+    }
+}
+
+pub struct LaidRun {
+    pub text: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub src_start: u64 = 0u64
+    pub src_end: u64 = 0u64
+    pub block_index: u64 = 0u64
+    pub link_index: u64 = NO_LINK
+    pub font: ui.Font = ui.Font {}
+    pub color: ui.Color = ui.Color.clear()
+    pub code_bg: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+    pub selectable: bool = true
+}
+
+@derive(Copy)
+pub struct LaidRect {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub color: ui.Color = ui.Color.clear()
+    pub radius: f32 = 0.0
+    pub border_w: f32 = 0.0
+    pub border_color: ui.Color = ui.Color.clear()
+}
+
+pub struct LaidButton {
+    pub block_key: str = ""
+    pub label: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct LaidTri {
+    pub ax: f32 = 0.0
+    pub ay: f32 = 0.0
+    pub bx: f32 = 0.0
+    pub by: f32 = 0.0
+    pub cx: f32 = 0.0
+    pub cy: f32 = 0.0
+    pub color: ui.Color = ui.Color.clear()
+}
+
+@derive(Copy)
+pub struct LaidStroke {
+    pub ax: f32 = 0.0
+    pub ay: f32 = 0.0
+    pub bx: f32 = 0.0
+    pub by: f32 = 0.0
+    pub cx: f32 = 0.0
+    pub cy: f32 = 0.0
+    pub kind: DStrokeKind = .Line
+    pub color: ui.Color = ui.Color.clear()
+    pub width: f32 = 1.0
+    pub dash_period: f32 = 0.0
+    pub dash_duty: f32 = 1.0
+    pub round_cap: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum DStrokeKind { Line, QuadBezier, Arc }
+
+pub struct ItemLayout {
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub rects: Vec<LaidRect> = []
+    pub runs: Vec<LaidRun> = []
+    pub buttons: Vec<LaidButton> = []
+    pub strokes: Vec<LaidStroke> = []
+    pub tris: Vec<LaidTri> = []
+}
+
+pub fn item_layout(stack_width: f32, height: f32) -> ItemLayout {
+    ItemLayout { width: stack_width, height: height }
+}
+
+priv fn rgba_ui(r: f32, g: f32, b: f32, a: f32) -> ui.Color {
+    ui.Color.srgb(ui.linear_to_srgb_u8(r), ui.linear_to_srgb_u8(g), ui.linear_to_srgb_u8(b), a)
+}
+
+priv fn line_height_base(pt: f32) -> f32 {
+    std.f32.round(pt * 1.5)
+}
+
+priv fn syntax_color(p: Palette, syn: SyntaxKind) -> ui.Color {
+    match syn {
+        .Keyword => p.kw
+        .Type => p.ty
+        .Function => p.fun
+        .Literal => p.lit
+        .Str => p.strc
+        .Comment => p.com
+        .Plain => p.code_plain
+    }
+}
+
+pub fn count_scalars(text: str, a: u64, b: u64) -> u64 {
+    let n = if b <= text.len() { b } else { text.len() }
+    let start = if a <= n { a } else { n }
+    let count: u64 = 0u64
+    let i = start
+    while i < n {
+        let c = text.byte(i)
+        if (c & 0xC0u8) != 0x80u8 { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+pub fn byte_at_scalar(text: str, a: u64, b: u64, k: u64) -> u64 {
+    let n = if b <= text.len() { b } else { text.len() }
+    let start = if a <= n { a } else { n }
+    if k == 0u64 { return start }
+    let count: u64 = 0u64
+    let i = start
+    while i < n {
+        let c = text.byte(i)
+        if (c & 0xC0u8) != 0x80u8 {
+            if count >= k { return i }
+            count += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn map_run_src_start(run: Run, display_off: u64) -> u64 {
+    let disp_len = run.text.len()
+    let src_len = if run.src_end >= run.src_start { run.src_end - run.src_start } else { 0u64 }
+    if disp_len == src_len || disp_len == 0u64 { return run.src_start + std.num.min<u64>(display_off, src_len) }
+    let total = count_scalars(run.text, 0u64, disp_len)
+    if total == 0u64 { return run.src_start }
+    let upto = count_scalars(run.text, 0u64, display_off)
+    let src_scalars = src_len
+    if src_scalars == 0u64 { return run.src_start }
+    let mapped = run.src_start + std.num.min<u64>(src_len - 1u64, (upto * src_len) / total)
+    mapped
+}
+
+priv fn map_run_src_end(run: Run, display_off: u64) -> u64 {
+    let s = map_run_src_start(run, display_off)
+    if s < run.src_start { run.src_start } else if s > run.src_end { run.src_end } else { s }
+}
+
+priv fn run_font(run: Run, base_pt: f32, force_bold: bool, mono: bool) -> ui.Font {
+    let face: u8 = if mono || run.flags.code {
+        ui.FACE_MONO
+    } else if run.flags.bold || force_bold {
+        ui.FACE_BOLD
+    } else if run.flags.italic {
+        ui.FACE_MEDIUM
+    } else {
+        ui.FACE_REGULAR
+    }
+    ui.Font.sized(base_pt, face)
+}
+
+priv fn run_color(run: Run, mono: bool, p: Palette) -> ui.Color {
+    if mono {
+        return syntax_color(p, run.syn)
+    }
+    if run.flags.math_invalid { return p.warning }
+    if run.flags.math { return p.link }
+    if run.link_index != NO_LINK { return p.link }
+    if run.flags.image { return p.muted }
+    if run.flags.code { return p.text }
+    p.text
+}
+
+pub fn push_laid(
+    mut out: Vec<LaidRun>,
+    text: str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    src_start: u64,
+    src_end: u64,
+    block_index: u64,
+    link_index: u64,
+    font: ui.Font,
+    color: ui.Color,
+    code_bg: bool,
+    underline: bool,
+    strike: bool,
+    selectable: bool,
+    mut rects: Vec<LaidRect>,
+    p: Palette,
+) {
+    if text.len() == 0u64 { return }
+    let n = out.len()
+    if n > 0u64 && selectable && out[n - 1u64].selectable && out[n - 1u64].block_index == block_index
+        && out[n - 1u64].link_index == link_index && out[n - 1u64].code_bg == code_bg
+        && out[n - 1u64].underline == underline && out[n - 1u64].strike == strike
+        && out[n - 1u64].font == font && out[n - 1u64].color == color
+        && out[n - 1u64].y == y && std.f32.abs(out[n - 1u64].x + out[n - 1u64].w - x) < 0.5
+        && out[n - 1u64].src_end == src_start && !out[n - 1u64].text.ends_with("\n")
+    {
+        out[n - 1u64].text.push(text)
+        out[n - 1u64].w = out[n - 1u64].w + w
+        out[n - 1u64].src_end = src_end
+        return
+    }
+    out.push(LaidRun {
+        text: text.clone()
+        x: x
+        y: y
+        w: w
+        h: h
+        src_start: src_start
+        src_end: src_end
+        block_index: block_index
+        link_index: link_index
+        font: font
+        color: color
+        code_bg: code_bg
+        underline: underline
+        strike: strike
+        selectable: selectable
+    })
+    if code_bg {
+        rects.push(LaidRect { x: x - 1.0, y: y + 2.0, w: w + 2.0, h: h - 4.0, color: p.code_bg, radius: 3.0 })
+    }
+    if underline {
+        rects.push(LaidRect { x: x, y: y + h - 4.0, w: w, h: 1.0, color: p.link })
+    }
+    if strike {
+        rects.push(LaidRect { x: x, y: y + h * 0.55, w: w, h: 1.0, color: p.muted })
+    }
+}
+
+priv fn next_scalar_end(s: str, i: u64, end: u64) -> u64 {
+    if i >= end { return end }
+    let b = s.byte(i)
+    let want: u64 = if b < 0x80u8 { 1u64 } else if b < 0xE0u8 { 2u64 } else if b < 0xF0u8 { 3u64 } else { 4u64 }
+    let j = i + want
+    if j > end { end } else { j }
+}
+
+/// Place inline flow runs with word wrapping and anywhere splitting for long
+/// tokens. Returns the total block height. `code_mode` preserves leading spaces
+/// and wraps anywhere; `base_pt` controls line height.
+pub fn place_flow(
+    mut v: ui.View<anvil.contracts.Intent>,
+    runs: [Run],
+    x0: f32,
+    y0: f32,
+    max_w: f32,
+    base_pt: f32,
+    force_bold: bool,
+    mono_code: bool,
+    block_index: u64,
+    p: Palette,
+    mut out: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+) -> f32 {
+    let lh = line_height_base(base_pt)
+    let width = if max_w > 20.0 { max_w } else { 20.0 }
+    let cur_x = x0
+    let line_y = y0
+    let line_has = false
+    let total_h = lh
+    let started = false
+    for ri in 0..runs.len() {
+        let run = runs[ri].clone()
+        let font = run_font(run, base_pt, force_bold, mono_code)
+        let color = run_color(run, mono_code, p)
+        let is_underline = run.link_index != NO_LINK && !mono_code
+        let is_strike = run.flags.strike
+        let is_code_bg = run.flags.code && !mono_code
+        if run.flags.math && run.flags.math_native && !run.flags.math_invalid && !mono_code {
+            if try_math_layout(run.math_expr, base_pt) is .Some(mb_in) {
+                let mb = mb_in
+                let f_w = if mb.width > width - 8.0 && width > 16.0 { (width - 8.0) / mb.width } else { 1.0 }
+                if f_w < 1.0 { math_scale_box(mut mb, f_w) }
+                let bw = mb.width + 4.0
+                let box_h = mb.ascent + mb.descent + 4.0
+                if box_h > lh {
+                    let delta = box_h - lh
+                    lh = box_h
+                    total_h = total_h + delta
+                }
+                if line_has && cur_x + bw > x0 + width + 0.01 {
+                    line_y = line_y + lh
+                    total_h = total_h + lh
+                    cur_x = x0
+                    line_has = false
+                    started = true
+                }
+                let cand = line_y + lh * 0.78
+                let need = line_y + mb.ascent + 2.0
+                let base_want = if cand > need { cand } else { need }
+                let cap = line_y + lh - mb.descent - 1.0
+                let baseline = if base_want <= cap { base_want } else { cap }
+                math_emit_box(mb, cur_x + 2.0, baseline, p.text, block_index, run.src_start, run.src_end, mut out, mut rects)
+                cur_x = cur_x + bw
+                line_has = true
+                started = true
+                continue
+            }
+        }
+        let text = run.text.clone()
+        let n = text.len()
+        let off = 0u64
+        while off < n {
+            let b = text.byte(off)
+            if b == '\n' {
+                if !started { total_h = total_h + lh }
+                line_y = line_y + lh
+                cur_x = x0
+                line_has = false
+                started = true
+                off += 1u64
+                continue
+            }
+            if !mono_code && is_space_b(b) {
+                let ws = off
+                while off < n && (text.byte(off) == ' ' || text.byte(off) == '\t') { off += 1u64 }
+                let tok = text[ws..off].clone()
+                let tw = v.measure_text(tok, font)
+                if !line_has {
+                    // Drop leading spaces on wrapped flow lines (but keep trailing source mapping).
+                    continue
+                }
+                if cur_x + tw <= x0 + width + 0.01 {
+                    let ss = map_run_src_start(run, ws)
+                    let se = map_run_src_end(run, off)
+                    push_laid(mut out, tok, cur_x, line_y, tw, lh, ss, se, block_index, run.link_index, font, color, is_code_bg, is_underline, is_strike, true, mut rects, p)
+                    cur_x = cur_x + tw
+                } else {
+                    line_y = line_y + lh
+                    total_h = total_h + lh
+                    cur_x = x0
+                    line_has = false
+                    started = true
+                }
+                continue
+            }
+            if mono_code && is_space_b(b) {
+                let ws = off
+                while off < n && (text.byte(off) == ' ' || text.byte(off) == '\t') { off += 1u64 }
+                let tok = text[ws..off].clone()
+                let tw = v.measure_text(tok, font)
+                if cur_x + tw > x0 + width + 0.01 && cur_x > x0 {
+                    line_y = line_y + lh
+                    total_h = total_h + lh
+                    cur_x = x0
+                    line_has = false
+                }
+                let ss = map_run_src_start(run, ws)
+                let se = map_run_src_end(run, off)
+                push_laid(mut out, tok, cur_x, line_y, tw, lh, ss, se, block_index, run.link_index, font, color, false, is_underline, is_strike, true, mut rects, p)
+                cur_x = cur_x + tw
+                line_has = true
+                started = true
+                continue
+            }
+            if mono_code {
+                // One code line segment: fit as much as possible, wrap anywhere.
+                let seg_end = find_newline(text, off, n)
+                let pos = off
+                while pos < seg_end {
+                    let remaining = x0 + width - cur_x
+                    if remaining < 1.0 && (line_has || cur_x > x0) {
+                        line_y = line_y + lh
+                        total_h = total_h + lh
+                        cur_x = x0
+                        line_has = false
+                        started = true
+                    }
+                    let avail = x0 + width - cur_x
+                    let take_end = fit_prefix_end(mut v, text, pos, seg_end, font, avail)
+                    let chunk = text[pos..take_end].clone()
+                    let cw = v.measure_text(chunk, font)
+                    let ss = map_run_src_start(run, pos)
+                    let se = map_run_src_end(run, take_end)
+                    push_laid(mut out, chunk, cur_x, line_y, cw, lh, ss, se, block_index, run.link_index, font, color, false, is_underline, is_strike, true, mut rects, p)
+                    cur_x = cur_x + cw
+                    line_has = true
+                    started = true
+                    pos = take_end
+                    if pos < seg_end {
+                        line_y = line_y + lh
+                        total_h = total_h + lh
+                        cur_x = x0
+                        line_has = false
+                    }
+                }
+                off = seg_end
+                continue
+            }
+            // Flow word token.
+            let ws = off
+            while off < n {
+                let c = text.byte(off)
+                if c == ' ' || c == '\t' || c == '\n' { break }
+                off += 1u64
+            }
+            let tok = text[ws..off].clone()
+            let tw = v.measure_text(tok, font)
+            if line_has && cur_x + tw > x0 + width + 0.01 {
+                line_y = line_y + lh
+                total_h = total_h + lh
+                cur_x = x0
+                line_has = false
+                started = true
+            }
+            if tw <= width {
+                let ss = map_run_src_start(run, ws)
+                let se = map_run_src_end(run, off)
+                push_laid(mut out, tok, cur_x, line_y, tw, lh, ss, se, block_index, run.link_index, font, color, is_code_bg, is_underline, is_strike, true, mut rects, p)
+                cur_x = cur_x + tw
+                line_has = true
+                started = true
+                continue
+            }
+            // Long token: split on scalar boundaries across lines.
+            let pos = ws
+            while pos < off {
+                if cur_x > x0 && x0 + width - cur_x < 1.0 {
+                    line_y = line_y + lh
+                    total_h = total_h + lh
+                    cur_x = x0
+                    line_has = false
+                    started = true
+                }
+                let avail = x0 + width - cur_x
+                let take_end = fit_prefix_end(mut v, text, pos, off, font, avail)
+                let chunk = text[pos..take_end].clone()
+                let cw = v.measure_text(chunk, font)
+                let ss = map_run_src_start(run, pos)
+                let se = map_run_src_end(run, take_end)
+                push_laid(mut out, chunk, cur_x, line_y, cw, lh, ss, se, block_index, run.link_index, font, color, is_code_bg, is_underline, is_strike, true, mut rects, p)
+                cur_x = cur_x + cw
+                line_has = true
+                started = true
+                pos = take_end
+                if pos < off {
+                    line_y = line_y + lh
+                    total_h = total_h + lh
+                    cur_x = x0
+                    line_has = false
+                }
+            }
+        }
+    }
+    let _ = line_has
+    total_h
+}
+
+priv fn find_newline(text: str, from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && text.byte(i) != '\n' { i += 1u64 }
+    i
+}
+
+priv fn fit_prefix_end(mut v: ui.View<anvil.contracts.Intent>, text: str, from: u64, end: u64, font: ui.Font, avail: f32) -> u64 {
+    if from >= end { return end }
+    let whole_w = v.measure_text(text[from..end], font)
+    if whole_w <= avail || avail <= 0.0 && from + 1u64 >= end {
+        if whole_w <= avail { return end }
+    }
+    let total_sc = count_scalars(text, from, end)
+    if total_sc <= 1u64 { return next_scalar_end(text, from, end) }
+    let lo: u64 = 1u64
+    let hi: u64 = total_sc
+    let best: u64 = 1u64
+    while lo <= hi {
+        let mid = (lo + hi) / 2u64
+        let b = byte_at_scalar(text, from, end, mid)
+        let w = v.measure_text(text[from..b], font)
+        if w <= avail {
+            best = mid
+            lo = mid + 1u64
+        } else {
+            if mid == 0u64 { break }
+            hi = mid - 1u64
+        }
+    }
+    let bbest = byte_at_scalar(text, from, end, best)
+    if bbest <= from { next_scalar_end(text, from, end) } else { bbest }
+}
+
+priv fn block_indent_px(block: MdBlock) -> f32 {
+    let q = std.num.min<u64>(block.quote_depth, 8u64).to_f32() * 12.0
+    let ind = std.num.min<u64>(block.indent_cols, 24u64).to_f32() * 6.0
+    q + ind
+}
+
+priv fn block_gap(block: MdBlock) -> f32 {
+    if block.marker.len() > 0u64 || block.indent_cols > 0u64 { 5.0 } else { 10.0 }
+}
+
+priv fn layout_rule(
+    x0: f32,
+    y0: f32,
+    content_w: f32,
+    mut rects: Vec<LaidRect>,
+    p: Palette,
+) -> f32 {
+    rects.push(LaidRect { x: x0, y: y0 + 5.0, w: content_w, h: 1.0, color: p.border })
+    13.0
+}
+
+priv fn layout_code_card(
+    mut v: ui.View<anvil.contracts.Intent>,
+    block: MdBlock,
+    block_index: u64,
+    y0: f32,
+    pad_x: f32,
+    content_w: f32,
+    now: f64,
+    copied: bool,
+    p: Palette,
+    mut out: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+    mut buttons: Vec<LaidButton>,
+) -> f32 {
+    let header_h: f32 = 28.0
+    let bottom_pad: f32 = 10.0
+    let top_pad: f32 = 8.0
+    let code_x = pad_x + 12.0
+    let code_w = content_w - 24.0
+    let code_pt: f32 = 12.5
+    let lh = line_height_base(code_pt)
+    // Header label.
+    let lang_label = if block.open { "${block.language} · streaming" } else { block.language.clone() }
+    let hfont = ui.Font.sized(11.0, ui.FACE_MONO)
+    let hw = v.measure_text(lang_label, hfont)
+    push_laid(mut out, lang_label, pad_x + 10.0, y0 + 6.0, hw, 18.0, block.start, block.start, block_index, NO_LINK, hfont, p.muted, false, false, false, false, mut rects, p)
+    // Measure code height first by running placement into scratch? We place directly
+    // then compute height from last run / line count using a scratch layout to be exact.
+    let scratch_runs: Vec<LaidRun> = []
+    let scratch_rects: Vec<LaidRect> = []
+    let code_h = place_flow(mut v, block.runs, code_x, y0 + header_h + 4.0, code_w, code_pt, false, true, block_index, p, mut scratch_runs, mut scratch_rects)
+    for r in move scratch_runs { out.push(r) }
+    for r in move scratch_rects { rects.push(r) }
+    let total_h = header_h + 4.0 + code_h + top_pad + bottom_pad
+    rects.push(LaidRect {
+        x: pad_x
+        y: y0
+        w: content_w
+        h: total_h
+        color: p.code_bg
+        radius: 6.0
+        border_w: 1.0
+        border_color: p.code_border
+    })
+    let label = if copied { "Copied" } else { "Copy code" }
+    buttons.push(LaidButton {
+        block_key: block.key.clone()
+        label: label.clone()
+        x: pad_x + content_w - 88.0
+        y: y0 + 4.0
+        w: 80.0
+        h: 22.0
+    })
+    let _ = now
+    total_h
+}
+
+priv fn layout_fallback_card(
+    mut v: ui.View<anvil.contracts.Intent>,
+    block: MdBlock,
+    block_index: u64,
+    y0: f32,
+    pad_x: f32,
+    content_w: f32,
+    p: Palette,
+    mut out: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+) -> f32 {
+    let header_h: f32 = 26.0
+    let code_x = pad_x + 12.0
+    let code_w = content_w - 24.0
+    let code_pt: f32 = 12.5
+    let label = if block.kind is .Math {
+        if block.open { "math · source (unfinished)" }
+        else if block.parity is .Invalid { "math · source (unsupported)" }
+        else { "math · source fallback" }
+    } else {
+        if block.open { "mermaid · source (streaming)" }
+        else { "mermaid · source fallback" }
+    }
+    let hfont = ui.Font.sized(11.0, ui.FACE_MONO)
+    let hw = v.measure_text(label, hfont)
+    push_laid(mut out, label, pad_x + 10.0, y0 + 5.0, hw, 18.0, block.start, block.start, block_index, NO_LINK, hfont, p.warning, false, false, false, false, mut rects, p)
+    let synthetic: Vec<Run> = []
+    let body_len = block.code.len()
+    if body_len > 0u64 {
+        synthetic.push(Run {
+            text: block.code.clone()
+            src_start: block.code_src_start
+            src_end: block.code_src_start + body_len
+            syn: .Plain
+        })
+    }
+    let code_h = place_flow(mut v, synthetic, code_x, y0 + header_h + 4.0, code_w, code_pt, false, true, block_index, p, mut out, mut rects)
+    let total_h = header_h + 4.0 + code_h + 12.0
+    rects.push(LaidRect {
+        x: pad_x
+        y: y0
+        w: content_w
+        h: total_h
+        color: p.math_bg
+        radius: 6.0
+        border_w: 1.0
+        border_color: p.border
+    })
+    total_h
+}
+
+pub fn mermaid_scene_for(code: str, dark: bool, max_width: f32) -> Option<mermaid.Scene> {
+    let base_style = if dark { mermaid.Style.dark() } else { mermaid.Style.light() }
+    let style = mermaid.Style { max_width: if max_width > 120.0 { max_width } else { 680.0 }, ..base_style }
+    let parsed = mermaid.parse(code) catch { err => { let _ = err; return .None } }
+    let scene = mermaid.layout(parsed, style) catch { err => { let _ = err; return .None } }
+    .Some(scene)
+}
+
+priv fn diagram_kind_label(kind: mermaid.DiagramKind) -> str {
+    match kind {
+        .Flowchart => "Flowchart"
+        .Sequence => "Sequence diagram"
+        .State => "State diagram"
+        .Pie => "Pie chart"
+        .Class => "Class diagram"
+    }
+}
+
+priv fn layout_mermaid(
+    mut v: ui.View<anvil.contracts.Intent>,
+    block: MdBlock,
+    scene: mermaid.Scene,
+    block_index: u64,
+    y0: f32,
+    pad_x: f32,
+    content_w: f32,
+    p: Palette,
+    mut out: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+    mut strokes: Vec<LaidStroke>,
+    mut tris: Vec<LaidTri>,
+) -> f32 {
+    if scene.strokes.len() > ui.canvas.CTX_STROKES || scene.tris.len() > ui.canvas.CTX_TRIS {
+        return layout_fallback_card(mut v, block, block_index, y0, pad_x, content_w, p, mut out, mut rects)
+    }
+    let sw = if scene.width > 1.0 { scene.width } else { 1.0 }
+    let sh = if scene.height > 1.0 { scene.height } else { 1.0 }
+    let scale = if sw > content_w { content_w / sw } else { 1.0 }
+    if scale < 0.4 {
+        return layout_fallback_card(mut v, block, block_index, y0, pad_x, content_w, p, mut out, mut rects)
+    }
+    let title_opt = scene.title.clone()
+    let caption = match title_opt {
+        .Some(t) => "${diagram_kind_label(scene.kind)} · ${t}"
+        .None => diagram_kind_label(scene.kind).clone()
+    }
+    let cap_font = ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+    let cap_w = v.measure_text(caption, cap_font)
+    push_laid(mut out, caption, pad_x + 10.0, y0 + 6.0, cap_w, 18.0, block.start, block.end, block_index, NO_LINK, cap_font, p.muted, false, false, false, false, mut rects, p)
+    let diagram_y = y0 + 30.0
+    let avail_w = content_w - 16.0
+    let base_x = pad_x + 8.0
+    let diagram_h = sh * scale
+    let total_h = 30.0 + diagram_h + 14.0
+    rects.push(LaidRect {
+        x: pad_x
+        y: y0
+        w: content_w
+        h: total_h
+        color: p.surface
+        radius: 6.0
+        border_w: 1.0
+        border_color: p.border
+    })
+    // Fills (quads).
+    for li in 0..4u64 {
+        let layer = li.to_u8()
+        for fi in 0..scene.fills.len() {
+            match scene.fills[fi] {
+                .Rect { x, y, w, h, radius, corners, color, layer: fl } => {
+                    if fl == layer {
+                        let (cw, ch) = (w * scale, h * scale)
+                        if cw > 0.0 && ch > 0.0 {
+                            let rad = if corners is .Sharp { 0.0 } else { radius * scale }
+                            rects.push(LaidRect {
+                                x: base_x + x * scale
+                                y: diagram_y + y * scale
+                                w: cw
+                                h: ch
+                                color: rgba_ui(color.r, color.g, color.b, color.a)
+                                radius: rad
+                            })
+                        }
+                    }
+                }
+                .Tris { from, len, color, layer: fl } => {
+                    if fl == layer {
+                        let ucol = rgba_ui(color.r, color.g, color.b, color.a)
+                        let start = from.to_u64()
+                        let count = len.to_u64()
+                        for ti in 0..count {
+                            let idx = start + ti
+                            if idx < scene.tris.len() {
+                                let tr = scene.tris[idx]
+                                tris.push(LaidTri {
+                                    ax: base_x + tr.a.x * scale
+                                    ay: diagram_y + tr.a.y * scale
+                                    bx: base_x + tr.b.x * scale
+                                    by: diagram_y + tr.b.y * scale
+                                    cx: base_x + tr.c.x * scale
+                                    cy: diagram_y + tr.c.y * scale
+                                    color: ucol
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Strokes.
+    for li in 0..4u64 {
+        let layer = li.to_u8()
+        for si in 0..scene.strokes.len() {
+            let st = scene.strokes[si]
+            if st.layer == layer {
+                let kind: DStrokeKind = match st.kind {
+                    .Line => .Line
+                    .QuadBezier => .QuadBezier
+                    .Arc => .Arc
+                }
+                strokes.push(LaidStroke {
+                    ax: base_x + st.p0.x * scale
+                    ay: diagram_y + st.p0.y * scale
+                    bx: base_x + st.p1.x * scale
+                    by: diagram_y + st.p1.y * scale
+                    cx: if kind is .Arc { st.ctrl.x } else { base_x + st.ctrl.x * scale }
+                    cy: if kind is .Arc { st.ctrl.y } else { diagram_y + st.ctrl.y * scale }
+                    kind: kind
+                    color: rgba_ui(st.color.r, st.color.g, st.color.b, st.color.a)
+                    width: st.width * scale
+                    dash_period: st.dash_period * scale
+                    dash_duty: st.dash_duty
+                    round_cap: st.round_cap
+                })
+            }
+        }
+    }
+    // Labels.
+    for li in 0..scene.labels.len() {
+        let text = scene.labels[li].text.clone()
+        if text.len() == 0u64 { continue }
+        let fs = scene.labels[li].font
+        let pt = std.num.clamp<f32>(fs.size_pt * scale, 7.0, 18.0)
+        let face: u8 = if fs.mono { ui.FACE_MONO } else if fs.weight >= 600u16 { ui.FACE_BOLD } else if fs.weight >= 500u16 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+        let ualign: ui.TextAlign = match scene.labels[li].align {
+            .Left => ui.TextAlign.Left
+            .Center => ui.TextAlign.Center
+            .Right => ui.TextAlign.Right
+        }
+        let lfont = ui.Font.aligned(pt, face, ualign)
+        let lx = base_x + scene.labels[li].x * scale
+        let ly = diagram_y + scene.labels[li].y * scale
+        let lw = scene.labels[li].w * scale
+        let lh = scene.labels[li].h * scale
+        let lc = scene.labels[li].color
+        let lcolor = rgba_ui(lc.r, lc.g, lc.b, lc.a)
+        out.push(LaidRun {
+            text: text
+            x: lx
+            y: ly
+            w: lw
+            h: lh
+            src_start: block.start
+            src_end: block.start
+            block_index: block_index
+            link_index: NO_LINK
+            font: lfont
+            color: lcolor
+            selectable: false
+        })
+    }
+    let _ = avail_w
+    total_h
+}
+
+priv fn layout_math_block(
+    mut v: ui.View<anvil.contracts.Intent>,
+    block: MdBlock,
+    block_index: u64,
+    y0: f32,
+    pad_x: f32,
+    content_w: f32,
+    p: Palette,
+    mut out: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+) -> f32 {
+    let mb_opt = try_math_layout(block.code, 15.0)
+    if mb_opt is .None {
+        return layout_fallback_card(mut v, block, block_index, y0, pad_x, content_w, p, mut out, mut rects)
+    }
+    let .Some(mb) = mb_opt else {
+        return layout_fallback_card(mut v, block, block_index, y0, pad_x, content_w, p, mut out, mut rects)
+    }
+    let max_w = content_w - 36.0
+    if mb.width > max_w && max_w > 20.0 {
+        math_scale_box(mut mb, max_w / mb.width)
+    }
+    let header_h: f32 = 26.0
+    let total_h = header_h + mb.ascent + mb.descent + 24.0
+    rects.push(LaidRect {
+        x: pad_x
+        y: y0
+        w: content_w
+        h: total_h
+        color: p.math_bg
+        radius: 6.0
+        border_w: 1.0
+        border_color: p.border
+    })
+    let cap_font = ui.Font.sized(11.0, ui.FACE_MONO)
+    let cap_w = v.measure_text("math", cap_font)
+    push_laid(mut out, "math".clone(), pad_x + 10.0, y0 + 5.0, cap_w, 18.0, block.start, block.start, block_index, NO_LINK, cap_font, p.muted, false, false, false, false, mut rects, p)
+    let baseline = y0 + header_h + 4.0 + mb.ascent
+    let cx = pad_x + (content_w - mb.width) * 0.5
+    let x0 = if cx > pad_x + 8.0 { cx } else { pad_x + 8.0 }
+    math_emit_box(mb, x0, baseline, p.text, block_index, block.start, block.end, mut out, mut rects)
+    total_h
+}
+
+priv fn layout_table(
+    mut v: ui.View<anvil.contracts.Intent>,
+    block: MdBlock,
+    block_index: u64,
+    y0: f32,
+    pad_x: f32,
+    content_w: f32,
+    p: Palette,
+    mut out: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+) -> f32 {
+    let ncols = block.header.len()
+    if ncols == 0u64 { return 0.0 }
+    let desired: Vec<f32> = []
+    for c in 0..ncols {
+        let w: f32 = 24.0
+        for ri in 0..block.header[c].runs.len() {
+            let r = block.header[c].runs[ri].clone()
+            let f = run_font(r, 13.0, true, false)
+            w += v.measure_text(r.text, f)
+        }
+        for row_i in 0..block.rows.len() {
+            if c < block.rows[row_i].cells.len() {
+                let cw: f32 = 24.0
+                for ri in 0..block.rows[row_i].cells[c].runs.len() {
+                    let r = block.rows[row_i].cells[c].runs[ri].clone()
+                    let f = run_font(r, 13.0, false, false)
+                    cw += v.measure_text(r.text, f)
+                }
+                if cw > w { w = cw }
+            }
+        }
+        if w < 48.0 { w = 48.0 }
+        if w > 300.0 { w = 300.0 }
+        desired.push(w)
+    }
+    let sum: f32 = 0.0
+    for c in 0..ncols { sum += desired[c] }
+    let col_ws: Vec<f32> = []
+    if sum <= content_w {
+        for c in 0..ncols { col_ws.push(desired[c]) }
+    } else {
+        let equal = content_w / ncols.to_f32()
+        if equal < 40.0 {
+            for _ in 0..ncols { col_ws.push(equal) }
+        } else {
+            let resum: f32 = 0.0
+            for c in 0..ncols {
+                let scaled = desired[c] * content_w / sum
+                let clamped = if scaled < 36.0 { 36.0 } else { scaled }
+                col_ws.push(clamped)
+                resum += clamped
+            }
+            if resum > content_w + 0.5 {
+                for c in 0..ncols {
+                    col_ws[c] = col_ws[c] * content_w / resum
+                }
+            }
+        }
+    }
+    let col_x: Vec<f32> = []
+    let xx = pad_x
+    for c in 0..ncols {
+        col_x.push(xx)
+        xx += col_ws[c]
+    }
+    let table_w = xx - pad_x
+    let row_y = y0
+    // Header row.
+    let header_h = layout_table_row(mut v, block, block_index, true, row_y, col_x, col_ws, ncols, p, mut out, mut rects)
+    rects.push(LaidRect { x: pad_x, y: row_y, w: table_w, h: header_h, color: p.table_header })
+    // Re-place header runs? rect added after runs still paints behind text because paint_rect before paint_text.
+    row_y += header_h
+    rects.push(LaidRect { x: pad_x, y: row_y - 1.0, w: table_w, h: 1.0, color: p.border })
+    for r in 0..block.rows.len() {
+        let rh = layout_table_cells(mut v, block.rows[r].clone(), block_index, row_y, col_x, col_ws, ncols, p, mut out, mut rects)
+        row_y += rh
+        rects.push(LaidRect { x: pad_x, y: row_y - 1.0, w: table_w, h: 1.0, color: p.border })
+    }
+    // Vertical borders.
+    let total_h = row_y - y0
+    let cx = pad_x
+    for c in 0..ncols {
+        rects.push(LaidRect { x: cx, y: y0, w: 1.0, h: total_h, color: p.border })
+        cx += col_ws[c]
+    }
+    rects.push(LaidRect { x: pad_x + table_w, y: y0, w: 1.0, h: total_h, color: p.border })
+    total_h
+}
+
+priv fn layout_table_row(
+    mut v: ui.View<anvil.contracts.Intent>,
+    block: MdBlock,
+    block_index: u64,
+    header: bool,
+    row_y: f32,
+    col_x: Vec<f32>,
+    col_ws: Vec<f32>,
+    ncols: u64,
+    p: Palette,
+    mut out: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+) -> f32 {
+    let max_h: f32 = 26.0
+    for c in 0..ncols {
+        if c < block.header.len() {
+            let ch = place_flow(mut v, block.header[c].runs, col_x[c] + 5.0, row_y + 5.0, col_ws[c] - 10.0, 13.0, header, false, block_index, p, mut out, mut rects)
+            if ch + 10.0 > max_h { max_h = ch + 10.0 }
+        }
+    }
+    max_h
+}
+
+priv fn layout_table_cells(
+    mut v: ui.View<anvil.contracts.Intent>,
+    row: TableRow,
+    block_index: u64,
+    row_y: f32,
+    col_x: Vec<f32>,
+    col_ws: Vec<f32>,
+    ncols: u64,
+    p: Palette,
+    mut out: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+) -> f32 {
+    let max_h: f32 = 26.0
+    for c in 0..ncols {
+        if c < row.cells.len() {
+            let ch = place_flow(mut v, row.cells[c].runs, col_x[c] + 5.0, row_y + 5.0, col_ws[c] - 10.0, 13.0, false, false, block_index, p, mut out, mut rects)
+            if ch + 10.0 > max_h { max_h = ch + 10.0 }
+        }
+    }
+    max_h
+}
+
+priv fn selection_range(s: State, item_key: str) -> Option<(u64, u64)> {
+    if s.selection is .Some(sel) {
+        if sel.item_key == item_key {
+            let a = sel.anchor
+            let b = sel.head
+            if a <= b { return .Some((a, b)) }
+            return .Some((b, a))
+        }
+    }
+    .None
+}
+
+pub fn layout_item(
+    mut v: ui.View<anvil.contracts.Intent>,
+    s: State,
+    item_i: u64,
+    frame_width: f32,
+    dark: bool,
+    now: f64,
+) -> ItemLayout {
+    let stack_w = if frame_width > 1.0 { frame_width } else { 752.0 }
+    let pad_x: f32 = 16.0
+    let content_w = if stack_w > 64.0 {
+        let avail = stack_w - 32.0
+        if avail > 736.0 { 736.0 } else { avail }
+    } else {
+        320.0
+    }
+    let p = palette(dark)
+    let runs: Vec<LaidRun> = []
+    let rects: Vec<LaidRect> = []
+    let buttons: Vec<LaidButton> = []
+    let strokes: Vec<LaidStroke> = []
+    let tris: Vec<LaidTri> = []
+    let cur_y: f32 = 12.0
+    let nblocks = s.items[item_i].blocks.len()
+    for bi in 0..nblocks {
+        let block = s.items[item_i].blocks[bi].clone()
+        let indent_px = block_indent_px(block)
+        let avail_w = if content_w - indent_px > 80.0 { content_w - indent_px } else { 80.0 }
+        let x0 = pad_x + indent_px
+        let quote_start = rects.len()
+        if block.quote_depth > 0u64 {
+            let qx = pad_x + block.quote_depth.to_f32() * 8.0
+            let qw = if content_w > qx - pad_x { content_w - (qx - pad_x) } else { 40.0 }
+            rects.push(LaidRect { x: qx, y: cur_y, w: qw, h: 0.0, color: p.quote_bg })
+            for qi in 0..block.quote_depth {
+                rects.push(LaidRect { x: pad_x + qi.to_f32() * 8.0, y: cur_y, w: 3.0, h: 0.0, color: p.border })
+            }
+        }
+        let quote_end = rects.len()
+        let bh: f32 = 0.0
+        match block.kind {
+            .Heading => {
+                let pt: f32 = if block.heading_level == 1u64 { 22.0 } else if block.heading_level == 2u64 { 19.0 } else if block.heading_level == 3u64 { 16.0 } else { 14.0 }
+                bh = place_flow(mut v, block.runs, x0, cur_y, avail_w, pt, true, false, bi, p, mut runs, mut rects)
+            }
+            .Paragraph | .RawText => {
+                bh = place_flow(mut v, block.runs, x0, cur_y, avail_w, 13.0, false, false, bi, p, mut runs, mut rects)
+            }
+            .Rule => {
+                bh = layout_rule(x0, cur_y, avail_w, mut rects, p)
+            }
+            .Code => {
+                let copied = s.copied_block == block.key && now < s.copied_until
+                bh = layout_code_card(mut v, block, bi, cur_y, pad_x, content_w, now, copied, p, mut runs, mut rects, mut buttons)
+            }
+            .Math => {
+                if block.parity is .Rendered {
+                    bh = layout_math_block(mut v, block, bi, cur_y, pad_x, content_w, p, mut runs, mut rects)
+                } else {
+                    bh = layout_fallback_card(mut v, block, bi, cur_y, pad_x, content_w, p, mut runs, mut rects)
+                }
+            }
+            .Mermaid => {
+                if block.parity is .Rendered {
+                    let scene_opt = if dark { block.diagram_dark.clone() } else { block.diagram_light.clone() }
+                    if scene_opt is .Some(scene) {
+                        bh = layout_mermaid(mut v, block, scene, bi, cur_y, pad_x, content_w, p, mut runs, mut rects, mut strokes, mut tris)
+                    } else {
+                        bh = layout_fallback_card(mut v, block, bi, cur_y, pad_x, content_w, p, mut runs, mut rects)
+                    }
+                } else {
+                    bh = layout_fallback_card(mut v, block, bi, cur_y, pad_x, content_w, p, mut runs, mut rects)
+                }
+            }
+            .Table => {
+                bh = layout_table(mut v, block, bi, cur_y, pad_x, content_w, p, mut runs, mut rects)
+            }
+        }
+        if block.marker.len() > 0u64 {
+            let mfont = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+            let mw = v.measure_text(block.marker, mfont)
+            push_laid(mut runs, block.marker.clone(), pad_x + indent_px, cur_y, mw, 20.0, block.start, block.start, bi, NO_LINK, mfont, p.muted, false, false, false, false, mut rects, p)
+        }
+        if block.quote_depth > 0u64 {
+            for k in quote_start..quote_end { rects[k].h = bh }
+        }
+        cur_y += bh + block_gap(block)
+    }
+    let height = if nblocks == 0u64 { 1.0 } else { cur_y + 6.0 }
+    if selection_range(s, s.items[item_i].key) is .Some(rng) {
+        let lo = rng.0
+        let hi = rng.1
+        if hi > lo {
+            let sel_color = p.selection
+            for ri in 0..runs.len() {
+                let r = runs[ri].clone()
+                if !r.selectable || r.src_end <= r.src_start { continue }
+                if r.src_end <= lo || r.src_start >= hi { continue }
+                let rs = r.src_start
+                let re = r.src_end
+                let o0 = if lo > rs { lo } else { rs }
+                let o1 = if hi < re { hi } else { re }
+                let span = re - rs
+                let f0 = (o0 - rs).to_f32() / span.to_f32()
+                let f1 = (o1 - rs).to_f32() / span.to_f32()
+                let hx = r.x + r.w * f0
+                let hw = r.w * (f1 - f0)
+                if hw > 0.1 {
+                    rects.push(LaidRect { x: hx, y: r.y + 1.0, w: hw, h: r.h - 2.0, color: sel_color, radius: 2.0 })
+                }
+            }
+        }
+    }
+    ItemLayout {
+        width: stack_w
+        height: height
+        rects: move rects
+        runs: move runs
+        buttons: move buttons
+        strokes: move strokes
+        tris: move tris
+    }
+}
+
+pub fn hit_test_layout(lay: ItemLayout, source: str, x: f32, y: f32) -> Hit {
+    let best: u64 = NO_LINK
+    let best_score: f32 = 1.0e30
+    for i in 0..lay.runs.len() {
+        let r = lay.runs[i].clone()
+        if !r.selectable { continue }
+        let dy: f32 = if y < r.y { r.y - y } else if y > r.y + r.h { y - (r.y + r.h) } else { 0.0 }
+        let dx: f32 = if x < r.x { r.x - x } else if x > r.x + r.w { x - (r.x + r.w) } else { 0.0 }
+        let score = dy * 1000.0 + dx
+        if score < best_score {
+            best_score = score
+            best = i
+        }
+    }
+    if best == NO_LINK {
+        return Hit { offset: 0u64, block_index: 0u64, link_index: NO_LINK }
+    }
+    let r = lay.runs[best].clone()
+    let frac: f32 = if r.w > 0.001 { std.f32.clamp((x - r.x) / r.w, 0.0, 1.0) } else { 0.0 }
+    let disp_sc = count_scalars(r.text, 0u64, r.text.len())
+    let want_sc = std.f32.round(frac * disp_sc.to_f32()).to_u64()
+    let span_src = if r.src_end >= r.src_start { r.src_end - r.src_start } else { 0u64 }
+    let src_sc = count_scalars(source, r.src_start, r.src_end)
+    let k = if disp_sc == 0u64 { 0u64 } else { (want_sc * src_sc) / disp_sc }
+    let off = if src_sc > 0u64 { byte_at_scalar(source, r.src_start, r.src_end, k) } else { r.src_start }
+    let _ = span_src
+    Hit { offset: off, block_index: r.block_index, link_index: r.link_index }
+}

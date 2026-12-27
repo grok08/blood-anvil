@@ -1,0 +1,289 @@
+namespace anvil.rich
+
+// Revision 2 update/receive surface plus selection, copy and link actions.
+
+priv fn rich_intent(control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate { owner: .Rich, control: control.clone(), value: value.clone() }
+}
+
+priv fn route_intent(owner: anvil.contracts.Feature, control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate { owner: owner, control: control.clone(), value: value.clone() }
+}
+
+priv fn report_fault(kind: anvil.contracts.FaultKind, message: str) -> anvil.contracts.Effect {
+    anvil.contracts.Effect.Report(anvil.contracts.Fault { kind: kind, message: message.clone() })
+}
+
+priv fn strip_prefix(control: str, prefix: str) -> Option<str> {
+    if control.len() >= prefix.len() && control.starts_with(prefix) {
+        return .Some(control[prefix.len()..].clone())
+    }
+    .None
+}
+
+priv fn parse_u64_or_zero(text: str) -> u64 {
+    std.num.parse_u64(text) ?? 0u64
+}
+
+priv fn split_colon(value: str) -> (u64, u64) {
+    let at = value.find(":") ?? 18446744073709551615u64
+    if at == 18446744073709551615u64 { return (0u64, 0u64) }
+    let a = parse_u64_or_zero(value[0u64..at])
+    let b = parse_u64_or_zero(value[at + 1u64..])
+    (a, b)
+}
+
+priv fn expire_copy(mut s: State, now: f64) {
+    if s.copied_block.len() > 0u64 && now >= s.copied_until {
+        s.copied_block = ""
+        s.copied_until = 0.0
+    }
+}
+
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    expire_copy(mut s, frame.now_seconds)
+    match intent {
+        .Activate { owner, control, value } => {
+            if owner is .Rich {
+                handle_activate(mut s, control, value, frame.now_seconds, mut effects)
+            }
+        }
+        .Tick(now) => {
+            expire_copy(mut s, now)
+        }
+        _ => {}
+    }
+    effects
+}
+
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, _frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if msg.owner is .Rich {
+        if msg.reply is .Failed(fault) {
+            s.last_fault = .Some(fault.clone())
+            s.revision += 1u64
+        }
+    }
+    effects
+}
+
+priv fn select_all_item(mut s: State, item_key: str) {
+    if item_index(s, item_key) is .Some(i) {
+        let n = s.items[i].source.len()
+        s.selection = .Some(Selection { item_key: item_key.clone(), anchor: 0u64, head: n })
+        s.selection_dragging = false
+        s.focus_item = item_key.clone()
+        s.revision += 1u64
+    }
+}
+
+priv fn copy_source_item(mut s: State, item_key: str, mut effects: Vec<anvil.contracts.Effect>) {
+    if item_index(s, item_key) is .Some(i) {
+        let text = s.items[i].source.clone()
+        s.last_copied = text.clone()
+        effects.push(anvil.contracts.Effect.Copy(text))
+    } else {
+        effects.push(report_fault(.InvalidRequest, "rich copy source target not found"))
+    }
+}
+
+priv fn copy_selection_or_source(mut s: State, item_key: str, mut effects: Vec<anvil.contracts.Effect>) {
+    let key = if item_key.len() > 0u64 { item_key.clone() } else { s.focus_item.clone() }
+    if key.len() == 0u64 {
+        effects.push(report_fault(.InvalidRequest, "rich copy target not found"))
+        return
+    }
+    let copied = false
+    if selection_item_key(s) == key {
+        if selection_text(s) is .Some(text) {
+            s.last_copied = text.clone()
+            effects.push(anvil.contracts.Effect.Copy(text))
+            copied = true
+        }
+    }
+    if !copied {
+        copy_source_item(mut s, key, mut effects)
+    }
+}
+
+priv fn copy_code_block(mut s: State, item_key: str, block_key: str, now: f64, mut effects: Vec<anvil.contracts.Effect>) {
+    if item_index(s, item_key) is .None {
+        effects.push(report_fault(.InvalidRequest, "rich copy target item not found"))
+        return
+    }
+    let ii = item_index(s, item_key) ?? 0u64
+    let found = false
+    let text = ""
+    for bi in 0..s.items[ii].blocks.len() {
+        if s.items[ii].blocks[bi].key == block_key {
+            if s.items[ii].blocks[bi].kind is .Code {
+                text = s.items[ii].blocks[bi].code.clone()
+                found = true
+            }
+            break
+        }
+    }
+    if !found {
+        effects.push(report_fault(.InvalidRequest, "rich code block target not found"))
+        return
+    }
+    s.last_copied = text.clone()
+    s.copied_block = block_key.clone()
+    s.copied_until = now + 2.0
+    s.revision += 1u64
+    effects.push(anvil.contracts.Effect.Copy(text))
+    effects.push(anvil.contracts.Effect.WakeAt(now + 2.0))
+}
+
+priv fn click_link(mut s: State, item_key: str, value: str, mut effects: Vec<anvil.contracts.Effect>) {
+    if item_index(s, item_key) is .None {
+        effects.push(report_fault(.InvalidRequest, "rich link item not found"))
+        return
+    }
+    let ii = item_index(s, item_key) ?? 0u64
+    let (block_i, link_i) = split_colon(value)
+    if block_i >= s.items[ii].blocks.len() { return }
+    let bi = block_i
+    if link_i >= s.items[ii].blocks[bi].links.len() { return }
+    let li = link_i
+    let kind = s.items[ii].blocks[bi].links[li].kind
+    let url = s.items[ii].blocks[bi].links[li].url.clone()
+    let label = s.items[ii].blocks[bi].links[li].label.clone()
+    let citation = s.items[ii].blocks[bi].links[li].citation
+    let block_key = s.items[ii].blocks[bi].key.clone()
+    let turn_key = s.items[ii].turn_key.clone()
+    s.focus_item = item_key.clone()
+    if kind is .Citation {
+        if !citation_allowed(s, turn_key, citation) {
+            s.revision += 1u64
+            return
+        }
+        s.active_link = .Some(LinkActivation {
+            item_key: item_key.clone()
+            block_key: block_key
+            kind: .Citation
+            label: label
+            url: url.clone()
+            citation: citation
+        })
+        effects.push(anvil.contracts.Effect.Route(route_intent(.Answers, "open_citation", url)))
+        s.revision += 1u64
+        return
+    }
+    if kind is .External {
+        s.active_link = .Some(LinkActivation {
+            item_key: item_key.clone()
+            block_key: block_key.clone()
+            kind: .External
+            label: label.clone()
+            url: url.clone()
+            citation: 0u64
+        })
+        s.pending_external = .Some(PendingExternal {
+            item_key: item_key.clone()
+            block_key: block_key
+            label: label
+            url: url
+        })
+        s.revision += 1u64
+    }
+}
+
+priv fn begin_selection(mut s: State, item_key: str, offset: u64) {
+    if item_index(s, item_key) is .None { return }
+    let ii = item_index(s, item_key) ?? 0u64
+    let n = s.items[ii].source.len()
+    let off = std.num.min<u64>(offset, n)
+    s.selection = .Some(Selection { item_key: item_key.clone(), anchor: off, head: off })
+    s.selection_dragging = true
+    s.focus_item = item_key.clone()
+    s.revision += 1u64
+}
+
+priv fn drag_selection(mut s: State, item_key: str, offset: u64) {
+    if !s.selection_dragging { return }
+    if selection_item_key(s) == item_key {
+        let anchor = selection_anchor(s)
+        let ii = item_index(s, item_key) ?? 0u64
+        let src = s.items[ii].source.clone()
+        let n = src.len()
+        let off = std.num.min<u64>(offset, n)
+        let snap = snap_boundary(src, off, true)
+        s.selection = .Some(Selection { item_key: item_key.clone(), anchor: anchor, head: snap })
+        s.revision += 1u64
+    }
+}
+
+priv fn end_selection(mut s: State, item_key: str, offset: u64) {
+    drag_selection(mut s, item_key, offset)
+    s.selection_dragging = false
+}
+
+priv fn handle_activate(mut s: State, control: str, value: str, now: f64, mut effects: Vec<anvil.contracts.Effect>) {
+    if control == "rich:copy_focused" || control == "rich:copy_selection" {
+        let key = if value.len() > 0u64 { value.clone() } else { s.focus_item.clone() }
+        copy_selection_or_source(mut s, key, mut effects)
+        return
+    }
+    if control == "rich:copy_source" {
+        copy_source_item(mut s, value, mut effects)
+        return
+    }
+    if control == "rich:select_all_focused" || control == "rich:select_all" {
+        let key = if value.len() > 0u64 { value.clone() } else { s.focus_item.clone() }
+        select_all_item(mut s, key)
+        return
+    }
+    if control == "rich:dismiss" {
+        s.selection = .None
+        s.selection_dragging = false
+        s.pending_external = .None
+        s.revision += 1u64
+        return
+    }
+    if control == "rich:cancel_drag" {
+        s.selection_dragging = false
+        s.revision += 1u64
+        return
+    }
+    if control == "rich:confirm_external" {
+        let url = pending_external_url(s)
+        if url.len() > 0u64 && s.pending_external is .Some(_) {
+            let ok = (url.starts_with("https://") || url.starts_with("http://")) && url.len() > 8u64
+            s.pending_external = .None
+            if ok {
+                effects.push(anvil.contracts.Effect.Route(route_intent(.Answers, "open_external_url", url)))
+            } else {
+                effects.push(report_fault(.InvalidRequest, "rich external link target is not http(s)"))
+            }
+            s.revision += 1u64
+        }
+        return
+    }
+    if control == "rich:cancel_external" {
+        s.pending_external = .None
+        s.revision += 1u64
+        return
+    }
+    if strip_prefix(control, "rich:copy:") is .Some(item_key) {
+        copy_code_block(mut s, item_key, value, now, mut effects)
+        return
+    }
+    if strip_prefix(control, "rich:down:") is .Some(item_key) {
+        begin_selection(mut s, item_key, parse_u64_or_zero(value))
+        return
+    }
+    if strip_prefix(control, "rich:drag:") is .Some(item_key) {
+        drag_selection(mut s, item_key, parse_u64_or_zero(value))
+        return
+    }
+    if strip_prefix(control, "rich:up:") is .Some(item_key) {
+        end_selection(mut s, item_key, parse_u64_or_zero(value))
+        return
+    }
+    if strip_prefix(control, "rich:link:") is .Some(item_key) {
+        click_link(mut s, item_key, value, mut effects)
+        return
+    }
+}

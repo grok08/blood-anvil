@@ -1,0 +1,626 @@
+namespace anvil.rich
+
+// Bounded native TeX-subset layout for equations. Supported constructs render
+// as positioned glyphs and rule geometry; unsupported or invalid source keeps
+// its readable fallback via math_classify/try_math_layout.
+
+pub struct MathUnsupported {
+    pub reason: u8 = 0u8
+}
+
+pub struct MathGlyph {
+    pub text: str = ""
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub pt: f32 = 12.0
+}
+
+@derive(Copy)
+pub struct MathRule {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 1.0
+}
+
+pub struct MathBox {
+    pub width: f32 = 0.0
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub glyphs: Vec<MathGlyph> = []
+    pub rules: Vec<MathRule> = []
+}
+
+pub fn math_width(text: str, pt: f32) -> f32 {
+    let i: u64 = 0u64
+    let w: f32 = 0.0
+    while i < text.len() {
+        let b = text.byte(i)
+        let e = next_scalar_end(text, i, text.len())
+        if b == ' ' { w += pt * 0.30 }
+        else if b >= 0xE2u8 { w += pt * 0.78 }
+        else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { w += pt * 0.56 }
+        else { w += pt * 0.62 }
+        i = e
+    }
+    w
+}
+
+pub fn math_recompute(mut b: MathBox) {
+    let asc: f32 = 0.0
+    let desc: f32 = 0.0
+    for i in 0..b.glyphs.len() {
+        let g = b.glyphs[i]
+        let top = g.y - g.pt * 0.82
+        let bot = g.y + g.pt * 0.25
+        if -top > asc { asc = -top }
+        if bot > desc { desc = bot }
+    }
+    for i in 0..b.rules.len() {
+        let r = b.rules[i]
+        if -r.y > asc { asc = -r.y }
+        if r.y + r.h > desc { desc = r.y + r.h }
+    }
+    b.ascent = asc
+    b.descent = desc
+}
+
+priv fn math_glyph(text: str, pt: f32) -> MathBox {
+    let b = MathBox {}
+    let w = math_width(text, pt)
+    b.width = w
+    b.ascent = pt * 0.82
+    b.descent = pt * 0.25
+    b.glyphs.push(MathGlyph { text: text.clone(), x: 0.0, y: 0.0, w: w, pt: pt })
+    b
+}
+
+priv fn math_space(width: f32) -> MathBox {
+    MathBox { width: width, ascent: 0.0, descent: 0.0 }
+}
+
+priv fn math_append_shifted(mut target: MathBox, child: MathBox, dx: f32, dy: f32) {
+    for i in 0..child.glyphs.len() {
+        let g = child.glyphs[i].clone()
+        let g2 = MathGlyph { text: g.text.clone(), x: g.x + dx, y: g.y + dy, w: g.w, pt: g.pt }
+        target.glyphs.push(g2)
+    }
+    for i in 0..child.rules.len() {
+        let r = child.rules[i]
+        target.rules.push(MathRule { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h })
+    }
+    let end_x = dx + child.width
+    if end_x > target.width { target.width = end_x }
+    if child.ascent != 0.0 || child.descent != 0.0 {
+        math_recompute(mut target)
+    }
+}
+
+priv fn math_hcat(mut a: MathBox, b: MathBox) {
+    let off = a.width
+    let asc_a = a.ascent
+    let desc_a = a.descent
+    for i in 0..b.glyphs.len() {
+        let g = b.glyphs[i].clone()
+        let g2 = MathGlyph { text: g.text.clone(), x: g.x + off, y: g.y, w: g.w, pt: g.pt }
+        a.glyphs.push(g2)
+    }
+    for i in 0..b.rules.len() {
+        let r = b.rules[i]
+        a.rules.push(MathRule { x: r.x + off, y: r.y, w: r.w, h: r.h })
+    }
+    a.width = off + b.width
+    a.ascent = if asc_a >= b.ascent { asc_a } else { b.ascent }
+    a.descent = if desc_a >= b.descent { desc_a } else { b.descent }
+}
+
+pub fn math_scale_box(mut b: MathBox, f: f32) {
+    if f <= 0.0 || f == 1.0 { return }
+    for i in 0..b.glyphs.len() {
+        b.glyphs[i].x *= f
+        b.glyphs[i].y *= f
+        b.glyphs[i].w *= f
+        b.glyphs[i].pt *= f
+    }
+    for i in 0..b.rules.len() {
+        b.rules[i].x *= f
+        b.rules[i].y *= f
+        b.rules[i].w *= f
+        b.rules[i].h *= f
+    }
+    b.width *= f
+    math_recompute(mut b)
+}
+
+priv fn math_skip_ws(s: str, i0: u64, end: u64) -> u64 {
+    let i = i0
+    while i < end {
+        let c = s.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1u64 } else { break }
+    }
+    i
+}
+
+priv fn math_scalar_text(s: str, i: u64, end: u64) -> (str, u64) {
+    let e = next_scalar_end(s, i, end)
+    (s[i..e].clone(), e)
+}
+
+priv fn math_parse_group(s: str, i0: u64, end: u64, pt: f32, depth: u64) -> (MathBox, u64) fails { MathUnsupported } {
+    let i = math_skip_ws(s, i0, end)
+    if i >= end || s.byte(i) != '{' { fail MathUnsupported { reason: 1u8 } }
+    let (body, stop) = math_parse_seq(s, i + 1u64, end, pt, true, depth + 1u64)?
+    if stop >= end || s.byte(stop) != '}' { fail MathUnsupported { reason: 2u8 } }
+    (body, stop + 1u64)
+}
+
+priv fn math_parse_arg(s: str, i0: u64, end: u64, pt: f32, depth: u64) -> (MathBox, u64) fails { MathUnsupported } {
+    let i = math_skip_ws(s, i0, end)
+    if i >= end { fail MathUnsupported { reason: 3u8 } }
+    if s.byte(i) == '{' {
+        let r = math_parse_group(s, i, end, pt, depth)?
+        return r
+    }
+    let r2 = math_parse_base(s, i, end, pt, depth)?
+    r2
+}
+
+priv fn math_parse_raw_group(s: str, i0: u64, end: u64) -> (str, u64) fails { MathUnsupported } {
+    let i = math_skip_ws(s, i0, end)
+    if i >= end || s.byte(i) != '{' { fail MathUnsupported { reason: 4u8 } }
+    let out: str = ""
+    let cur = i + 1u64
+    let depth: u64 = 1u64
+    while cur < end && depth > 0u64 {
+        let c = s.byte(cur)
+        if c == '\\' { fail MathUnsupported { reason: 5u8 } }
+        if c == '{' { depth += 1u64; out.push(s[cur..cur + 1u64].clone()); cur += 1u64; continue }
+        if c == '}' {
+            depth -= 1u64
+            if depth == 0u64 { cur += 1u64; break }
+            out.push(s[cur..cur + 1u64].clone())
+            cur += 1u64
+            continue
+        }
+        let e = next_scalar_end(s, cur, end)
+        out.push(s[cur..e].clone())
+        cur = e
+    }
+    if depth != 0u64 { fail MathUnsupported { reason: 6u8 } }
+    (out, cur)
+}
+
+priv fn math_make_frac(num: MathBox, den: MathBox, pt: f32) -> MathBox {
+    let out = MathBox {}
+    let gap = pt * 0.14
+    let bar_h = if pt * 0.06 > 1.0 { pt * 0.06 } else { 1.0 }
+    let axis = 0.0 - pt * 0.30
+    let bar_w = (if num.width >= den.width { num.width } else { den.width }) + pt * 0.35
+    out.width = bar_w
+    let nx = (bar_w - num.width) * 0.5
+    let n_dy = axis - bar_h * 0.5 - gap - num.descent
+    math_append_shifted(mut out, num, nx, n_dy)
+    let dx = (bar_w - den.width) * 0.5
+    let d_dy = axis + bar_h * 0.5 + gap + den.ascent
+    math_append_shifted(mut out, den, dx, d_dy)
+    out.rules.push(MathRule { x: 0.0, y: axis - bar_h * 0.5, w: bar_w, h: bar_h })
+    out.width = bar_w
+    math_recompute(mut out)
+    out
+}
+
+priv fn math_make_sqrt(body: MathBox, pt: f32) -> MathBox {
+    let out = MathBox {}
+    let sign_pt = pt * 1.18
+    let sign = math_glyph("√", sign_pt)
+    let sign_w = sign.width * 0.85
+    let body_x = sign_w
+    math_append_shifted(mut out, sign, 0.0, -pt * 0.08)
+    math_append_shifted(mut out, body, body_x, 0.0)
+    let top_y = 0.0 - (out.ascent + 2.0)
+    out.rules.push(MathRule { x: body_x, y: top_y, w: body.width + 2.0, h: 1.2 })
+    out.width = body_x + body.width + 2.0
+    math_recompute(mut out)
+    out
+}
+
+priv fn math_add_overline(mut out: MathBox, pt: f32) {
+    let top_y = 0.0 - (out.ascent + pt * 0.12)
+    out.rules.push(MathRule { x: 0.0, y: top_y, w: out.width, h: 1.2 })
+    math_recompute(mut out)
+}
+
+priv fn math_make_binom(top: MathBox, bottom: MathBox, pt: f32) -> MathBox {
+    let inner = MathBox {}
+    let col_w = (if top.width >= bottom.width { top.width } else { bottom.width }) + pt * 0.2
+    let gap = pt * 0.12
+    let axis = 0.0 - pt * 0.25
+    let top_dy = axis - gap - top.descent
+    let bot_dy = axis + gap + bottom.ascent
+    math_append_shifted(mut inner, top, (col_w - top.width) * 0.5, top_dy)
+    math_append_shifted(mut inner, bottom, (col_w - bottom.width) * 0.5, bot_dy)
+    inner.width = col_w
+    math_recompute(mut inner)
+    let paren_pt = pt * (1.15 + inner.ascent * 0.012 + inner.descent * 0.012)
+    let lp = math_glyph("(", paren_pt)
+    let rp = math_glyph(")", paren_pt)
+    let out = MathBox {}
+    math_append_shifted(mut out, lp, 0.0, 0.0)
+    let lw = out.width
+    math_append_shifted(mut out, inner, lw, 0.0)
+    let rw = out.width
+    math_append_shifted(mut out, rp, rw, 0.0)
+    math_recompute(mut out)
+    out
+}
+
+priv fn math_attach_scripts(mut base: MathBox, has_sub: bool, sub: MathBox, has_sup: bool, sup: MathBox, pt: f32) {
+    if !has_sub && !has_sup { return }
+    let x = base.width
+    let sup_dy = 0.0 - pt * 0.42
+    let sub_dy = pt * 0.20
+    if has_sup { math_append_shifted(mut base, sup, x, sup_dy) }
+    if has_sub { math_append_shifted(mut base, sub, x, sub_dy) }
+    math_recompute(mut base)
+}
+
+priv fn math_symbol_text(name: str) -> Option<str> {
+    if name == "cdot" { return .Some("·") }
+    if name == "times" { return .Some("×") }
+    if name == "div" { return .Some("÷") }
+    if name == "pm" { return .Some("±") }
+    if name == "mp" { return .Some("∓") }
+    if name == "le" || name == "leq" { return .Some("≤") }
+    if name == "ge" || name == "geq" { return .Some("≥") }
+    if name == "ne" || name == "neq" { return .Some("≠") }
+    if name == "approx" { return .Some("≈") }
+    if name == "equiv" { return .Some("≡") }
+    if name == "sim" { return .Some("∼") }
+    if name == "to" || name == "rightarrow" { return .Some("→") }
+    if name == "leftarrow" { return .Some("←") }
+    if name == "leftrightarrow" { return .Some("↔") }
+    if name == "Rightarrow" || name == "implies" { return .Some("⇒") }
+    if name == "Leftarrow" { return .Some("⇐") }
+    if name == "Leftrightarrow" || name == "iff" { return .Some("⇔") }
+    if name == "mapsto" { return .Some("↦") }
+    if name == "infty" { return .Some("∞") }
+    if name == "partial" { return .Some("∂") }
+    if name == "nabla" { return .Some("∇") }
+    if name == "forall" { return .Some("∀") }
+    if name == "exists" { return .Some("∃") }
+    if name == "in" { return .Some("∈") }
+    if name == "notin" { return .Some("∉") }
+    if name == "subset" { return .Some("⊂") }
+    if name == "supset" { return .Some("⊃") }
+    if name == "subseteq" { return .Some("⊆") }
+    if name == "supseteq" { return .Some("⊇") }
+    if name == "cup" { return .Some("∪") }
+    if name == "cap" { return .Some("∩") }
+    if name == "setminus" { return .Some("∖") }
+    if name == "emptyset" || name == "varnothing" { return .Some("∅") }
+    if name == "ldots" || name == "dots" { return .Some("…") }
+    if name == "cdots" { return .Some("⋯") }
+    if name == "vdots" { return .Some("⋮") }
+    if name == "ddots" { return .Some("⋱") }
+    if name == "prime" { return .Some("′") }
+    if name == "degree" { return .Some("°") }
+    if name == "angle" { return .Some("∠") }
+    if name == "perp" { return .Some("⊥") }
+    if name == "parallel" { return .Some("∥") }
+    if name == "triangle" { return .Some("△") }
+    if name == "hbar" { return .Some("ℏ") }
+    if name == "ell" { return .Some("ℓ") }
+    if name == "Re" { return .Some("ℜ") }
+    if name == "Im" { return .Some("ℑ") }
+    if name == "circ" { return .Some("∘") }
+    if name == "star" { return .Some("⋆") }
+    if name == "ast" { return .Some("∗") }
+    if name == "bullet" { return .Some("•") }
+    if name == "oplus" { return .Some("⊕") }
+    if name == "otimes" { return .Some("⊗") }
+    if name == "land" { return .Some("∧") }
+    if name == "lor" { return .Some("∨") }
+    if name == "neg" { return .Some("¬") }
+    if name == "lfloor" { return .Some("⌊") }
+    if name == "rfloor" { return .Some("⌋") }
+    if name == "lceil" { return .Some("⌈") }
+    if name == "rceil" { return .Some("⌉") }
+    if name == "vert" || name == "lvert" || name == "rvert" { return .Some("|") }
+    if name == "Vert" { return .Some("‖") }
+    if name == "langle" { return .Some("⟨") }
+    if name == "rangle" { return .Some("⟩") }
+    if name == "lbrace" { return .Some("{") }
+    if name == "rbrace" { return .Some("}") }
+    if name == "alpha" { return .Some("α") }
+    if name == "beta" { return .Some("β") }
+    if name == "gamma" { return .Some("γ") }
+    if name == "delta" { return .Some("δ") }
+    if name == "epsilon" || name == "varepsilon" { return .Some("ε") }
+    if name == "zeta" { return .Some("ζ") }
+    if name == "eta" { return .Some("η") }
+    if name == "theta" { return .Some("θ") }
+    if name == "vartheta" { return .Some("ϑ") }
+    if name == "iota" { return .Some("ι") }
+    if name == "kappa" { return .Some("κ") }
+    if name == "lambda" { return .Some("λ") }
+    if name == "mu" { return .Some("μ") }
+    if name == "nu" { return .Some("ν") }
+    if name == "xi" { return .Some("ξ") }
+    if name == "pi" { return .Some("π") }
+    if name == "rho" { return .Some("ρ") }
+    if name == "sigma" { return .Some("σ") }
+    if name == "tau" { return .Some("τ") }
+    if name == "upsilon" { return .Some("υ") }
+    if name == "phi" || name == "varphi" { return .Some("φ") }
+    if name == "chi" { return .Some("χ") }
+    if name == "psi" { return .Some("ψ") }
+    if name == "omega" { return .Some("ω") }
+    if name == "Gamma" { return .Some("Γ") }
+    if name == "Delta" { return .Some("Δ") }
+    if name == "Theta" { return .Some("Θ") }
+    if name == "Lambda" { return .Some("Λ") }
+    if name == "Xi" { return .Some("Ξ") }
+    if name == "Pi" { return .Some("Π") }
+    if name == "Sigma" { return .Some("Σ") }
+    if name == "Upsilon" { return .Some("Υ") }
+    if name == "Phi" { return .Some("Φ") }
+    if name == "Psi" { return .Some("Ψ") }
+    if name == "Omega" { return .Some("Ω") }
+    if name == "sin" { return .Some("sin") }
+    if name == "cos" { return .Some("cos") }
+    if name == "tan" { return .Some("tan") }
+    if name == "cot" { return .Some("cot") }
+    if name == "sec" { return .Some("sec") }
+    if name == "csc" { return .Some("csc") }
+    if name == "arcsin" { return .Some("arcsin") }
+    if name == "arccos" { return .Some("arccos") }
+    if name == "arctan" { return .Some("arctan") }
+    if name == "sinh" { return .Some("sinh") }
+    if name == "cosh" { return .Some("cosh") }
+    if name == "tanh" { return .Some("tanh") }
+    if name == "log" { return .Some("log") }
+    if name == "ln" { return .Some("ln") }
+    if name == "exp" { return .Some("exp") }
+    if name == "lim" { return .Some("lim") }
+    if name == "max" { return .Some("max") }
+    if name == "min" { return .Some("min") }
+    if name == "sup" { return .Some("sup") }
+    if name == "inf" { return .Some("inf") }
+    if name == "det" { return .Some("det") }
+    if name == "gcd" { return .Some("gcd") }
+    if name == "deg" { return .Some("deg") }
+    if name == "dim" { return .Some("dim") }
+    .None
+}
+
+priv fn math_parse_command(s: str, i: u64, end: u64, pt: f32, depth: u64) -> (MathBox, u64) fails { MathUnsupported } {
+    let start = i + 1u64
+    if start >= end { fail MathUnsupported { reason: 7u8 } }
+    let c0 = s.byte(start)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+        // Single-character symbol commands.
+        if c0 == ',' { return (math_space(pt * 0.17), start + 1u64) }
+        if c0 == ';' { return (math_space(pt * 0.28), start + 1u64) }
+        if c0 == ':' { return (math_space(pt * 0.22), start + 1u64) }
+        if c0 == '!' { return (math_space(0.0), start + 1u64) }
+        if c0 == ' ' { return (math_space(pt * 0.25), start + 1u64) }
+        if c0 == '{' { return (math_glyph("{", pt), start + 1u64) }
+        if c0 == '}' { return (math_glyph("}", pt), start + 1u64) }
+        if c0 == '|' { return (math_glyph("‖", pt), start + 1u64) }
+        if c0 == '%' { return (math_glyph("%", pt), start + 1u64) }
+        if c0 == '$' { return (math_glyph("$", pt), start + 1u64) }
+        if c0 == '&' { return (math_glyph("&", pt), start + 1u64) }
+        if c0 == '#' { return (math_glyph("#", pt), start + 1u64) }
+        if c0 == '_' { return (math_glyph("_", pt), start + 1u64) }
+        fail MathUnsupported { reason: 8u8 }
+    }
+    let end_scan: u64 = start
+    while end_scan < end {
+        let c = s.byte(end_scan)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { end_scan += 1u64 } else { break }
+    }
+    let name = s[start..end_scan].clone()
+    let after = end_scan
+    if name == "frac" || name == "dfrac" || name == "tfrac" {
+        let (a, ia) = math_parse_arg(s, after, end, pt * 0.94, depth + 1u64)?
+        let (b, ib) = math_parse_arg(s, ia, end, pt * 0.94, depth + 1u64)?
+        return (math_make_frac(a, b, pt), ib)
+    }
+    if name == "binom" {
+        let (a, ia) = math_parse_arg(s, after, end, pt * 0.86, depth + 1u64)?
+        let (b, ib) = math_parse_arg(s, ia, end, pt * 0.86, depth + 1u64)?
+        return (math_make_binom(a, b, pt), ib)
+    }
+    if name == "sqrt" {
+        let (body, ib) = math_parse_arg(s, after, end, pt * 0.96, depth + 1u64)?
+        return (math_make_sqrt(body, pt), ib)
+    }
+    if name == "overline" {
+        let (body, ib) = math_parse_arg(s, after, end, pt * 0.96, depth + 1u64)?
+        math_add_overline(mut body, pt)
+        return (body, ib)
+    }
+    if name == "text" || name == "mathrm" || name == "mathbf" || name == "mathit" || name == "operatorname" || name == "mathsf" || name == "mathtt" {
+        let (raw, ib) = math_parse_raw_group(s, after, end)?
+        if raw.len() == 0u64 { return (math_box_empty(), ib) }
+        return (math_glyph(raw, pt), ib)
+    }
+    if name == "left" || name == "right" {
+        let j = math_skip_ws(s, after, end)
+        if j >= end { fail MathUnsupported { reason: 9u8 } }
+        let c = s.byte(j)
+        if c == '.' { return (math_box_empty(), j + 1u64) }
+        if c == '\\' {
+            let cp = math_parse_single_delim(s, j, end)?
+            return cp
+        }
+        let e = next_scalar_end(s, j, end)
+        let txt = s[j..e].clone()
+        return (math_glyph(txt, pt), e)
+    }
+    if name == "quad" { return (math_space(pt * 1.0), after) }
+    if name == "qquad" { return (math_space(pt * 2.0), after) }
+    if name == "displaystyle" || name == "textstyle" || name == "limits" || name == "nolimits" {
+        return (math_box_empty(), after)
+    }
+    if name == "int" { return (math_glyph("∫", pt * 1.25), after) }
+    if name == "sum" { return (math_glyph("∑", pt * 1.15), after) }
+    if name == "prod" { return (math_glyph("∏", pt * 1.15), after) }
+    if math_symbol_text(name) is .Some(sym) {
+        return (math_glyph(sym, pt), after)
+    }
+    fail MathUnsupported { reason: 10u8 }
+}
+
+priv fn math_parse_single_delim(s: str, i: u64, end: u64) -> (MathBox, u64) fails { MathUnsupported } {
+    let start = i + 1u64
+    if start >= end { fail MathUnsupported { reason: 11u8 } }
+    let c = s.byte(start)
+    if c == '{' { return (math_glyph("{", 13.0), start + 1u64) }
+    if c == '}' { return (math_glyph("}", 13.0), start + 1u64) }
+    if c == '|' { return (math_glyph("‖", 13.0), start + 1u64) }
+    if c == 'l' && starts_at(s, start, "langle") { return (math_glyph("⟨", 13.0), start + 6u64) }
+    if c == 'r' && starts_at(s, start, "rangle") { return (math_glyph("⟩", 13.0), start + 6u64) }
+    fail MathUnsupported { reason: 12u8 }
+}
+
+priv fn math_box_empty() -> MathBox { MathBox {} }
+
+priv fn math_parse_base(s: str, i0: u64, end: u64, pt: f32, depth: u64) -> (MathBox, u64) fails { MathUnsupported } {
+    if depth > 16u64 { fail MathUnsupported { reason: 13u8 } }
+    let i = math_skip_ws(s, i0, end)
+    if i >= end { fail MathUnsupported { reason: 14u8 } }
+    let c = s.byte(i)
+    if c == '{' {
+        let g = math_parse_group(s, i, end, pt, depth)?
+        return g
+    }
+    if c == '\\' {
+        let cmd = math_parse_command(s, i, end, pt, depth)?
+        return cmd
+    }
+    if c == '^' || c == '_' || c == '}' { fail MathUnsupported { reason: 15u8 } }
+    if (c >= '0' && c <= '9') || (c == '.' && i + 1u64 < end && s.byte(i + 1u64) >= '0' && s.byte(i + 1u64) <= '9') {
+        let j = i
+        let dot = false
+        while j < end {
+            let d = s.byte(j)
+            if d >= '0' && d <= '9' { j += 1u64; continue }
+            if d == '.' && !dot { dot = true; j += 1u64; continue }
+            break
+        }
+        let txt = s[i..j].clone()
+        return (math_glyph(txt, pt), j)
+    }
+    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+        let txt = s[i..i + 1u64].clone()
+        return (math_glyph(txt, pt), i + 1u64)
+    }
+    if c >= 0x80u8 {
+        let e = next_scalar_end(s, i, end)
+        return (math_glyph(s[i..e].clone(), pt), e)
+    }
+    if c == '-' { return (math_glyph("−", pt), i + 1u64) }
+    if c == '*' { return (math_glyph("∗", pt), i + 1u64) }
+    if c == '\'' { return (math_glyph("′", pt), i + 1u64) }
+    if c == '+' || c == '=' || c == '<' || c == '>' || c == '(' || c == ')' || c == '[' || c == ']'
+        || c == '|' || c == ',' || c == '.' || c == ':' || c == ';' || c == '!' || c == '/'
+    {
+        let txt = s[i..i + 1u64].clone()
+        return (math_glyph(txt, pt), i + 1u64)
+    }
+    fail MathUnsupported { reason: 16u8 }
+}
+
+priv fn math_parse_seq(s: str, i0: u64, end: u64, pt: f32, nested: bool, depth: u64) -> (MathBox, u64) fails { MathUnsupported } {
+    if depth > 16u64 { fail MathUnsupported { reason: 17u8 } }
+    let out = MathBox {}
+    let cur: u64 = math_skip_ws(s, i0, end)
+    while cur < end {
+        let c = s.byte(cur)
+        if c == '}' {
+            if nested { break }
+            fail MathUnsupported { reason: 18u8 }
+        }
+        let (base, after_base) = math_parse_base(s, cur, end, pt, depth)?
+        cur = after_base
+        let has_sub = false
+        let has_sup = false
+        let sub = MathBox {}
+        let sup = MathBox {}
+        let scanning = true
+        while scanning {
+            let sc = math_skip_ws(s, cur, end)
+            if sc < end && (s.byte(sc) == '^' || s.byte(sc) == '_') {
+                let kind = s.byte(sc)
+                let (arg, after_arg) = math_parse_arg(s, sc + 1u64, end, pt * 0.72, depth + 1u64)?
+                if kind == '^' { sup = arg; has_sup = true } else { sub = arg; has_sub = true }
+                cur = after_arg
+            } else { scanning = false }
+        }
+        math_attach_scripts(mut base, has_sub, sub, has_sup, sup, pt)
+        math_hcat(mut out, base)
+        cur = math_skip_ws(s, cur, end)
+    }
+    (out, cur)
+}
+
+pub fn math_layout(expr: str, base_pt: f32) -> MathBox fails { MathUnsupported } {
+    let s = expr.trim()
+    if s.len() == 0u64 { fail MathUnsupported { reason: 19u8 } }
+    let pt = if base_pt > 4.0 { base_pt } else { 13.0 }
+    let (box, next) = math_parse_seq(s, 0u64, s.len(), pt, false, 0u64)?
+    let tail = math_skip_ws(s, next, s.len())
+    if tail < s.len() { fail MathUnsupported { reason: 20u8 } }
+    box
+}
+
+pub fn try_math_layout(expr: str, base_pt: f32) -> Option<MathBox> {
+    let box = math_layout(expr, base_pt) catch { err => { let _ = err; return .None } }
+    .Some(box)
+}
+
+pub fn math_classify(expr: str) -> (Parity, str) {
+    let s = expr.trim()
+    if s.len() == 0u64 { return (.Invalid, "invalid math source") }
+    if !math_looks_valid(s) { return (.Invalid, "invalid math source") }
+    if try_math_layout(s, 13.0) is .Some(_) { return (.Rendered, "math rendered natively") }
+    (.SourceFallback, "math source fallback: unsupported TeX construct")
+}
+
+pub fn math_emit_box(
+    box: MathBox,
+    x0: f32,
+    baseline: f32,
+    color: ui.Color,
+    block_index: u64,
+    src_start: u64,
+    src_end: u64,
+    mut out_runs: Vec<LaidRun>,
+    mut rects: Vec<LaidRect>,
+) {
+    for i in 0..box.glyphs.len() {
+        let g = box.glyphs[i].clone()
+        let font = ui.Font.sized(g.pt, ui.FACE_REGULAR)
+        let top = baseline + g.y - g.pt * 0.82
+        out_runs.push(LaidRun {
+            text: g.text.clone()
+            x: x0 + g.x
+            y: top
+            w: g.w
+            h: g.pt * 1.4
+            src_start: src_start
+            src_end: src_end
+            block_index: block_index
+            link_index: NO_LINK
+            font: font
+            color: color
+            selectable: false
+        })
+    }
+    for i in 0..box.rules.len() {
+        let r = box.rules[i]
+        rects.push(LaidRect { x: x0 + r.x, y: baseline + r.y, w: r.w, h: r.h, color: color, radius: 0.0 })
+    }
+}

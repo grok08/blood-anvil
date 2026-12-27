@@ -1,0 +1,477 @@
+namespace anvil.rich
+
+// Native incremental Markdown lane (behavior 04.01).
+// State is lane-local. Cross-lane callers feed answers through the public
+// State helpers below (upsert_item / append_delta / replace_text /
+// complete_item / set_turn_citations). The frozen revision 2 dispatch surface
+// exports initial / update / receive / view.
+
+pub const MARKDOWN_SCENE_SAVED_ANSWER: str = r#"# Markdown answer
+
+Validated citation [1](anvil-cite:1) and external reference [Anvil Docs](https://anvil.example.com/docs) share this paragraph.
+
+| Layer | Role | Status |
+| --- | --- | --- |
+| Rune | Native GPU UI | Streaming |
+| Anvil Client | HTTP and SSE | Isolated |
+| OpenMono | Code faces | Verified |
+
+```rust
+pub fn markdown_ready(streaming: bool) -> bool {
+    streaming || !streaming
+}
+```
+
+```mermaid
+flowchart LR
+  Desktop[Anvil Desktop] --> Client[anvil-client]
+  Client --> Server[Anvil Server]
+```
+
+Inline equation $E = mc^2$ stays readable while the worker runs.
+
+$$
+\int_0^1 x^2 \, dx = \frac{1}{3}
+$$
+
+Invalid equation $\badmacro{x}$ keeps its readable source.
+"#
+
+pub const MARKDOWN_SCENE_LIVE_ANSWER: str = r#"Partial link: [Anvil Docs](https://anvil.example.com/do
+
+| Row | Value |
+| --- | --- |
+| Alpha | 1 |
+| Beta | 2 |
+
+```rust
+fn streaming_fence() -> usize {
+    let count = 42;"#
+
+pub const MARKDOWN_SCENE_SERVER: str = "http://127.0.0.1:3001"
+pub const MARKDOWN_SCENE_THREAD: str = "thread-markdown"
+pub const MARKDOWN_SCENE_SAVED_TURN: str = "turn-markdown-saved"
+pub const MARKDOWN_SCENE_LIVE_TURN: str = "turn-markdown-live"
+pub const MARKDOWN_SCENE_SAVED_ITEM: str = "item-turn-markdown-saved-answer"
+pub const MARKDOWN_SCENE_LIVE_ITEM: str = "itm-markdown-live"
+pub const NO_LINK: u64 = 18446744073709551615u64
+
+@derive(Copy, Eq)
+pub enum BlockKind { Heading, Paragraph, Rule, Code, Table, Math, Mermaid, RawText }
+
+@derive(Copy, Eq)
+pub enum Parity { Rendered, SourceFallback, Unsupported, Invalid }
+
+@derive(Copy, Eq)
+pub enum LinkKind { Citation, External, Inert, Rejected }
+
+@derive(Copy, Eq)
+pub enum SyntaxKind { Plain, Keyword, Type, Function, Literal, Str, Comment }
+
+@derive(Copy, Eq)
+pub struct SpanFlags {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub strike: bool = false
+    pub code: bool = false
+    pub math: bool = false
+    pub math_invalid: bool = false
+    pub math_native: bool = false
+    pub image: bool = false
+}
+
+pub struct LinkTarget {
+    pub kind: LinkKind = .Inert
+    pub label: str = ""
+    pub url: str = ""
+    pub citation: u64 = 0u64
+}
+
+pub struct Run {
+    pub text: str = ""
+    pub src_start: u64 = 0u64
+    pub src_end: u64 = 0u64
+    pub syn: SyntaxKind = .Plain
+    pub flags: SpanFlags = SpanFlags {}
+    pub link_index: u64 = NO_LINK
+    pub math_expr: str = ""
+}
+
+pub struct TableCell { pub runs: Vec<Run> = [] }
+
+pub struct TableRow { pub cells: Vec<TableCell> = [] }
+
+pub struct MdBlock {
+    pub key: str = ""
+    pub raw: str = ""
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub kind: BlockKind = .Paragraph
+    pub heading_level: u64 = 0u64
+    pub quote_depth: u64 = 0u64
+    pub indent_cols: u64 = 0u64
+    pub marker: str = ""
+    pub runs: Vec<Run> = []
+    pub links: Vec<LinkTarget> = []
+    pub rejected_links: Vec<str> = []
+    pub code: str = ""
+    pub code_src_start: u64 = 0u64
+    pub language: str = "text"
+    pub open: bool = false
+    pub parity: Parity = .Rendered
+    pub parity_note: str = ""
+    pub header: Vec<TableCell> = []
+    pub rows: Vec<TableRow> = []
+    pub aligns: Vec<u8> = []
+    pub diagram_light: Option<mermaid.Scene> = .None
+    pub diagram_dark: Option<mermaid.Scene> = .None
+}
+
+pub struct MdItem {
+    pub key: str = ""
+    pub turn_key: str = ""
+    pub source: str = ""
+    pub streaming: bool = false
+    pub blocks: Vec<MdBlock> = []
+}
+
+pub struct TurnCitations {
+    pub turn_key: str = ""
+    pub ids: Vec<u32> = []
+}
+
+pub struct Selection {
+    pub item_key: str = ""
+    pub anchor: u64 = 0u64
+    pub head: u64 = 0u64
+}
+
+pub struct PendingExternal {
+    pub item_key: str = ""
+    pub block_key: str = ""
+    pub label: str = ""
+    pub url: str = ""
+}
+
+pub struct LinkActivation {
+    pub item_key: str = ""
+    pub block_key: str = ""
+    pub kind: LinkKind = .Inert
+    pub label: str = ""
+    pub url: str = ""
+    pub citation: u64 = 0u64
+}
+
+pub struct ParityRecord {
+    pub item_key: str = ""
+    pub block_key: str = ""
+    pub language: str = ""
+    pub parity: Parity = .Rendered
+    pub note: str = ""
+}
+
+pub struct Hit {
+    pub offset: u64 = 0u64
+    pub block_index: u64 = 0u64
+    pub link_index: u64 = NO_LINK
+}
+
+pub struct State {
+    pub items: Vec<MdItem> = []
+    pub turn_citations: Vec<TurnCitations> = []
+    pub selection: Option<Selection> = .None
+    pub selection_dragging: bool = false
+    pub focus_item: str = ""
+    pub copied_block: str = ""
+    pub copied_until: f64 = 0.0
+    pub pending_external: Option<PendingExternal> = .None
+    pub active_link: Option<LinkActivation> = .None
+    pub last_copied: str = ""
+    pub last_fault: Option<anvil.contracts.Fault> = .None
+    pub revision: u64 = 0u64
+}
+
+pub fn initial() -> State { State {} }
+
+/// Stable Markdown item key scoped by server, thread, turn and item. Mirrors the
+/// Rune reference sanitization so integration keys stay stable across frames.
+priv fn push_key_part(mut out: str, part: str) {
+    let safe: str = ""
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        let alnum = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if alnum {
+            safe.push(part[i..i + 1u64])
+        } else if !safe.ends_with("-") && safe.len() > 0u64 {
+            safe.push("-")
+        }
+    }
+    while safe.ends_with("-") && safe.len() > 0u64 {
+        let next: str = ""
+        for j in 0..safe.len() - 1u64 { next.push(safe[j..j + 1u64]) }
+        safe = move next
+    }
+    if out.len() > 9u64 { out.push("-") }
+    out.push(safe)
+}
+
+pub fn scoped_item_key(server: str, thread_id: str, turn_id: str, item_id: str) -> str {
+    let out: str = "markdown-"
+    push_key_part(mut out, server)
+    push_key_part(mut out, thread_id)
+    push_key_part(mut out, turn_id)
+    push_key_part(mut out, item_id)
+    out
+}
+
+pub fn item_index(s: State, item_key: str) -> Option<u64> {
+    for i in 0..s.items.len() {
+        if s.items[i].key == item_key { return .Some(i) }
+    }
+    .None
+}
+
+pub fn citations_for(s: State, turn_key: str) -> Vec<u32> {
+    for i in 0..s.turn_citations.len() {
+        if s.turn_citations[i].turn_key == turn_key {
+            return s.turn_citations[i].ids.clone()
+        }
+    }
+    Vec.new<u32>()
+}
+
+pub fn citation_allowed(s: State, turn_key: str, id: u64) -> bool {
+    for i in 0..s.turn_citations.len() {
+        if s.turn_citations[i].turn_key == turn_key {
+            for j in 0..s.turn_citations[i].ids.len() {
+                if s.turn_citations[i].ids[j].to_u64() == id { return true }
+            }
+            return false
+        }
+    }
+    false
+}
+
+pub fn item_text(s: State, item_key: str) -> Option<str> {
+    if item_index(s, item_key) is .Some(i) {
+        return .Some(s.items[i].source.clone())
+    }
+    .None
+}
+
+pub fn selection_text(s: State) -> Option<str> {
+    if s.selection is .Some(sel) {
+        if item_index(s, sel.item_key) is .Some(i) {
+            let src = s.items[i].source.clone()
+            let n = src.len()
+            let a = if sel.anchor <= n { sel.anchor } else { n }
+            let b = if sel.head <= n { sel.head } else { n }
+            let lo = if a <= b { a } else { b }
+            let hi = if a <= b { b } else { a }
+            let lo2 = snap_boundary(src, lo, false)
+            let hi2 = snap_boundary(src, hi, true)
+            if hi2 >= lo2 { return .Some(src[lo2..hi2].clone()) }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+pub fn selection_item_key(s: State) -> str {
+    if s.selection is .Some(sel) { return sel.item_key.clone() }
+    ""
+}
+
+pub fn selection_anchor(s: State) -> u64 {
+    if s.selection is .Some(sel) { return sel.anchor }
+    0u64
+}
+
+pub fn selection_head(s: State) -> u64 {
+    if s.selection is .Some(sel) { return sel.head }
+    0u64
+}
+
+pub fn pending_external_url(s: State) -> str {
+    if s.pending_external is .Some(p) { return p.url.clone() }
+    ""
+}
+
+pub fn pending_external_item(s: State) -> str {
+    if s.pending_external is .Some(p) { return p.item_key.clone() }
+    ""
+}
+
+pub fn parity_records(s: State) -> Vec<ParityRecord> {
+    let out: Vec<ParityRecord> = []
+    for i in 0..s.items.len() {
+        for j in 0..s.items[i].blocks.len() {
+            let kind = s.items[i].blocks[j].kind
+            let note = s.items[i].blocks[j].parity_note.clone()
+            if kind == .Math || kind == .Mermaid || kind == .Code || note.len() > 0u64 {
+                out.push(ParityRecord {
+                    item_key: s.items[i].key.clone(),
+                    block_key: s.items[i].blocks[j].key.clone(),
+                    language: s.items[i].blocks[j].language.clone(),
+                    parity: s.items[i].blocks[j].parity,
+                    note: note,
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn block_count(s: State, item_key: str) -> u64 {
+    if item_index(s, item_key) is .Some(i) { return s.items[i].blocks.len() }
+    0u64
+}
+
+pub fn block_kind_at(s: State, item_key: str, index: u64) -> Option<BlockKind> {
+    if item_index(s, item_key) is .Some(i) {
+        if index < s.items[i].blocks.len() { return .Some(s.items[i].blocks[index].kind) }
+    }
+    .None
+}
+
+pub fn snap_boundary(src: str, at: u64, floor: bool) -> u64 {
+    let n = src.len()
+    let i = if at <= n { at } else { n }
+    while i > 0u64 && i < n && !src.is_char_boundary(i) {
+        if floor { i -= 1u64 } else { i += 1u64 }
+    }
+    if i > n { n } else { i }
+}
+
+pub fn set_turn_citations(mut s: State, turn_key: str, move ids: Vec<u32>) {
+    let found = false
+    for i in 0..s.turn_citations.len() {
+        if s.turn_citations[i].turn_key == turn_key {
+            s.turn_citations[i].ids = ids.clone()
+            found = true
+        }
+    }
+    if !found {
+        s.turn_citations.push(TurnCitations { turn_key: turn_key.clone(), ids: ids })
+    }
+    // Reparse items of this turn so citation link validation matches the new set.
+    for i in 0..s.items.len() {
+        if s.items[i].turn_key == turn_key {
+            let key = s.items[i].key.clone()
+            let turn = s.items[i].turn_key.clone()
+            let source = s.items[i].source.clone()
+            let streaming = s.items[i].streaming
+            let allowed = citations_for(s, turn)
+            let blocks = anvil.rich.parse_item_blocks(key, source, allowed, s.items[i].blocks, false)
+            s.items[i].blocks = blocks
+            s.items[i].streaming = streaming
+        }
+    }
+    s.revision += 1u64
+}
+
+priv fn update_item(mut s: State, item_key: str, turn_key: str, move new_source: str, streaming: bool) {
+    let idx = item_index(s, item_key)
+    if idx is .Some(found) {
+        let i = found
+        let allowed = citations_for(s, turn_key)
+        let blocks = anvil.rich.parse_item_blocks(item_key, new_source, allowed, s.items[i].blocks, true)
+        s.items[i].turn_key = turn_key.clone()
+        s.items[i].source = new_source
+        s.items[i].streaming = streaming
+        s.items[i].blocks = move blocks
+        if selection_item_key(s) == item_key {
+            let n = s.items[i].source.len()
+            let anchor0 = selection_anchor(s)
+            let head0 = selection_head(s)
+            let anchor = if anchor0 > n { n } else { anchor0 }
+            let head = if head0 > n { n } else { head0 }
+            let a2 = snap_boundary(s.items[i].source, anchor, true)
+            let h2 = snap_boundary(s.items[i].source, head, true)
+            s.selection = .Some(Selection { item_key: item_key.clone(), anchor: a2, head: h2 })
+        }
+    } else {
+        let allowed = citations_for(s, turn_key)
+        let empty: Vec<MdBlock> = []
+        let blocks = anvil.rich.parse_item_blocks(item_key, new_source, allowed, empty, true)
+        s.items.push(MdItem {
+            key: item_key.clone()
+            turn_key: turn_key.clone()
+            source: new_source
+            streaming: streaming
+            blocks: move blocks
+        })
+    }
+    if s.focus_item.len() == 0u64 { s.focus_item = item_key.clone() }
+    s.revision += 1u64
+}
+
+pub fn upsert_item(mut s: State, item_key: str, turn_key: str, source: str, streaming: bool) {
+    update_item(mut s, item_key, turn_key, source.clone(), streaming)
+}
+
+pub fn append_delta(mut s: State, item_key: str, turn_key: str, delta: str) {
+    if item_index(s, item_key) is .Some(i) {
+        let base = s.items[i].source.clone()
+        let next = base
+        next.push(delta)
+        update_item(mut s, item_key, turn_key, move next, true)
+    } else {
+        update_item(mut s, item_key, turn_key, delta.clone(), true)
+    }
+}
+
+pub fn replace_text(mut s: State, item_key: str, turn_key: str, text: str) {
+    let streaming = if item_index(s, item_key) is .Some(i) { s.items[i].streaming } else { false }
+    update_item(mut s, item_key, turn_key, text.clone(), streaming)
+}
+
+pub fn complete_item(mut s: State, item_key: str) {
+    if item_index(s, item_key) is .Some(i) {
+        if s.items[i].streaming {
+            s.items[i].streaming = false
+            s.revision += 1u64
+        }
+    }
+}
+
+pub fn remove_item(mut s: State, item_key: str) {
+    let kept: Vec<MdItem> = []
+    for item in move std.mem.take(mut s.items) {
+        if item.key != item_key { kept.push(item) }
+    }
+    s.items = move kept
+    if selection_item_key(s) == item_key { s.selection = .None }
+    if s.focus_item == item_key { s.focus_item = "" }
+    if pending_external_item(s) == item_key { s.pending_external = .None }
+    s.revision += 1u64
+}
+
+/// Deterministic `markdown` scene state: one saved answer and one live streaming
+/// answer with a partial link, growing table and unclosed Rust fence.
+pub fn markdown_scene() -> State {
+    let s = initial()
+    let ids = Vec.new<u32>()
+    ids.push(1u32)
+    set_turn_citations(mut s, MARKDOWN_SCENE_SAVED_TURN, move ids)
+    let saved_key = scoped_item_key(MARKDOWN_SCENE_SERVER, MARKDOWN_SCENE_THREAD, MARKDOWN_SCENE_SAVED_TURN, MARKDOWN_SCENE_SAVED_ITEM)
+    let live_key = scoped_item_key(MARKDOWN_SCENE_SERVER, MARKDOWN_SCENE_THREAD, MARKDOWN_SCENE_LIVE_TURN, MARKDOWN_SCENE_LIVE_ITEM)
+    upsert_item(mut s, saved_key, MARKDOWN_SCENE_SAVED_TURN, MARKDOWN_SCENE_SAVED_ANSWER, false)
+    upsert_item(mut s, live_key, MARKDOWN_SCENE_LIVE_TURN, MARKDOWN_SCENE_LIVE_ANSWER, true)
+    s
+}
+
+/// Stable key the scene uses for the saved answer item.
+pub fn markdown_scene_saved_key() -> str {
+    scoped_item_key(MARKDOWN_SCENE_SERVER, MARKDOWN_SCENE_THREAD, MARKDOWN_SCENE_SAVED_TURN, MARKDOWN_SCENE_SAVED_ITEM)
+}
+
+/// Stable key the scene uses for the live answer item.
+pub fn markdown_scene_live_key() -> str {
+    scoped_item_key(MARKDOWN_SCENE_SERVER, MARKDOWN_SCENE_THREAD, MARKDOWN_SCENE_LIVE_TURN, MARKDOWN_SCENE_LIVE_ITEM)
+}
+
+// ---------------------------------------------------------------------------
+// Revision 2 dispatch surface (initial/update/receive/view). view lives in
+// view.blood; update/receive live in update.blood.
+// ---------------------------------------------------------------------------

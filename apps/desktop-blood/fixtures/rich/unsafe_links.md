@@ -1,0 +1,1 @@
+Unsafe [script](javascript:alert(1)), data [payload](data:text/html,hi), relative [local](./local), and external [docs](https://anvil.example.com/docs). Citation [1](anvil-cite:1) and missing [2](anvil-cite:2). Image ![alt text](https://anvil.example.com/image.png).

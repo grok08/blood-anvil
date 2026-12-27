@@ -1,0 +1,1844 @@
+namespace anvil.rich
+
+// Incremental block splitting, md event translation, a source-mapped inline
+// parser, TeX source classification, and deterministic code highlighting.
+
+@derive(Copy, Eq)
+priv enum RawKind { Fence, Math, Table, Heading, Rule, Quote, List, Indented, Para }
+
+@derive(Copy)
+priv struct RawBlock {
+    priv start: u64 = 0u64
+    priv end: u64 = 0u64
+    priv kind: RawKind = .Para
+    priv open: bool = false
+    priv info_start: u64 = 0u64
+    priv info_end: u64 = 0u64
+    priv body_start: u64 = 0u64
+    priv close_at: u64 = 0u64
+    priv same_line: bool = false
+}
+
+@derive(Copy)
+priv struct FenceOpen {
+    priv ch: u8 = '`'
+    priv run: u64 = 0u64
+    priv info_start: u64 = 0u64
+    priv info_end: u64 = 0u64
+}
+
+pub fn bytes_str(bs: [u8]) -> str {
+    std.text.from_utf8_slice(bs) ?? ""
+}
+
+priv fn is_space_b(b: u8) -> bool { b == ' ' || b == '\t' }
+priv fn is_alnum_b(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+priv fn is_digit_b(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn lower_b(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+
+priv fn l_end(src: str, at: u64) -> u64 {
+    let n = src.len()
+    let i = at
+    while i < n && src.byte(i) != '\n' { i += 1u64 }
+    let e = i
+    if e > at && src.byte(e - 1u64) == '\r' { e - 1u64 } else { e }
+}
+
+priv fn l_next(src: str, at: u64) -> u64 {
+    let n = src.len()
+    let i = at
+    while i < n && src.byte(i) != '\n' { i += 1u64 }
+    if i < n { i + 1u64 } else { n }
+}
+
+priv fn trim_l(src: str, a0: u64, b0: u64) -> u64 {
+    let i = a0
+    let b = if b0 <= src.len() { b0 } else { src.len() }
+    while i < b && is_space_b(src.byte(i)) { i += 1u64 }
+    i
+}
+
+priv fn trim_r(src: str, a: u64, b0: u64) -> u64 {
+    let b = if b0 <= src.len() { b0 } else { src.len() }
+    let i = b
+    while i > a && is_space_b(src.byte(i - 1u64)) { i -= 1u64 }
+    i
+}
+
+priv fn blank_range(src: str, a: u64, b: u64) -> bool {
+    trim_l(src, a, b) >= trim_r(src, a, b)
+}
+
+priv fn starts_at(src: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > src.len() { return false }
+    for i in 0..pat.len() {
+        if src.byte(at + i) != pat.byte(i) { return false }
+    }
+    true
+}
+
+priv fn starts_with_ci(src: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > src.len() { return false }
+    for i in 0..pat.len() {
+        if lower_b(src.byte(at + i)) != lower_b(pat.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn indent_cols(src: str, a: u64, b: u64) -> u64 {
+    let i = a
+    let cols: u64 = 0u64
+    while i < b {
+        let c = src.byte(i)
+        if c == ' ' { cols += 1u64; i += 1u64 }
+        else if c == '\t' { cols = ((cols / 4u64) + 1u64) * 4u64; i += 1u64 }
+        else { break }
+    }
+    cols
+}
+
+/// Leading list/quote indentation in source columns, ignoring quote markers.
+pub fn source_indent_cols(src: str, at: u64) -> u64 {
+    let ls = at
+    while ls > 0u64 && src.byte(ls - 1u64) != '\n' { ls -= 1u64 }
+    let le = l_end(src, ls)
+    let i = ls
+    let cols: u64 = 0u64
+    while i < le {
+        let c = src.byte(i)
+        if c == ' ' { cols += 1u64; i += 1u64 }
+        else if c == '\t' { cols = ((cols / 4u64) + 1u64) * 4u64; i += 1u64 }
+        else if c == '>' { i += 1u64; if i < le && src.byte(i) == ' ' { i += 1u64 } }
+        else { break }
+    }
+    cols
+}
+
+priv fn scan_fence_open(src: str, at: u64, le: u64) -> Option<FenceOpen> {
+    let p = trim_l(src, at, le)
+    if p - at > 3u64 || p >= le { return .None }
+    let ch = src.byte(p)
+    if ch != '`' && ch != '~' { return .None }
+    let q = p
+    while q < le && src.byte(q) == ch { q += 1u64 }
+    let run = q - p
+    if run < 3u64 { return .None }
+    if ch == '`' {
+        let k = q
+        while k < le {
+            if src.byte(k) == '`' { return .None }
+            k += 1u64
+        }
+    }
+    .Some(FenceOpen { ch: ch, run: run, info_start: q, info_end: le })
+}
+
+priv fn fence_close_at(src: str, at: u64, le: u64, ch: u8, need: u64) -> bool {
+    let p = trim_l(src, at, le)
+    if p - at > 3u64 || p >= le { return false }
+    if src.byte(p) != ch { return false }
+    let q = p
+    while q < le && src.byte(q) == ch { q += 1u64 }
+    if q - p < need { return false }
+    while q < le {
+        if !is_space_b(src.byte(q)) { return false }
+        q += 1u64
+    }
+    true
+}
+
+priv fn math_opener(src: str, at: u64, le: u64) -> u64 {
+    let p = trim_l(src, at, le)
+    if p + 2u64 > le { return 0u64 }
+    if src.byte(p) == '$' && src.byte(p + 1u64) == '$' { return 1u64 }
+    if src.byte(p) == '\\' && src.byte(p + 1u64) == '[' { return 2u64 }
+    0u64
+}
+
+priv fn line_has_math_close(src: str, a: u64, b: u64, kind: u64, search_from: u64) -> Option<u64> {
+    let start = if search_from > a { search_from } else { a }
+    let i = start
+    while i < b {
+        if kind == 1u64 {
+            if i + 1u64 < b && src.byte(i) == '$' && src.byte(i + 1u64) == '$' { return .Some(i) }
+        } else {
+            if i + 1u64 < b && src.byte(i) == '\\' && src.byte(i + 1u64) == ']' { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn line_has_pipe(src: str, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if src.byte(i) == '|' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn table_col_count(src: str, a0: u64, b0: u64) -> u64 {
+    let a = trim_l(src, a0, b0)
+    let b = trim_r(src, a, b0)
+    if a >= b { return 0u64 }
+    let start = a
+    let end = b
+    if src.byte(start) == '|' { start += 1u64 }
+    if end > start && src.byte(end - 1u64) == '|' { end -= 1u64 }
+    let count: u64 = 1u64
+    let i = start
+    while i < end {
+        if src.byte(i) == '|' { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+priv fn table_delim_ok(src: str, a0: u64, b0: u64, want: u64) -> bool {
+    if table_col_count(src, a0, b0) != want { return false }
+    let a = trim_l(src, a0, b0)
+    let b = trim_r(src, a, b0)
+    if a >= b { return false }
+    let start = a
+    let end = b
+    if src.byte(start) == '|' { start += 1u64 }
+    if end > start && src.byte(end - 1u64) == '|' { end -= 1u64 }
+    let i = start
+    while i <= end {
+        let cell_start = i
+        let cell_end = i
+        while cell_end < end && src.byte(cell_end) != '|' { cell_end += 1u64 }
+        let c0 = trim_l(src, cell_start, cell_end)
+        let c1 = trim_r(src, c0, cell_end)
+        if c1 <= c0 { return false }
+        let dashes: u64 = 0u64
+        for k in c0..c1 {
+            let c = src.byte(k)
+            if c == '-' { dashes += 1u64 }
+            else if c != ':' { return false }
+        }
+        if dashes == 0u64 { return false }
+        if cell_end >= end { break }
+        i = cell_end + 1u64
+    }
+    true
+}
+
+priv fn table_start_at(src: str, at: u64, le: u64) -> bool {
+    if !line_has_pipe(src, at, le) { return false }
+    let n = src.len()
+    let nln = l_next(src, at)
+    if nln >= n { return false }
+    let nle = l_end(src, nln)
+    if !line_has_pipe(src, nln, nle) { return false }
+    let hc = table_col_count(src, at, le)
+    if hc == 0u64 { return false }
+    table_delim_ok(src, nln, nle, hc)
+}
+
+priv fn heading_at(src: str, at: u64, le: u64) -> bool {
+    let p = trim_l(src, at, le)
+    if p - at > 3u64 || p >= le || src.byte(p) != '#' { return false }
+    let q = p
+    while q < le && src.byte(q) == '#' { q += 1u64 }
+    let level = q - p
+    if level == 0u64 || level > 6u64 { return false }
+    q >= le || is_space_b(src.byte(q))
+}
+
+priv fn rule_at(src: str, at: u64, le: u64) -> bool {
+    let p = trim_l(src, at, le)
+    if p - at > 3u64 || p >= le { return false }
+    let ch = src.byte(p)
+    if ch != '-' && ch != '*' && ch != '_' { return false }
+    let count: u64 = 0u64
+    let i = p
+    while i < le {
+        let c = src.byte(i)
+        if c == ch { count += 1u64 }
+        else if !is_space_b(c) { return false }
+        i += 1u64
+    }
+    count >= 3u64
+}
+
+priv fn quote_at(src: str, at: u64, le: u64) -> bool {
+    let p = trim_l(src, at, le)
+    p - at <= 3u64 && p < le && src.byte(p) == '>'
+}
+
+priv fn list_line_at(src: str, at: u64, le: u64) -> bool {
+    let p = trim_l(src, at, le)
+    if p - at > 3u64 || p >= le { return false }
+    let b = src.byte(p)
+    if b == '-' || b == '*' || b == '+' {
+        return p + 1u64 >= le || is_space_b(src.byte(p + 1u64))
+    }
+    if is_digit_b(b) {
+        let q = p
+        while q < le && is_digit_b(src.byte(q)) && q - p < 9u64 { q += 1u64 }
+        if q == p || q >= le { return false }
+        let d = src.byte(q)
+        if d == '.' || d == ')' {
+            return q + 1u64 >= le || is_space_b(src.byte(q + 1u64))
+        }
+    }
+    false
+}
+
+priv fn starts_new_block(src: str, at: u64) -> bool {
+    let le = l_end(src, at)
+    if scan_fence_open(src, at, le) is .Some(_) { return true }
+    if math_opener(src, at, le) != 0u64 { return true }
+    if heading_at(src, at, le) { return true }
+    if rule_at(src, at, le) { return true }
+    if quote_at(src, at, le) { return true }
+    if list_line_at(src, at, le) { return true }
+    if table_start_at(src, at, le) { return true }
+    false
+}
+
+priv fn split_raw_blocks(src: str) -> Vec<RawBlock> {
+    let out: Vec<RawBlock> = []
+    let n = src.len()
+    let at: u64 = 0u64
+    while at < n {
+        let le = l_end(src, at)
+        let ln = l_next(src, at)
+        if blank_range(src, at, le) { at = ln; continue }
+
+        let fop = scan_fence_open(src, at, le)
+        if fop is .Some(f) {
+            let body = ln
+            let cur = body
+            let closed = false
+            let close_at: u64 = n
+            let end = n
+            while cur < n {
+                let cle = l_end(src, cur)
+                let cln = l_next(src, cur)
+                if fence_close_at(src, cur, cle, f.ch, f.run) {
+                    closed = true
+                    close_at = cur
+                    end = cln
+                    break
+                }
+                cur = cln
+            }
+            if !closed { end = n }
+            out.push(RawBlock {
+                start: at
+                end: end
+                kind: .Fence
+                open: !closed
+                info_start: f.info_start
+                info_end: f.info_end
+                body_start: body
+                close_at: close_at
+            })
+            at = end
+            continue
+        }
+
+        let mkind = math_opener(src, at, le)
+        if mkind != 0u64 {
+            let p = trim_l(src, at, le)
+            let opener_len: u64 = 2u64
+            let same_line = line_has_math_close(src, p + opener_len, le, mkind, p + opener_len)
+            if same_line is .Some(_) {
+                out.push(RawBlock {
+                    start: at
+                    end: ln
+                    kind: .Math
+                    open: false
+                    info_start: mkind
+                    body_start: p + opener_len
+                    close_at: ln
+                    same_line: true
+                })
+                at = ln
+                continue
+            }
+            let cur = ln
+            let closed = false
+            let close_at: u64 = n
+            let end: u64 = n
+            while cur < n {
+                let cle = l_end(src, cur)
+                let cln = l_next(src, cur)
+                if line_has_math_close(src, cur, cle, mkind, cur) is .Some(_) {
+                    closed = true
+                    close_at = cur
+                    end = cln
+                    break
+                }
+                cur = cln
+            }
+            if !closed { end = n }
+            out.push(RawBlock {
+                start: at
+                end: end
+                kind: .Math
+                open: !closed
+                info_start: mkind
+                body_start: ln
+                close_at: close_at
+            })
+            at = end
+            continue
+        }
+
+        if table_start_at(src, at, le) {
+            let cur = l_next(src, le)
+            let end = cur
+            while cur < n {
+                let cle = l_end(src, cur)
+                let cln = l_next(src, cur)
+                if blank_range(src, cur, cle) { break }
+                if !line_has_pipe(src, cur, cle) { break }
+                end = cln
+                cur = cln
+            }
+            out.push(RawBlock { start: at, end: end, kind: .Table })
+            at = end
+            continue
+        }
+
+        if heading_at(src, at, le) {
+            out.push(RawBlock { start: at, end: ln, kind: .Heading })
+            at = ln
+            continue
+        }
+        if rule_at(src, at, le) {
+            out.push(RawBlock { start: at, end: ln, kind: .Rule })
+            at = ln
+            continue
+        }
+        if quote_at(src, at, le) {
+            let cur = ln
+            let end = ln
+            while cur < n {
+                let cle = l_end(src, cur)
+                let cln = l_next(src, cur)
+                if !quote_at(src, cur, cle) { break }
+                end = cln
+                cur = cln
+            }
+            out.push(RawBlock { start: at, end: end, kind: .Quote })
+            at = end
+            continue
+        }
+        if list_line_at(src, at, le) {
+            let cur = ln
+            let end = ln
+            while cur < n {
+                let cle = l_end(src, cur)
+                let cln = l_next(src, cur)
+                if blank_range(src, cur, cle) {
+                    let nxt = cln
+                    if nxt < n {
+                        let nle = l_end(src, nxt)
+                        let inc = indent_cols(src, nxt, nle) >= 2u64 || list_line_at(src, nxt, nle)
+                        if inc { end = cln; cur = cln; continue }
+                    }
+                    break
+                }
+                let indented = indent_cols(src, cur, cle) >= 2u64
+                if list_line_at(src, cur, cle) || indented {
+                    end = cln
+                    cur = cln
+                } else {
+                    break
+                }
+            }
+            out.push(RawBlock { start: at, end: end, kind: .List })
+            at = end
+            continue
+        }
+        if indent_cols(src, at, le) >= 4u64 {
+            let cur = ln
+            let end = ln
+            while cur < n {
+                let cle = l_end(src, cur)
+                let cln = l_next(src, cur)
+                if blank_range(src, cur, cle) { cur = cln; continue }
+                if indent_cols(src, cur, cle) >= 4u64 {
+                    end = cln
+                    cur = cln
+                } else { break }
+            }
+            out.push(RawBlock { start: at, end: end, kind: .Indented })
+            at = end
+            continue
+        }
+
+        let cur = ln
+        let end = ln
+        while cur < n {
+            let cle = l_end(src, cur)
+            if blank_range(src, cur, cle) { break }
+            if starts_new_block(src, cur) { break }
+            let cln = l_next(src, cur)
+            end = cln
+            cur = cln
+        }
+        out.push(RawBlock { start: at, end: end, kind: .Para })
+        at = end
+    }
+    out
+}
+
+pub fn parse_item_blocks(item_key: str, source: str, allowed: Vec<u32>, prev: Vec<MdBlock>, reuse: bool) -> Vec<MdBlock> {
+    let out: Vec<MdBlock> = []
+    let raws = split_raw_blocks(source)
+    for r in 0..raws.len() {
+        let rb = raws[r]
+        let raw = source[rb.start..rb.end].clone()
+        let raw_key = "${item_key}-b${rb.start}"
+        let reused = false
+        if reuse {
+            let started = false
+            let raw_prefix = "${raw_key}/"
+            for j in 0..prev.len() {
+                let pk = prev[j].key.clone()
+                let mine = pk == raw_key || pk.starts_with(raw_prefix)
+                if !started && pk == raw_key && prev[j].raw == raw {
+                    started = true
+                }
+                if started && mine && prev[j].raw == raw {
+                    out.push(prev[j].clone())
+                    reused = true
+                } else if started {
+                    break
+                }
+            }
+        }
+        if reused { continue }
+        let parsed = parse_raw_block(raw_key, raw, source, rb, allowed)
+        for j in 0..parsed.len() {
+            out.push(parsed[j].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_raw_block(raw_key: str, raw: str, source: str, rb: RawBlock, allowed: Vec<u32>) -> Vec<MdBlock> {
+    let out: Vec<MdBlock> = []
+    if rb.kind is .Fence {
+        let info = source[rb.info_start..rb.info_end]
+        let language = fence_language(info)
+        let body_owned = extract_fence_body(source, rb.body_start, rb.close_at)
+        let body = move body_owned
+        let block = build_fence_block(raw_key, raw, rb.start, rb.end, rb.open, language, body, rb.body_start, allowed)
+        out.push(block)
+        return out
+    }
+    if rb.kind is .Math {
+        let block = parse_math_block(raw_key, raw, source, rb)
+        out.push(block)
+        return out
+    }
+    let bsrc = raw
+    md.parse_events(bsrc, md.Flavor.Gfm) { batch, mut _inlines =>
+        let quote_depth: u64 = 0u64
+        let pending_marker: str = ""
+        let raw_base = rb.start
+        // md.parse_events was called on raw slice; batch.source_span returns offsets into raw.
+        for ei in 0..batch.events.len {
+            let ev = batch.events[ei]
+            match ev {
+                .Quote { count } => { quote_depth += count }
+                .EndQuote { count } => { quote_depth = if quote_depth >= count { quote_depth - count } else { 0u64 } }
+                .Item { kind, position: _, task } => {
+                    pending_marker = list_marker_text(kind, task)
+                }
+                .EndItem => { if pending_marker.len() > 0u64 { pending_marker = "" } }
+                .EndList { kind: _, count: _ } => { pending_marker = "" }
+                .Heading { level, text } => {
+                    let evsrc = batch.sources[ei]
+                    let marker = pending_marker.clone()
+                    let indent = source_indent_cols(source, raw_base + evsrc.start)
+                    pending_marker = ""
+                    let b = MdBlock {
+                        key: ""
+                        raw: ""
+                        start: raw_base + evsrc.start
+                        end: raw_base + evsrc.end
+                        kind: .Heading
+                        heading_level: level
+                        quote_depth: quote_depth
+                        indent_cols: indent
+                        marker: marker
+                    }
+                    let slice = text.slice(batch.text)
+                    let slice_str = std.text.from_utf8_slice(slice) ?? ""
+                    let runs: Vec<Run> = []
+                    let links: Vec<LinkTarget> = []
+                    let rejected: Vec<str> = []
+                    anvil.rich.parse_inline(slice_str, 0u64, slice_str.len(), false, false, false, NO_LINK, allowed, mut links, mut rejected, mut runs, 0u64)
+                    anvil.rich.map_runs(batch, raw_base, text.start, mut runs)
+                    b.runs = move runs
+                    b.links = move links
+                    b.rejected_links = move rejected
+                    mark_inline_math_parity(mut b)
+                    out.push(b)
+                }
+                .Para { text, parent: _ } => {
+                    let evsrc = batch.sources[ei]
+                    let marker = pending_marker.clone()
+                    let indent = source_indent_cols(source, raw_base + evsrc.start)
+                    pending_marker = ""
+                    let b = MdBlock {
+                        key: ""
+                        raw: ""
+                        start: raw_base + evsrc.start
+                        end: raw_base + evsrc.end
+                        kind: .Paragraph
+                        quote_depth: quote_depth
+                        indent_cols: indent
+                        marker: marker
+                    }
+                    let slice = text.slice(batch.text)
+                    let slice_str = std.text.from_utf8_slice(slice) ?? ""
+                    let runs: Vec<Run> = []
+                    let links: Vec<LinkTarget> = []
+                    let rejected: Vec<str> = []
+                    anvil.rich.parse_inline(slice_str, 0u64, slice_str.len(), false, false, false, NO_LINK, allowed, mut links, mut rejected, mut runs, 0u64)
+                    anvil.rich.map_runs(batch, raw_base, text.start, mut runs)
+                    b.runs = move runs
+                    b.links = move links
+                    b.rejected_links = move rejected
+                    mark_inline_math_parity(mut b)
+                    out.push(b)
+                }
+                .Rule => {
+                    let evsrc = batch.sources[ei]
+                    let marker = pending_marker.clone()
+                    let indent = source_indent_cols(source, raw_base + evsrc.start)
+                    pending_marker = ""
+                    out.push(MdBlock {
+                        key: ""
+                        raw: ""
+                        start: raw_base + evsrc.start
+                        end: raw_base + evsrc.end
+                        kind: .Rule
+                        quote_depth: quote_depth
+                        indent_cols: indent
+                        marker: marker
+                    })
+                }
+                .Code { info, text } => {
+                    let evsrc = batch.sources[ei]
+                    let marker = pending_marker.clone()
+                    let indent = source_indent_cols(source, raw_base + evsrc.start)
+                    pending_marker = ""
+                    let info_s = info.slice(batch.text)
+                    let info_str = std.text.from_utf8_slice(info_s) ?? ""
+                    let lang = fence_language(info_str)
+                    let text_s = text.slice(batch.text)
+                    let body = std.text.from_utf8_slice(text_s) ?? ""
+                    if body.ends_with("\n") { body = body[0..body.len() - 1u64].clone() }
+                    let ts = batch.source_span(text)
+                    let src_base = raw_base + ts.start
+                    let block = build_fence_block(raw_key, raw.clone(), raw_base + evsrc.start, raw_base + evsrc.end, false, lang, body, src_base, allowed)
+                    let b = block
+                    b.key = raw_key.clone()
+                    b.raw = raw.clone()
+                    b.marker = marker
+                    b.indent_cols = indent
+                    b.quote_depth = quote_depth
+                    out.push(b)
+                }
+                .Raw { text } => {
+                    let evsrc = batch.sources[ei]
+                    let marker = pending_marker.clone()
+                    let indent = source_indent_cols(source, raw_base + evsrc.start)
+                    pending_marker = ""
+                    let ts = batch.source_span(text)
+                    let slice_str = std.text.from_utf8_slice(text.slice(batch.text)) ?? ""
+                    if slice_str.ends_with("\n") { slice_str = slice_str[0..slice_str.len() - 1u64].clone() }
+                    let runs: Vec<Run> = []
+                    if slice_str.len() > 0u64 {
+                        runs.push(Run {
+                            text: slice_str
+                            src_start: raw_base + ts.start
+                            src_end: raw_base + ts.end
+                            syn: .Plain
+                        })
+                    }
+                    out.push(MdBlock {
+                        key: ""
+                        raw: ""
+                        start: raw_base + evsrc.start
+                        end: raw_base + evsrc.end
+                        kind: .RawText
+                        quote_depth: quote_depth
+                        indent_cols: indent
+                        marker: marker
+                        runs: move runs
+                    })
+                }
+                .Table { text, layout } => {
+                    let evsrc = batch.sources[ei]
+                    let marker = pending_marker.clone()
+                    let indent = source_indent_cols(source, raw_base + evsrc.start)
+                    pending_marker = ""
+                    let block = parse_table_block(raw_key, raw.clone(), batch, text, layout, quote_depth, indent, marker, allowed, raw_base)
+                    out.push(block)
+                }
+            }
+        }
+    }
+    for i in 0..out.len() {
+        if i == 0u64 { out[i].key = raw_key.clone() }
+        else { out[i].key = "${raw_key}/${i}" }
+        out[i].raw = raw.clone()
+    }
+    out
+}
+
+priv fn parse_table_block(
+    raw_key: str,
+    raw: str,
+    batch: md.Batch,
+    text: md.Span,
+    layout: md.TableLayout,
+    quote_depth: u64,
+    indent: u64,
+    marker: str,
+    allowed: Vec<u32>,
+    raw_base: u64,
+) -> MdBlock {
+    let b = MdBlock {
+        key: raw_key.clone()
+        raw: raw.clone()
+        start: raw_base + text.start
+        end: raw_base + text.end
+        kind: .Table
+        quote_depth: quote_depth
+        indent_cols: indent
+        marker: marker.clone()
+    }
+    let tbl_str = std.text.from_utf8_slice(text.slice(batch.text)) ?? ""
+    let ncols = layout.end - layout.start
+    let ci = layout.start
+    while ci < layout.end {
+        let col = batch.columns[ci]
+        let cell_s = col.cell.slice(tbl_str)
+        let cell_str = std.text.from_utf8_slice(cell_s) ?? ""
+        let runs: Vec<Run> = []
+        let links: Vec<LinkTarget> = []
+        let rejected: Vec<str> = []
+        anvil.rich.parse_inline(cell_str, 0u64, cell_str.len(), true, false, false, NO_LINK, allowed, mut links, mut rejected, mut runs, 0u64)
+        anvil.rich.map_runs(batch, raw_base, text.start + col.cell.start, mut runs)
+        b.header.push(TableCell { runs: move runs })
+        for k in 0..links.len() { b.links.push(links[k].clone()) }
+        for k in 0..rejected.len() { b.rejected_links.push(rejected[k].clone()) }
+        b.aligns.push(match col.align {
+            .Center => 1u8
+            .Right => 2u8
+            _ => 0u8
+        })
+        ci += 1u64
+    }
+    // Body rows.
+    let tbl_len = tbl_str.len()
+    let row_at = layout.body
+    while row_at < tbl_len {
+        let row_end = row_at
+        while row_end < tbl_len && tbl_str.byte(row_end) != '\n' { row_end += 1u64 }
+        let real_end = row_end
+        if real_end > row_at && tbl_str.byte(real_end - 1u64) == '\r' { real_end -= 1u64 }
+        let row_s = tbl_str[row_at..real_end]
+        let spans: Vec<md.Span> = []
+        md.split_table_row(row_s, mut spans)
+        let cell_count = std.num.min<u64>(spans.len(), ncols)
+        let row = TableRow {}
+        for k in 0..cell_count {
+            let sp = spans[k]
+            let cell_s = sp.slice(row_s)
+            let cell_str = std.text.from_utf8_slice(cell_s) ?? ""
+            let runs: Vec<Run> = []
+            let links: Vec<LinkTarget> = []
+            let rejected: Vec<str> = []
+            anvil.rich.parse_inline(cell_str, 0u64, cell_str.len(), false, false, false, NO_LINK, allowed, mut links, mut rejected, mut runs, 0u64)
+            // Rebase inline slice offsets to the batch text coordinate for mapping.
+            for z in 0..runs.len() {
+                runs[z].src_start = text.start + row_at + sp.start + runs[z].src_start
+                runs[z].src_end = text.start + row_at + sp.start + runs[z].src_end
+            }
+            anvil.rich.map_runs_absolute(batch, raw_base, mut runs)
+            row.cells.push(TableCell { runs: move runs })
+            for z in 0..links.len() { b.links.push(links[z].clone()) }
+            for z in 0..rejected.len() { b.rejected_links.push(rejected[z].clone()) }
+        }
+        while row.cells.len() < ncols {
+            row.cells.push(TableCell {})
+        }
+        b.rows.push(move row)
+        row_at = if row_end < tbl_len { row_end + 1u64 } else { tbl_len }
+    }
+    b
+}
+
+priv fn extract_fence_body(src: str, body_start: u64, close_at: u64) -> str {
+    let out: str = ""
+    let limit = if close_at <= src.len() { close_at } else { src.len() }
+    let cur = body_start
+    let first = true
+    while cur < limit {
+        let le = l_end(src, cur)
+        let cln = l_next(src, cur)
+        if !first { out.push("\n") }
+        first = false
+        out.push(src[cur..le])
+        if cln <= cur { break }
+        cur = cln
+    }
+    out
+}
+
+priv fn parse_math_block(raw_key: str, raw: str, source: str, rb: RawBlock) -> MdBlock {
+    let kind = rb.info_start
+    let body = ""
+    if rb.same_line {
+        // Single-line form: same-line opener and closer inside the opening line.
+        let at = rb.start
+        let le = l_end(source, at)
+        let p = trim_l(source, at, le)
+        let close = line_has_math_close(source, p + 2u64, le, kind, p + 2u64) ?? le
+        body = source[p + 2u64..close].trim().clone()
+    } else {
+        let limit = if rb.close_at <= source.len() { rb.close_at } else { source.len() }
+        let cur = rb.body_start
+        let first = true
+        while cur < limit {
+            let le = l_end(source, cur)
+            let cln = l_next(source, cur)
+            if !first { body.push("\n") }
+            first = false
+            body.push(source[cur..le])
+            if cln <= cur { break }
+            cur = cln
+        }
+        if !rb.open && rb.close_at < source.len() {
+            let cle = l_end(source, rb.close_at)
+            let p = trim_l(source, rb.close_at, cle)
+            let close = line_has_math_close(source, rb.close_at, cle, kind, rb.close_at)
+            if close is .Some(cp) {
+                if cp > p {
+                    let part = source[p..cp].trim().clone()
+                    if part.len() > 0u64 {
+                        if body.len() > 0u64 { body.push("\n") }
+                        body.push(part)
+                    }
+                }
+            }
+        }
+    }
+    let final_body = body.trim().clone()
+    let mc = math_classify(final_body)
+    let parity: Parity = if rb.open { .SourceFallback } else { mc.0 }
+    let note: str = if rb.open { "math source fallback: unfinished expression" } else { mc.1 }
+    MdBlock {
+        key: raw_key.clone()
+        raw: raw.clone()
+        start: rb.start
+        end: rb.end
+        kind: .Math
+        code: final_body
+        code_src_start: rb.body_start
+        language: "math"
+        open: rb.open
+        parity: parity
+        parity_note: note
+    }
+}
+
+priv fn build_fence_block(
+    raw_key: str,
+    raw: str,
+    start: u64,
+    end: u64,
+    open: bool,
+    language: str,
+    body: str,
+    src_base: u64,
+    allowed: Vec<u32>,
+) -> MdBlock {
+    let b = MdBlock {
+        key: raw_key.clone()
+        raw: raw.clone()
+        start: start
+        end: end
+        open: open
+        language: language.clone()
+        code: body.clone()
+        code_src_start: src_base
+    }
+    if language == "mermaid" {
+        b.kind = .Mermaid
+        if open {
+            b.parity = .SourceFallback
+            b.parity_note = "mermaid source fallback: streaming"
+        } else {
+            let scene_l = anvil.rich.mermaid_scene_for(b.code, false, 680.0)
+            let scene_d = anvil.rich.mermaid_scene_for(b.code, true, 680.0)
+            if scene_l is .Some(_) && scene_d is .Some(_) {
+                b.diagram_light = scene_l
+                b.diagram_dark = scene_d
+                b.parity = .Rendered
+                b.parity_note = "mermaid diagram rendered natively"
+            } else {
+                let (ok, note) = validate_mermaid(b.code)
+                b.parity = .SourceFallback
+                b.parity_note = note
+                let _ = ok
+            }
+        }
+        return b
+    }
+    if language == "math" {
+        b.kind = .Math
+        if open {
+            b.parity = .SourceFallback
+            b.parity_note = "math source fallback: unfinished expression"
+        } else {
+            let mc = math_classify(b.code)
+            b.parity = mc.0
+            b.parity_note = mc.1
+        }
+        return b
+    }
+    b.kind = .Code
+    b.parity = .Rendered
+    b.parity_note = ""
+    let runs: Vec<Run> = []
+    anvil.rich.highlight_code(b.code, language, src_base, mut runs)
+    b.runs = move runs
+    let _ = allowed
+    b
+}
+
+priv fn mark_inline_math_parity(mut b: MdBlock) {
+    for i in 0..b.runs.len() {
+        if b.runs[i].flags.math && !b.runs[i].flags.math_native {
+            b.language = "math".clone()
+            if b.runs[i].flags.math_invalid {
+                b.parity = .Invalid
+                b.parity_note = "inline math source fallback: invalid TeX"
+            } else {
+                b.parity = .SourceFallback
+                b.parity_note = "inline math source fallback: unsupported TeX construct"
+            }
+            return
+        }
+    }
+}
+
+priv fn fence_language(info: str) -> str {
+    let p = trim_l(info, 0u64, info.len())
+    let e = trim_r(info, p, info.len())
+    if p >= e { return "text" }
+    let end = p
+    while end < e && !is_space_b(info.byte(end)) { end += 1u64 }
+    let out: str = ""
+    let i = p
+    while i < end {
+        let c = info.byte(i)
+        if c == '\\' && i + 1u64 < end {
+            i += 1u64
+            out.push(info[i..i + 1u64])
+            i += 1u64
+        } else {
+            let lc = lower_b(c)
+            let is_l = (lc >= 'a' && lc <= 'z') || (lc >= '0' && lc <= '9') || lc == '+' || lc == '#' || lc == '-' || lc == '_' || lc == '.'
+            if is_l { out.push(info[i..i + 1u64]) }
+            i += 1u64
+        }
+    }
+    if out.len() == 0u64 { "text" } else { out }
+}
+
+priv fn list_marker_text(kind: md.ListKind, task: md.TaskState) -> str {
+    let base = match kind {
+        .Bullet => "• "
+        .Ordered { start } => "${start}. "
+    }
+    match task {
+        .Checked => "${base}[x] "
+        .Unchecked => "${base}[ ] "
+        .None => base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mermaid validation
+// ---------------------------------------------------------------------------
+
+priv fn mermaid_err_text(err: mermaid.Error) -> str {
+    match err {
+        .Empty => "mermaid source fallback: empty diagram"
+        .UnsupportedDiagram { header, line: _, col: _ } => "mermaid source fallback: unsupported diagram ${header}"
+        .Syntax { line, col, message: _ } => "mermaid source fallback: syntax error at ${line}:${col}"
+        .LimitExceeded { kind: _, limit: _, line: _, col: _ } => "mermaid source fallback: diagram limit exceeded"
+    }
+}
+
+pub fn validate_mermaid(code: str) -> (bool, str) {
+    let parsed = mermaid.parse(code) catch { err => { return (false, mermaid_err_text(err)) } }
+    let _scene = mermaid.layout(parsed, mermaid.Style.light()) catch { err => { return (false, mermaid_err_text(err)) } }
+    (true, "")
+}
+
+// ---------------------------------------------------------------------------
+// Inline Markdown parser with exact source offsets
+// ---------------------------------------------------------------------------
+
+pub fn parse_inline(
+    src: str,
+    start: u64,
+    end: u64,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    active_link: u64,
+    allowed: Vec<u32>,
+    mut links: Vec<LinkTarget>,
+    mut rejected: Vec<str>,
+    mut runs: Vec<Run>,
+    depth: u64,
+) {
+    if depth > 16u64 || start >= end { return }
+    let lim = if end <= src.len() { end } else { src.len() }
+    let flags = SpanFlags { bold: bold, italic: italic, strike: strike }
+    let i = start
+    let seg = start
+    while i < lim {
+        let b = src.byte(i)
+        // Bare HTTP(S) autolink.
+        if b == 'h' && (starts_at(src, i, "http://") || starts_at(src, i, "https://"))
+            && (i == start || !is_alnum_b(src.byte(i - 1u64)))
+        {
+            if seg < i {
+                emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain)
+            }
+            let ue = i
+            while ue < lim {
+                let c = src.byte(ue)
+                if is_space_b(c) || c == '\n' || c == '<' || c == '>' || c == ')' || c == ']' || c == '"' { break }
+                ue += 1u64
+            }
+            while ue > i && is_trailing_url_punct(src.byte(ue - 1u64)) { ue -= 1u64 }
+            if ue == i { i += 1u64; continue }
+            let url = src[i..ue].clone()
+            let link_idx = links.len()
+            links.push(LinkTarget { kind: .External, label: url.clone(), url: url.clone(), citation: 0u64 })
+            emit_run(mut runs, url, i, ue, flags, link_idx, .Plain)
+            i = ue
+            seg = i
+            continue
+        }
+        if b == '\n' {
+            if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+            // Soft line break renders as a space; hard break (two trailing spaces or backslash)
+            // is handled at the line break using the previous byte.
+            let hard = i > start && src.byte(i - 1u64) == '\\'
+            if hard {
+                emit_run(mut runs, "\n", i - 1u64, i + 1u64, flags, active_link, .Plain)
+            } else {
+                emit_run(mut runs, " ", i, i + 1u64, flags, active_link, .Plain)
+            }
+            i += 1u64
+            seg = i
+            continue
+        }
+        if b == '\\' {
+            if i + 1u64 >= lim { i += 1u64; continue }
+            let n = src.byte(i + 1u64)
+            if n == '\n' {
+                if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                emit_run(mut runs, "\n", i, i + 2u64, flags, active_link, .Plain)
+                i += 2u64
+                seg = i
+                continue
+            }
+            if n == '(' && active_link == NO_LINK {
+                // Inline math \( ... \)
+                let close = find_seq(src, i + 2u64, lim, "\\)")
+                if close is .Some(cp) {
+                    if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                    let mf = flags
+                    mf.math = true
+                    let inner = src[i + 2u64..cp].trim().clone()
+                    let mc = math_classify(inner)
+                    if mc.0 is .Rendered { mf.math_native = true }
+                    else if mc.0 is .Invalid { mf.math_invalid = true }
+                    emit_run(mut runs, src[i..cp + 2u64].clone(), i, cp + 2u64, mf, active_link, .Plain)
+                    runs[runs.len() - 1u64].math_expr = inner
+                    i = cp + 2u64
+                    seg = i
+                    continue
+                }
+            }
+            if is_punct_escapable(n) {
+                if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                emit_run(mut runs, src[i + 1u64..i + 2u64].clone(), i, i + 2u64, flags, active_link, .Plain)
+                i += 2u64
+                seg = i
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == '`' {
+            let q = i
+            while q < lim && src.byte(q) == '`' { q += 1u64 }
+            let n = q - i
+            let close = find_backtick_close(src, q, lim, n)
+            if close is .Some(cp) {
+                if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                let raw_inner = src[q..cp].clone()
+                let content = raw_inner.replace("\n", " ")
+                if content.len() >= 2u64 && content.byte(0u64) == ' ' && content.byte(content.len() - 1u64) == ' '
+                    && !all_spaces(content)
+                {
+                    content = content[1u64..content.len() - 1u64].clone()
+                }
+                let cf = flags
+                cf.code = true
+                emit_run(mut runs, content, q, cp, cf, active_link, .Plain)
+                i = cp + n
+                seg = i
+                continue
+            }
+            i = q
+            continue
+        }
+        if b == '*' || b == '_' || b == '~' {
+            let q = i
+            while q < lim && src.byte(q) == b { q += 1u64 }
+            let run_len = q - i
+            if b == '~' && run_len < 2u64 {
+                i += 1u64
+                continue
+            }
+            let open_len = if b == '~' { 2u64 } else if run_len >= 3u64 { 3u64 } else if run_len >= 2u64 { 2u64 } else { 1u64 }
+            let boundary_ok = if b == '_' {
+                let before_ok = i == start || !is_alnum_b(src.byte(i - 1u64))
+                let after = q
+                let after_ok = after < lim && !is_space_b(src.byte(after))
+                before_ok && after_ok
+            } else { true }
+            if boundary_ok {
+                let close = find_emphasis_close(src, q, lim, b, open_len, b == '_')
+                if close is .Some(cp) {
+                    if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                    let nb = bold
+                    let ni = italic
+                    let ns = strike
+                    if b == '~' { ns = true }
+                    else if open_len == 3u64 { nb = true; ni = true }
+                    else if open_len == 2u64 { nb = true }
+                    else { ni = true }
+                    anvil.rich.parse_inline(src, q, cp, nb, ni, ns, active_link, allowed, mut links, mut rejected, mut runs, depth + 1u64)
+                    i = cp + open_len
+                    seg = i
+                    continue
+                }
+            }
+            // Not a matched delimiter: emit the delimiter run literally.
+            if run_len == 1u64 || b == '~' {
+                i += 1u64
+            } else {
+                i += open_len
+            }
+            if !boundary_ok { i = q }
+            continue
+        }
+        if b == '$' {
+            if i + 1u64 < lim && src.byte(i + 1u64) == '$' {
+                let close = find_seq(src, i + 2u64, lim, "$$")
+                if close is .Some(cp) {
+                    let inner = src[i + 2u64..cp].trim().clone()
+                    if inner.len() > 0u64 && src_between_no_newline(src, i, cp + 2u64) {
+                        if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                        let mf = flags
+                        mf.math = true
+                        let mc = math_classify(inner)
+                        if mc.0 is .Rendered { mf.math_native = true }
+                        else if mc.0 is .Invalid { mf.math_invalid = true }
+                        emit_run(mut runs, src[i..cp + 2u64].clone(), i, cp + 2u64, mf, active_link, .Plain)
+                        runs[runs.len() - 1u64].math_expr = inner
+                        i = cp + 2u64
+                        seg = i
+                        continue
+                    }
+                }
+            } else {
+                let close = find_dollar_close(src, i + 1u64, lim)
+                if close is .Some(cp) {
+                    let inner = src[i + 1u64..cp].trim().clone()
+                    if inner.len() > 0u64 {
+                        if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                        let mf = flags
+                        mf.math = true
+                        let mc = math_classify(inner)
+                        if mc.0 is .Rendered { mf.math_native = true }
+                        else if mc.0 is .Invalid { mf.math_invalid = true }
+                        emit_run(mut runs, src[i..cp + 1u64].clone(), i, cp + 1u64, mf, active_link, .Plain)
+                        runs[runs.len() - 1u64].math_expr = inner
+                        i = cp + 1u64
+                        seg = i
+                        continue
+                    }
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if b == '!' && i + 1u64 < lim && src.byte(i + 1u64) == '[' {
+            let close_label = find_link_label_close(src, i + 2u64, lim)
+            if close_label is .Some(cl) && cl + 1u64 < lim && src.byte(cl + 1u64) == '(' {
+                let parsed = parse_link_dest(src, cl + 1u64, lim)
+                if parsed is .Some(pd) {
+                    let (dest, close_paren) = (pd.0, pd.1)
+                    if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                    let alt_end = trim_r(src, i + 2u64, cl)
+                    let alt = src[i + 2u64..alt_end].clone()
+                    if alt.len() == 0u64 { alt = dest.clone() }
+                    let imf = flags
+                    imf.image = true
+                    // Unsafe image targets are never fetched; record them but render alt text.
+                    if is_unsafe_dest(dest) { rejected.push(dest.clone()) }
+                    // Decode simple backslash escapes in alt text for readability.
+                    let alt_decoded = decode_simple_escapes(alt)
+                    emit_run(mut runs, alt_decoded, i + 2u64, alt_end, imf, active_link, .Plain)
+                    i = close_paren + 1u64
+                    seg = i
+                    continue
+                }
+            }
+        }
+        if b == '[' && active_link == NO_LINK {
+            let close_label = find_link_label_close(src, i + 1u64, lim)
+            if close_label is .Some(cl) && cl + 2u64 < lim && src.byte(cl + 1u64) == '(' {
+                let parsed = parse_link_dest(src, cl + 1u64, lim)
+                if parsed is .Some(pd) {
+                    let (dest, close_paren) = (pd.0, pd.1)
+                    if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                    let label_txt = decode_simple_escapes(src[i + 1u64..cl].clone())
+                    let (kind, target) = classify_link(dest, label_txt, allowed)
+                    if kind is .Citation || kind is .External {
+                        let link_idx = links.len()
+                        let t = target
+                        t.kind = kind
+                        links.push(t)
+                        anvil.rich.parse_inline(src, i + 1u64, cl, bold, italic, strike, link_idx, allowed, mut links, mut rejected, mut runs, depth + 1u64)
+                    } else {
+                        if kind is .Rejected { rejected.push(dest.clone()) }
+                        anvil.rich.parse_inline(src, i + 1u64, cl, bold, italic, strike, NO_LINK, allowed, mut links, mut rejected, mut runs, depth + 1u64)
+                    }
+                    i = close_paren + 1u64
+                    seg = i
+                    continue
+                }
+            }
+        }
+        if b == '<' {
+            let gt = i + 1u64
+            while gt < lim && src.byte(gt) != '>' && src.byte(gt) != '\n' { gt += 1u64 }
+            if gt < lim && src.byte(gt) == '>' {
+                let inner = src[i + 1u64..gt]
+                let trimmed = inner.trim()
+                if starts_with_ci(trimmed, 0u64, "http://") || starts_with_ci(trimmed, 0u64, "https://")
+                    && no_control_or_space(trimmed)
+                {
+                    if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                    let url = trimmed.clone()
+                    let link_idx = links.len()
+                    links.push(LinkTarget { kind: .External, label: url.clone(), url: url.clone(), citation: 0u64 })
+                    emit_run(mut runs, url, i + 1u64, gt, flags, link_idx, .Plain)
+                    i = gt + 1u64
+                    seg = i
+                    continue
+                }
+                if starts_with_ci(trimmed, 0u64, "mailto:") {
+                    if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                    emit_run(mut runs, trimmed.clone(), i + 1u64, gt, flags, active_link, .Plain)
+                    i = gt + 1u64
+                    seg = i
+                    continue
+                }
+            }
+        }
+        if b == '&' {
+            let decoded = decode_entity(src, i, lim)
+            if decoded is .Some(d) {
+                let (text, length) = (d.0, d.1)
+                if seg < i { emit_run(mut runs, src[seg..i].clone(), seg, i, flags, active_link, .Plain) }
+                emit_run(mut runs, text, i, i + length, flags, active_link, .Plain)
+                i += length
+                seg = i
+                continue
+            }
+        }
+        i += 1u64
+    }
+    if seg < lim { emit_run(mut runs, src[seg..lim].clone(), seg, lim, flags, active_link, .Plain) }
+}
+
+pub fn emit_run(mut runs: Vec<Run>, text: str, src_start: u64, src_end: u64, flags: SpanFlags, link_index: u64, syn: SyntaxKind) {
+    if text.len() == 0u64 { return }
+    let n = runs.len()
+    if n > 0u64 {
+        let p = runs[n - 1u64]
+        if !flags.math && !p.flags.math && p.syn == syn && p.link_index == link_index && same_flags(p.flags, flags) && p.src_end == src_start {
+            runs[n - 1u64].text.push(text)
+            runs[n - 1u64].src_end = src_end
+            return
+        }
+    }
+    runs.push(Run {
+        text: text.clone()
+        src_start: src_start
+        src_end: src_end
+        syn: syn
+        flags: flags
+        link_index: link_index
+    })
+}
+
+priv fn same_flags(a: SpanFlags, b: SpanFlags) -> bool {
+    a.bold == b.bold && a.italic == b.italic && a.strike == b.strike && a.code == b.code
+        && a.math == b.math && a.math_invalid == b.math_invalid && a.math_native == b.math_native && a.image == b.image
+}
+
+priv fn all_spaces(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_space_b(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_punct_escapable(b: u8) -> bool {
+    b == '\\' || b == '`' || b == '*' || b == '_' || b == '{' || b == '}' || b == '['
+        || b == ']' || b == '(' || b == ')' || b == '#' || b == '+' || b == '-' || b == '.'
+        || b == '!' || b == '~' || b == '|' || b == '>' || b == '<' || b == '$' || b == '&'
+        || b == '"' || b == '\'' || b == ':'
+}
+
+priv fn is_punct_delim(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']'
+}
+
+priv fn is_trailing_url_punct(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == '.'
+}
+
+priv fn src_between_no_newline(src: str, a: u64, b: u64) -> bool {
+    let i = a
+    while i < b {
+        if src.byte(i) == '\n' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn no_control_or_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c <= 32u8 || c == 127u8 { return false }
+    }
+    true
+}
+
+priv fn find_seq(src: str, from: u64, lim: u64, pat: str) -> Option<u64> {
+    if pat.len() == 0u64 || from + pat.len() > lim { return .None }
+    let last = lim - pat.len()
+    let i = from
+    while i <= last {
+        if starts_at(src, i, pat) { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_backtick_close(src: str, from: u64, lim: u64, n: u64) -> Option<u64> {
+    let i = from
+    while i < lim {
+        if src.byte(i) == '`' {
+            let s = i
+            while i < lim && src.byte(i) == '`' { i += 1u64 }
+            if i - s == n { return .Some(s) }
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn find_emphasis_close(src: str, from: u64, lim: u64, ch: u8, need: u64, underscore: bool) -> Option<u64> {
+    let i = from
+    while i < lim {
+        let b = src.byte(i)
+        if b == '\\' { i += 2u64; continue }
+        if b == '`' {
+            // Skip code spans so delimiters inside code do not close emphasis.
+            let s = i
+            while i < lim && src.byte(i) == '`' { i += 1u64 }
+            let n = i - s
+            if find_backtick_close(src, i, lim, n) is .Some(cp) { i = cp + n; continue }
+            continue
+        }
+        if b == ch {
+            let s = i
+            while i < lim && src.byte(i) == ch { i += 1u64 }
+            let run = i - s
+            if run >= need {
+                if underscore {
+                    let before_ok = s > from && !is_space_b(src.byte(s - 1u64))
+                    let after_ok = i >= lim || !is_alnum_b(src.byte(i))
+                    if before_ok && after_ok { return .Some(s) }
+                } else {
+                    return .Some(s)
+                }
+            }
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_dollar_close(src: str, from: u64, lim: u64) -> Option<u64> {
+    let i = from
+    while i < lim {
+        let b = src.byte(i)
+        if b == '\n' { return .None }
+        if b == '\\' { i += 2u64; continue }
+        if b == '$' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_link_label_close(src: str, from: u64, lim: u64) -> Option<u64> {
+    let i = from
+    let depth: u64 = 1u64
+    while i < lim {
+        let b = src.byte(i)
+        if b == '\\' { i += 2u64; continue }
+        if b == '\n' { return .None }
+        if b == '[' { depth += 1u64 }
+        else if b == ']' {
+            depth -= 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_link_dest(src: str, paren: u64, lim: u64) -> Option<(str, u64)> {
+    if paren >= lim || src.byte(paren) != '(' { return .None }
+    let i = paren + 1u64
+    while i < lim && is_space_b(src.byte(i)) { i += 1u64 }
+    if i >= lim { return .None }
+    let dest = ""
+    if src.byte(i) == '<' {
+        i += 1u64
+        let ds = i
+        while i < lim && src.byte(i) != '>' && src.byte(i) != '\n' { i += 1u64 }
+        if i >= lim || src.byte(i) != '>' { return .None }
+        dest = src[ds..i].clone()
+        i += 1u64
+    } else {
+        let ds = i
+        let pdepth: u64 = 0u64
+        while i < lim {
+            let c = src.byte(i)
+            if c == '\\' && i + 1u64 < lim { i += 2u64; continue }
+            if c == '(' { pdepth += 1u64; i += 1u64; continue }
+            if c == ')' {
+                if pdepth == 0u64 { break }
+                pdepth -= 1u64
+                i += 1u64
+                continue
+            }
+            if is_space_b(c) || c == '\n' { break }
+            i += 1u64
+        }
+        dest = src[ds..i].clone()
+    }
+    while i < lim && is_space_b(src.byte(i)) { i += 1u64 }
+    // Optional title.
+    if i < lim && (src.byte(i) == '"' || src.byte(i) == '\'' || src.byte(i) == '(') {
+        let open = src.byte(i)
+        let close_ch = if open == '(' { ')' } else { open }
+        i += 1u64
+        let ts = i
+        while i < lim && src.byte(i) != close_ch {
+            if src.byte(i) == '\\' && i + 1u64 < lim { i += 2u64; continue }
+            if src.byte(i) == '\n' { return .None }
+            i += 1u64
+        }
+        if i >= lim || src.byte(i) != close_ch { return .None }
+        let _ = ts
+        i += 1u64
+        while i < lim && is_space_b(src.byte(i)) { i += 1u64 }
+    }
+    if i >= lim || src.byte(i) != ')' { return .None }
+    .Some((dest, i))
+}
+
+priv fn decode_simple_escapes(src: str) -> str {
+    let out: str = ""
+    let i = 0u64
+    while i < src.len() {
+        let c = src.byte(i)
+        if c == '\\' && i + 1u64 < src.len() && is_punct_escapable(src.byte(i + 1u64)) {
+            out.push(src[i + 1u64..i + 2u64].clone())
+            i += 2u64
+        } else if c < 0x80u8 {
+            out.push(src[i..i + 1u64])
+            i += 1u64
+        } else {
+            let e = next_scalar_end(src, i, src.len())
+            out.push(src[i..e])
+            i = e
+        }
+    }
+    out
+}
+
+pub fn is_unsafe_dest(dest: str) -> bool {
+    let t = dest.trim()
+    if starts_with_ci(t, 0u64, "javascript:") || starts_with_ci(t, 0u64, "data:")
+        || starts_with_ci(t, 0u64, "vbscript:") || starts_with_ci(t, 0u64, "file:")
+    {
+        return true
+    }
+    // Lowercase scheme check for unknown active schemes.
+    let i = 0u64
+    while i < t.len() {
+        let c = t.byte(i)
+        if c == ':' { return !(starts_with_ci(t, 0u64, "http:") || starts_with_ci(t, 0u64, "https:") || starts_with_ci(t, 0u64, "mailto:") || starts_with_ci(t, 0u64, "anvil-cite:")) }
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'
+        if !ok { break }
+        i += 1u64
+    }
+    false
+}
+
+priv fn classify_link(dest: str, label: str, allowed: Vec<u32>) -> (LinkKind, LinkTarget) {
+    let t = dest.trim()
+    if starts_with_ci(t, 0u64, "anvil-cite:") {
+        let rest = t[11u64..]
+        if rest.len() > 0u64 && all_digits(rest) {
+            let num = std.num.parse_u64(rest) ?? 0u64
+            let ok = false
+            for i in 0..allowed.len() {
+                if allowed[i].to_u64() == num { ok = true }
+            }
+            if ok && num > 0u64 {
+                return (.Citation, LinkTarget { kind: .Citation, label: label.clone(), url: t.clone(), citation: num })
+            }
+        }
+        return (.Rejected, LinkTarget { kind: .Rejected, label: label.clone(), url: t.clone(), citation: 0u64 })
+    }
+    if (starts_with_ci(t, 0u64, "http://") || starts_with_ci(t, 0u64, "https://")) && no_control_or_space(t) {
+        return (.External, LinkTarget { kind: .External, label: label.clone(), url: t.clone(), citation: 0u64 })
+    }
+    if is_unsafe_dest(t) {
+        return (.Rejected, LinkTarget { kind: .Rejected, label: label.clone(), url: t.clone(), citation: 0u64 })
+    }
+    (.Inert, LinkTarget { kind: .Inert, label: label.clone(), url: t.clone(), citation: 0u64 })
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0..s.len() {
+        if !is_digit_b(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn decode_entity(src: str, i: u64, lim: u64) -> Option<(str, u64)> {
+    if starts_at(src, i, "&amp;") { return .Some(("&", 5u64)) }
+    if starts_at(src, i, "&lt;") { return .Some(("<", 4u64)) }
+    if starts_at(src, i, "&gt;") { return .Some((">", 4u64)) }
+    if starts_at(src, i, "&quot;") { return .Some(("\"", 6u64)) }
+    if starts_at(src, i, "&#39;") { return .Some(("'", 5u64)) }
+    if starts_at(src, i, "&nbsp;") { return .Some((" ", 6u64)) }
+    if starts_at(src, i, "&mdash;") { return .Some(("—", 7u64)) }
+    if starts_at(src, i, "&ndash;") { return .Some(("–", 7u64)) }
+    if starts_at(src, i, "&hellip;") { return .Some(("…", 8u64)) }
+    let _ = lim
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Source mapping for md normalized batches
+// ---------------------------------------------------------------------------
+
+pub fn map_runs(batch: md.Batch, raw_base: u64, norm_base: u64, mut runs: Vec<Run>) {
+    for i in 0..runs.len() {
+        let a = norm_base + runs[i].src_start
+        let b = norm_base + runs[i].src_end
+        let sp = batch.source_span(md.Span { start: a, end: b })
+        runs[i].src_start = raw_base + sp.start
+        runs[i].src_end = raw_base + sp.end
+    }
+}
+
+pub fn map_runs_absolute(batch: md.Batch, raw_base: u64, mut runs: Vec<Run>) {
+    for i in 0..runs.len() {
+        let sp = batch.source_span(md.Span { start: runs[i].src_start, end: runs[i].src_end })
+        runs[i].src_start = raw_base + sp.start
+        runs[i].src_end = raw_base + sp.end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Math source classification (explicit fallback; no TeX typesetter in Blood)
+// ---------------------------------------------------------------------------
+
+pub fn math_looks_valid(expr: str) -> bool {
+    let s = expr.trim()
+    if s.len() == 0u64 { return false }
+    let i = 0u64
+    let brace: i64 = 0i64
+    let paren: i64 = 0i64
+    let bracket: i64 = 0i64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '{' { brace += 1i64; i += 1u64; continue }
+        if c == '}' { brace -= 1i64; if brace < 0i64 { return false }; i += 1u64; continue }
+        if c == '(' { paren += 1i64; i += 1u64; continue }
+        if c == ')' { paren -= 1i64; if paren < 0i64 { return false }; i += 1u64; continue }
+        if c == '[' { bracket += 1i64; i += 1u64; continue }
+        if c == ']' { bracket -= 1i64; if bracket < 0i64 { return false }; i += 1u64; continue }
+        if c == '\\' {
+            if i + 1u64 >= s.len() { return false }
+            let n = s.byte(i + 1u64)
+            if (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') {
+                let start = i + 1u64
+                let j = start
+                while j < s.len() && (is_ascii_letter(s.byte(j))) { j += 1u64 }
+                let word = s[start..j].clone()
+                if !known_math_cmd(word) { return false }
+                i = j
+                continue
+            }
+            if !is_punct_escapable(n) && n != ' ' && n != ',' && n != ';' && n != '!' && n != '>' && n != '<' && n != '|' && n != '\\' {
+                return false
+            }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    brace == 0i64 && paren == 0i64 && bracket == 0i64
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn known_math_cmd(w: str) -> bool {
+    if w == "frac" || w == "int" || w == "sum" || w == "prod" || w == "binom" || w == "sqrt"
+        || w == "cdot" || w == "times" || w == "div" || w == "pm" || w == "mp"
+        || w == "le" || w == "ge" || w == "ne"
+    { return true }
+    if w == "leq" || w == "geq" || w == "neq" || w == "approx" || w == "equiv"
+        || w == "sim" || w == "propto" || w == "to" || w == "rightarrow"
+        || w == "leftarrow" || w == "leftrightarrow" || w == "Rightarrow"
+        || w == "Leftarrow" || w == "Leftrightarrow"
+    { return true }
+    if w == "implies" || w == "iff" || w == "mapsto" || w == "infty" || w == "partial"
+        || w == "nabla" || w == "forall" || w == "exists" || w == "in" || w == "notin"
+        || w == "subset" || w == "supset" || w == "subseteq" || w == "supseteq"
+    { return true }
+    if w == "cup" || w == "cap" || w == "setminus" || w == "emptyset" || w == "varnothing"
+        || w == "left" || w == "right" || w == "big" || w == "Big" || w == "bigg" || w == "Bigg"
+        || w == "bigl" || w == "bigr" || w == "Bigl" || w == "Bigr"
+    { return true }
+    if w == "biggl" || w == "biggr" || w == "sin" || w == "cos" || w == "tan" || w == "cot"
+        || w == "sec" || w == "csc" || w == "arcsin" || w == "arccos" || w == "arctan"
+        || w == "sinh" || w == "cosh" || w == "tanh" || w == "log" || w == "ln"
+    { return true }
+    if w == "exp" || w == "lim" || w == "max" || w == "min" || w == "sup" || w == "inf"
+        || w == "det" || w == "gcd" || w == "deg" || w == "dim" || w == "alpha" || w == "beta"
+        || w == "gamma" || w == "delta" || w == "epsilon"
+    { return true }
+    if w == "varepsilon" || w == "zeta" || w == "eta" || w == "theta" || w == "vartheta"
+        || w == "iota" || w == "kappa" || w == "lambda" || w == "mu" || w == "nu" || w == "xi"
+        || w == "pi" || w == "rho" || w == "sigma" || w == "tau"
+    { return true }
+    if w == "upsilon" || w == "phi" || w == "varphi" || w == "chi" || w == "psi" || w == "omega"
+        || w == "Gamma" || w == "Delta" || w == "Theta" || w == "Lambda" || w == "Xi"
+        || w == "Pi" || w == "Sigma" || w == "Upsilon" || w == "Phi"
+    { return true }
+    if w == "Psi" || w == "Omega" || w == "text" || w == "mathrm" || w == "mathbf"
+        || w == "mathit" || w == "mathbb" || w == "mathcal" || w == "mathsf" || w == "mathtt"
+        || w == "operatorname" || w == "over" || w == "choose" || w == "begin" || w == "end"
+    { return true }
+    if w == "matrix" || w == "pmatrix" || w == "bmatrix" || w == "vmatrix" || w == "cases"
+        || w == "vec" || w == "hat" || w == "bar" || w == "tilde" || w == "dot" || w == "ddot"
+        || w == "overline" || w == "underline" || w == "widehat" || w == "widetilde"
+    { return true }
+    if w == "quad" || w == "qquad" || w == "displaystyle" || w == "limits" || w == "nolimits"
+        || w == "dfrac" || w == "tfrac" || w == "genfrac" || w == "circ" || w == "prime"
+        || w == "degree" || w == "angle" || w == "perp" || w == "parallel" || w == "triangle"
+    { return true }
+    if w == "ldots" || w == "cdots" || w == "vdots" || w == "ddots" || w == "dots"
+        || w == "hbar" || w == "ell" || w == "Re" || w == "Im" || w == "boxed"
+        || w == "underbrace" || w == "overbrace" || w == "stackrel" || w == "substack"
+        || w == "color"
+    { return true }
+    if w == "hspace" || w == "vspace" || w == "phantom" || w == "neg" || w == "land"
+        || w == "lor" || w == "oplus" || w == "otimes" || w == "cong" || w == "star"
+        || w == "ast" || w == "bullet" || w == "mid" || w == "nmid" || w == "langle"
+    { return true }
+    if w == "rangle" || w == "lfloor" || w == "rfloor" || w == "lceil" || w == "rceil"
+        || w == "vert" || w == "Vert" || w == "lvert" || w == "rvert" || w == "lbrace"
+        || w == "rbrace"
+    { return true }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic code syntax highlighting
+// ---------------------------------------------------------------------------
+
+pub fn highlight_code(code: str, lang: str, base_src: u64, mut runs: Vec<Run>) {
+    let n = code.len()
+    let i = 0u64
+    let expect_fn = false
+    let is_py = lang == "py" || lang == "python" || lang == "toml" || lang == "sh" || lang == "bash" || lang == "yaml" || lang == "yml"
+    let is_rust = lang == "rust" || lang == "rs"
+    let is_sql = lang == "sql"
+    let is_c = lang == "c" || lang == "cpp" || lang == "c++" || lang == "cs" || lang == "java" || lang == "go" || lang == "js" || lang == "ts" || lang == "tsx" || lang == "jsx" || lang == "typescript" || lang == "javascript" || lang == "json"
+    let has_types = is_rust || is_c
+    while i < n {
+        let c = code.byte(i)
+        if c == '\n' {
+            emit_run(mut runs, "\n", base_src + i, base_src + i + 1u64, SpanFlags {}, NO_LINK, .Plain)
+            i += 1u64
+            continue
+        }
+        if is_space_b(c) || c == '\r' {
+            let s = i
+            while i < n && (is_space_b(code.byte(i)) || code.byte(i) == '\r') { i += 1u64 }
+            emit_run(mut runs, code[s..i].clone(), base_src + s, base_src + i, SpanFlags {}, NO_LINK, .Plain)
+            continue
+        }
+        // Comments.
+        let line_comment = starts_at(code, i, "//") || (is_py && c == '#') || (is_sql && starts_at(code, i, "--"))
+        if line_comment {
+            let s = i
+            while i < n && code.byte(i) != '\n' { i += 1u64 }
+            emit_run(mut runs, code[s..i].clone(), base_src + s, base_src + i, SpanFlags {}, NO_LINK, .Comment)
+            continue
+        }
+        if starts_at(code, i, "/*") {
+            let s = i
+            i += 2u64
+            while i + 1u64 < n && !(code.byte(i) == '*' && code.byte(i + 1u64) == '/') { i += 1u64 }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            emit_run(mut runs, code[s..i].clone(), base_src + s, base_src + i, SpanFlags {}, NO_LINK, .Comment)
+            continue
+        }
+        // Strings / chars.
+        if c == '"' || c == '\'' || c == '`' {
+            let s = i
+            let quote = c
+            i += 1u64
+            while i < n {
+                let q = code.byte(i)
+                if q == '\\' && i + 1u64 < n { i += 2u64; continue }
+                if q == quote { i += 1u64; break }
+                if q == '\n' && quote != '`' { break }
+                i += 1u64
+            }
+            emit_run(mut runs, code[s..i].clone(), base_src + s, base_src + i, SpanFlags {}, NO_LINK, .Str)
+            expect_fn = false
+            continue
+        }
+        // Numbers.
+        if is_digit_b(c) {
+            let s = i
+            while i < n {
+                let q = code.byte(i)
+                if is_alnum_b(q) || q == '.' || q == '_' { i += 1u64 } else { break }
+            }
+            emit_run(mut runs, code[s..i].clone(), base_src + s, base_src + i, SpanFlags {}, NO_LINK, .Literal)
+            expect_fn = false
+            continue
+        }
+        // Identifiers.
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' {
+            let s = i
+            while i < n {
+                let q = code.byte(i)
+                if is_alnum_b(q) || q == '_' || q == '$' { i += 1u64 } else { break }
+            }
+            let word = code[s..i].clone()
+            let was_fn = expect_fn
+            let syn = classify_code_word(word, lang, is_rust, is_c, is_sql, expect_fn)
+            if is_fn_keyword(word) { expect_fn = true }
+            else if was_fn { expect_fn = false }
+            emit_run(mut runs, code[s..i].clone(), base_src + s, base_src + i, SpanFlags {}, NO_LINK, syn)
+            continue
+        }
+        // Operators / punctuation (scalar-safe for non-ASCII bytes).
+        let s = i
+        let e = next_scalar_end(code, i, n)
+        emit_run(mut runs, code[s..e].clone(), base_src + s, base_src + e, SpanFlags {}, NO_LINK, .Plain)
+        i = e
+        expect_fn = false
+    }
+}
+
+priv fn is_fn_keyword(w: str) -> bool {
+    w == "fn" || w == "func" || w == "function" || w == "def" || w == "fun"
+}
+
+priv fn is_any_keyword(w: str) -> bool {
+    if w == "pub" || w == "fn" || w == "let" || w == "mut" || w == "const" || w == "static" || w == "struct" || w == "enum" || w == "impl" || w == "trait" { return true }
+    if w == "use" || w == "mod" || w == "crate" || w == "as" || w == "return" || w == "if" || w == "else" || w == "match" || w == "for" || w == "while" { return true }
+    if w == "loop" || w == "in" || w == "break" || w == "continue" || w == "where" || w == "async" || w == "await" || w == "move" || w == "ref" || w == "dyn" { return true }
+    if w == "type" || w == "unsafe" || w == "extern" || w == "self" || w == "Self" || w == "super" || w == "function" || w == "var" || w == "class" || w == "interface" { return true }
+    if w == "import" || w == "export" || w == "from" || w == "default" || w == "switch" || w == "case" || w == "new" || w == "this" || w == "extends" || w == "implements" { return true }
+    if w == "public" || w == "private" || w == "protected" || w == "readonly" || w == "func" || w == "package" || w == "def" || w == "elif" || w == "yield" || w == "with" { return true }
+    if w == "try" || w == "except" || w == "finally" || w == "raise" || w == "pass" || w == "lambda" || w == "and" || w == "or" || w == "not" || w == "is" { return true }
+    if w == "select" || w == "where" || w == "insert" || w == "update" || w == "delete" || w == "create" || w == "table" || w == "join" || w == "on" || w == "order" { return true }
+    if w == "by" || w == "group" || w == "auto" || w == "int" || w == "char" || w == "void" { return true }
+    false
+}
+
+priv fn is_any_type(w: str) -> bool {
+    if w == "bool" || w == "str" || w == "usize" || w == "isize" || w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "i8" || w == "i16" { return true }
+    if w == "i32" || w == "i64" || w == "f32" || w == "f64" || w == "string" || w == "number" || w == "boolean" || w == "any" || w == "String" || w == "Vec" { return true }
+    if w == "Option" || w == "Result" { return true }
+    false
+}
+
+priv fn classify_code_word(word: str, lang: str, is_rust: bool, is_c: bool, is_sql: bool, expect_fn: bool) -> SyntaxKind {
+    let _ = lang
+    let _ = is_sql
+    if word == "true" || word == "false" || word == "True" || word == "False" || word == "null" || word == "None" || word == "nil" || word == "undefined" { return .Literal }
+    if expect_fn { return .Function }
+    if is_any_keyword(word) { return .Keyword }
+    if is_rust && is_any_type(word) { return .Type }
+    if is_c && is_any_type(word) { return .Type }
+    if (is_rust || is_c) && word.len() > 1u64 {
+        let first = word.byte(0u64)
+        if first >= 'A' && first <= 'Z' { return .Type }
+    }
+    .Plain
+}

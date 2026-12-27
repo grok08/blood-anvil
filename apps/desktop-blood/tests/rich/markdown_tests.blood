@@ -1,0 +1,821 @@
+namespace anvil.tests.rich
+
+// Helpers ------------------------------------------------------------------
+
+priv fn rich_frame(width: f32, height: f32, dark: bool, now: f64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "fixture", generation: 1u64 }
+        now_seconds: now
+        width: width
+        height: height
+        dark: dark
+    }
+}
+
+priv struct TestApp {
+    state: anvil.rich.State
+    frame: anvil.contracts.FrameContext
+    effects: Vec<anvil.contracts.Effect> = []
+}
+
+priv fn test_draw(a: TestApp, mut v: ui.View<anvil.contracts.Intent>) {
+    anvil.rich.view(a.state, a.frame, mut v)
+}
+
+priv fn test_on(mut a: TestApp, move msg: anvil.contracts.Intent, move cmds: ui.Cmds<anvil.contracts.Intent>) -> ui.Cmds<anvil.contracts.Intent> {
+    let fx = anvil.rich.update(mut a.state, msg, a.frame)
+    for e in move fx { a.effects.push(e) }
+    move cmds
+}
+
+priv fn make_app(state: anvil.rich.State, width: f32, height: f32, dark: bool, now: f64) -> TestApp {
+    TestApp { state: state.clone(), frame: rich_frame(width, height, dark, now) }
+}
+
+priv fn render_layout(state: anvil.rich.State, item_index: u64, width: f32, dark: bool, now: f64) -> anvil.rich.ItemLayout {
+    let v = ui.View.empty<anvil.contracts.Intent>(width, 720.0)
+    anvil.rich.layout_item(mut v, state, item_index, width, dark, now)
+}
+
+priv fn rendered_text(lay: anvil.rich.ItemLayout) -> str {
+    let out = ""
+    for i in 0..lay.runs.len() { out.push(lay.runs[i].text.clone()) }
+    out
+}
+
+priv fn has_run(lay: anvil.rich.ItemLayout, needle: str) -> bool {
+    for i in 0..lay.runs.len() {
+        if lay.runs[i].text.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn find_run(lay: anvil.rich.ItemLayout, needle: str) -> Option<u64> {
+    for i in 0..lay.runs.len() {
+        if lay.runs[i].text.contains(needle) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_button(lay: anvil.rich.ItemLayout, index: u64) -> Option<anvil.rich.LaidButton> {
+    if index < lay.buttons.len() { return .Some(lay.buttons[index].clone()) }
+    .None
+}
+
+priv fn block_find(s: anvil.rich.State, item_key: str, kind: anvil.rich.BlockKind) -> Option<u64> {
+    for i in 0..s.items.len() {
+        if s.items[i].key == item_key {
+            for b in 0..s.items[i].blocks.len() {
+                if s.items[i].blocks[b].kind == kind { return .Some(b) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn effect_copy_text(move fx: Vec<anvil.contracts.Effect>) -> Option<str> {
+    for e in move fx {
+        match e {
+            .Copy(text) => { return .Some(text) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn effect_route_value(move fx: Vec<anvil.contracts.Effect>, owner: anvil.contracts.Feature, control: str) -> Option<str> {
+    for e in move fx {
+        match e {
+            .Route(intent) => {
+                match intent {
+                    .Activate { owner: o, control: c, value: v } => {
+                        if o == owner && c == control { return .Some(v) }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn effect_report_kind(move fx: Vec<anvil.contracts.Effect>) -> Option<anvil.contracts.FaultKind> {
+    for e in move fx {
+        match e {
+            .Report(fault) => { return .Some(fault.kind) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn layout_bounds_ok(lay: anvil.rich.ItemLayout, width: f32) -> bool {
+    for i in 0..lay.runs.len() {
+        let r = lay.runs[i].clone()
+        if !std.f32.is_finite(r.x) || !std.f32.is_finite(r.y) || !std.f32.is_finite(r.w) || !std.f32.is_finite(r.h) {
+            return false
+        }
+        if r.x < -0.5 || r.x + r.w > width + 0.5 { return false }
+        if r.y < -0.5 || r.y + r.h > lay.height + 0.5 { return false }
+    }
+    true
+}
+
+// Tests --------------------------------------------------------------------
+
+test "saved markdown scene renders native blocks code highlighting in both themes" {
+    let scene = anvil.rich.markdown_scene()
+    assert scene.items.len() == 2u64
+    let saved_key = anvil.rich.markdown_scene_saved_key()
+    let live_key = anvil.rich.markdown_scene_live_key()
+    assert saved_key == anvil.rich.scoped_item_key("http://127.0.0.1:3001", "thread-markdown", "turn-markdown-saved", "item-turn-markdown-saved-answer")
+    assert anvil.rich.block_count(scene, saved_key) > 4u64
+    assert anvil.rich.block_count(scene, live_key) == 3u64
+    if anvil.rich.item_text(scene, saved_key) is .Some(t) {
+        assert t == anvil.rich.MARKDOWN_SCENE_SAVED_ANSWER
+    } else {
+        assert false
+    }
+
+    // Table, code, mermaid and math block kinds are present.
+    let has_table = false
+    let has_code = false
+    let has_mermaid = false
+    let has_math = false
+    let has_heading = false
+    for i in 0..scene.items[0].blocks.len() {
+        match scene.items[0].blocks[i].kind {
+            .Heading => { has_heading = true }
+            .Table => { has_table = true }
+            .Code => { has_code = true }
+            .Mermaid => { has_mermaid = true }
+            .Math => { has_math = true }
+            _ => {}
+        }
+    }
+    assert has_table && has_code && has_mermaid && has_math && has_heading
+
+    // Parity register keeps source fallbacks separate from rendered parity.
+    let parity = anvil.rich.parity_records(scene)
+    let saw_mermaid_rendered = false
+    let saw_math_rendered = false
+    let saw_math_invalid = false
+    for i in 0..parity.len() {
+        if parity[i].language == "mermaid" && parity[i].parity == .Rendered { saw_mermaid_rendered = true }
+        if parity[i].language == "math" && parity[i].parity == .Rendered { saw_math_rendered = true }
+        if parity[i].language == "math" && parity[i].parity == .Invalid { saw_math_invalid = true }
+    }
+    assert saw_mermaid_rendered && saw_math_rendered && saw_math_invalid
+
+    // Layout content in light and dark themes.
+    let light = render_layout(scene.clone(), 0u64, 752.0, false, 0.0)
+    let dark = render_layout(scene.clone(), 0u64, 752.0, true, 0.0)
+    assert layout_bounds_ok(light, 752.0) && layout_bounds_ok(dark, 752.0)
+    let ltext = rendered_text(light)
+    let expectations: [str; 14] = ["Markdown answer", "Validated citation", "1", "Anvil Docs", "Native GPU UI", "Isolated", "Verified", "Inline equation", "Invalid equation", "\\badmacro{x}", "Flowchart", "Anvil Desktop", "anvil-client", "rust"]
+    for ei in 0..expectations.len() {
+        assert ltext.contains(expectations[ei])
+    }
+    assert has_run(light, "∫")
+    assert !ltext.contains("\\int_0^1")
+    assert !ltext.contains(r"$E = mc^2$")
+    let dtext = rendered_text(dark)
+    assert dtext.contains("Markdown answer") && dtext.contains("rust")
+    assert has_run(dark, "∫") && has_run(dark, "\\badmacro{x}")
+
+    // Native syntax colouring uses distinct theme colours for keyword/function/type.
+    let pl = anvil.rich.palette(false)
+    let pd = anvil.rich.palette(true)
+    assert pl.kw != pd.kw && pl.fun != pd.fun && pl.ty != pd.ty
+    let light_distinct: Vec<ui.Color> = []
+    let dark_distinct: Vec<ui.Color> = []
+    let saw_kw = false
+    let saw_fun = false
+    for i in 0..light.runs.len() {
+        let r = light.runs[i].clone()
+        if r.text.contains("markdown_ready") || r.text.contains("fn") || r.text.contains("bool") || r.text.contains("pub") {
+            if r.color == pl.kw { saw_kw = true }
+            if r.color == pl.fun { saw_fun = true }
+            if !light_distinct.contains(r.color) { light_distinct.push(r.color) }
+        }
+    }
+    assert saw_kw && saw_fun && light_distinct.len() >= 3u64
+    let saw_dark_kw = false
+    for i in 0..dark.runs.len() {
+        let r = dark.runs[i].clone()
+        if r.text.contains("fn") || r.text.contains("markdown_ready") || r.text.contains("bool") {
+            if r.color == pd.kw { saw_dark_kw = true }
+            if !dark_distinct.contains(r.color) { dark_distinct.push(r.color) }
+        }
+    }
+    assert saw_dark_kw && dark_distinct.len() >= 2u64
+    assert light_distinct[0] != dark_distinct[0]
+
+    // Table structure and code copy button.
+    assert light.buttons.len() >= 1u64
+    if find_button(light, 0u64) is .Some(b) {
+        assert b.label == "Copy code"
+        assert b.block_key.len() > 0u64
+    }
+}
+
+test "fixture parses lists quotes tasks and tables with exact raw text" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/rich/markdown_sample.md")?
+        let s = anvil.rich.initial()
+        let ids = Vec.new<u32>()
+        ids.push(1u32)
+        anvil.rich.set_turn_citations(mut s, "t1", move ids)
+        anvil.rich.upsert_item(mut s, "fixture-item", "t1", raw, false)
+        let saw_list = false
+        let saw_quote = false
+        let saw_table = false
+        let saw_task = false
+        let saw_ordered = false
+        for i in 0..s.items[0].blocks.len() {
+            if s.items[0].blocks[i].kind is .Table { saw_table = true }
+            if s.items[0].blocks[i].quote_depth > 0u64 { saw_quote = true }
+            if s.items[0].blocks[i].marker.contains("[x]") { saw_task = true }
+            if s.items[0].blocks[i].marker.contains("•") { saw_list = true }
+            if s.items[0].blocks[i].marker.contains("1.") { saw_ordered = true }
+        }
+        assert saw_list && saw_quote && saw_table && saw_task && saw_ordered
+        assert anvil.rich.item_text(s, "fixture-item") is .Some(_)
+        let lay = render_layout(s, 0u64, 752.0, false, 0.0)
+        let text = rendered_text(lay)
+        assert text.contains("Alpha bullet")
+        assert text.contains("Done task")
+        assert text.contains("Ordered item")
+        assert text.contains("Quoted")
+        assert text.contains("strong")
+        assert text.contains("emphasized")
+        assert layout_bounds_ok(lay, 752.0)
+    }
+}
+
+test "live answer streams partial link growing table unclosed fence and replacement" {
+    let s = anvil.rich.initial()
+    let item = "rich-live"
+    let turn = "turn-live"
+    anvil.rich.upsert_item(mut s, item, turn, "See [Anvil Do", true)
+    assert anvil.rich.block_count(s, item) == 1u64
+    assert s.items[0].blocks[0].kind is .Paragraph
+    assert s.items[0].blocks[0].links.len() == 0u64
+    let lay0 = render_layout(s.clone(), 0u64, 520.0, false, 0.0)
+    assert rendered_text(lay0).contains("[Anvil Do")
+    assert !has_run(lay0, "https://anvil.example.com/do")
+
+    // Complete link and table header + row.
+    anvil.rich.append_delta(mut s, item, turn, "cs](https://anvil.example.com/docs) and a table:\n\n| Name | Value |\n| --- | --- |\n| Alpha | 1 |\n")
+    assert anvil.rich.block_count(s, item) == 2u64
+    let paragraph_key = s.items[0].blocks[0].key.clone()
+    let table_key = s.items[0].blocks[1].key.clone()
+    assert s.items[0].blocks[1].kind is .Table
+    assert s.items[0].blocks[1].header.len() == 2u64
+    assert s.items[0].blocks[1].rows.len() == 1u64
+    assert s.items[0].blocks[0].links.len() == 1u64
+    assert s.items[0].blocks[0].links[0].kind is .External
+    assert s.items[0].blocks[0].links[0].url == "https://anvil.example.com/docs"
+    let lay1 = render_layout(s.clone(), 0u64, 520.0, false, 0.0)
+    let t1 = rendered_text(lay1)
+    assert t1.contains("Anvil Docs") && t1.contains("Alpha") && t1.contains("Name")
+
+    // Growing table row keeps stable block keys.
+    anvil.rich.append_delta(mut s, item, turn, "| Beta | 2 |\n")
+    assert s.items[0].blocks[0].key == paragraph_key
+    assert s.items[0].blocks[1].key == table_key
+    assert s.items[0].blocks[1].rows.len() == 2u64
+    let lay2 = render_layout(s.clone(), 0u64, 520.0, false, 0.0)
+    let t2 = rendered_text(lay2)
+    assert t2.contains("Alpha") && t2.contains("Beta")
+
+    // Unclosed fence streams as highlighted source with streaming marker + copy button.
+    anvil.rich.append_delta(mut s, item, turn, "\n```rust\nfn main() {\n    let count = 42;\n")
+    if block_find(s, item, .Code) is .Some(ci) {
+        assert s.items[0].blocks[ci].open
+        assert s.items[0].blocks[ci].language == "rust"
+        assert s.items[0].blocks[ci].code == "fn main() {\n    let count = 42;"
+        let code_key = s.items[0].blocks[ci].key.clone()
+        let lay3 = render_layout(s.clone(), 0u64, 520.0, false, 0.0)
+        let t3 = rendered_text(lay3)
+        assert t3.contains("fn main()") && t3.contains("count = 42") && t3.contains("rust · streaming")
+        assert layout_bounds_ok(lay3, 520.0)
+        if find_button(lay3, 0u64) is .Some(b) {
+            assert b.label == "Copy code"
+            assert b.block_key == code_key
+            // Copy through update keeps stored source intact.
+            let fx = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy:${item}", value: code_key.clone() }, rich_frame(520.0, 600.0, false, 0.5))
+            if effect_copy_text(move fx) is .Some(copied) {
+                assert copied == "fn main() {\n    let count = 42;"
+            } else { assert false }
+            assert s.copied_block == code_key && s.copied_until == 2.5
+            let lay_copied = render_layout(s.clone(), 0u64, 520.0, false, 1.0)
+            if find_button(lay_copied, 0u64) is .Some(b2) { assert b2.label == "Copied" } else { assert false }
+            let lay_reverted = render_layout(s.clone(), 0u64, 520.0, false, 2.6)
+            if find_button(lay_reverted, 0u64) is .Some(b3) { assert b3.label == "Copy code" } else { assert false }
+            let _ = anvil.rich.update(mut s, anvil.contracts.Intent.Tick(2.6), rich_frame(520.0, 600.0, false, 2.6))
+            assert s.copied_block.len() == 0u64
+            if anvil.rich.item_text(s, item) is .Some(raw_now) {
+                assert raw_now.ends_with("let count = 42;\n")
+            }
+        } else { assert false }
+    } else { assert false }
+
+    // Close fence: streaming marker drops and copy includes closing brace.
+    anvil.rich.append_delta(mut s, item, turn, "}\n```\n")
+    if block_find(s, item, .Code) is .Some(ci2) {
+        assert !s.items[0].blocks[ci2].open
+        assert s.items[0].blocks[ci2].code == "fn main() {\n    let count = 42;\n}"
+        let code_key2 = s.items[0].blocks[ci2].key.clone()
+        let lay4 = render_layout(s.clone(), 0u64, 520.0, false, 0.0)
+        assert has_run(lay4, "rust")
+        assert !has_run(lay4, "rust · streaming")
+        let fx2 = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy:${item}", value: code_key2 }, rich_frame(520.0, 600.0, false, 0.1))
+        if effect_copy_text(move fx2) is .Some(copied2) { assert copied2 == "fn main() {\n    let count = 42;\n}" } else { assert false }
+    } else { assert false }
+
+    // Verified replacement atomically replaces provisional prose/table/code.
+    let replacement = "Verified replacement:\n\n| Step | State |\n| --- | --- |\n| Replace | Applied |\n\n```rust\nfn final_answer() -> bool {\n    true\n}\n```\n\nSee [Anvil Docs](https://anvil.example.com/docs)."
+    anvil.rich.replace_text(mut s, item, turn, replacement)
+    if anvil.rich.item_text(s, item) is .Some(t) { assert t == replacement } else { assert false }
+    let lay5 = render_layout(s.clone(), 0u64, 520.0, false, 0.0)
+    let t5 = rendered_text(lay5)
+    assert t5.contains("Verified replacement:") && t5.contains("Replace") && t5.contains("Applied")
+    assert t5.contains("final_answer") && !t5.contains("streaming_fence") && !t5.contains("Beta")
+    assert layout_bounds_ok(lay5, 520.0)
+    let display_key = ""
+    for b in 0..s.items[0].blocks.len() {
+        if s.items[0].blocks[b].kind is .Code { display_key = s.items[0].blocks[b].key.clone() }
+    }
+    let fx3 = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy:${item}", value: display_key.clone() }, rich_frame(520.0, 600.0, false, 0.2))
+    if effect_copy_text(move fx3) is .Some(copied3) { assert copied3 == "fn final_answer() -> bool {\n    true\n}" } else { assert false }
+    if anvil.rich.item_text(s, item) is .Some(t2) { assert t2 == replacement } else { assert false }
+
+    // Live completion and a saved item render the same native layout.
+    let s_saved = anvil.rich.initial()
+    anvil.rich.upsert_item(mut s_saved, item, turn, replacement, false)
+    let saved_lay = render_layout(s_saved, 0u64, 520.0, false, 0.0)
+    assert rendered_text(saved_lay) == t5
+    assert saved_lay.runs.len() == lay5.runs.len()
+}
+
+test "malformed markup bidi unicode and long tokens stay visible and bounded" {
+    let source = "**unclosed and [partial]( and [bad](javascript:alert(1)) and <script>alert(1)</script>\n\n"
+    source.push("مرحبا שלום 👋🏽 and snake_case_name\n\n")
+    let long_tok = std.text.repeat("abcdefghij", 24u64)
+    source.push(long_tok)
+    source.push(" end")
+    let s = anvil.rich.initial()
+    anvil.rich.upsert_item(mut s, "edge", "turn-edge", source, false)
+    assert s.items[0].blocks.len() >= 3u64
+    // Unsafe link rejected, no active link targets created; raw HTML inert text.
+    let saw_rejected = false
+    for i in 0..s.items[0].blocks.len() {
+        if s.items[0].blocks[i].rejected_links.contains("javascript:alert(1)") { saw_rejected = true }
+        for j in 0..s.items[0].blocks[i].links.len() {
+            assert s.items[0].blocks[i].links[j].kind is .External
+            assert s.items[0].blocks[i].links[j].url.starts_with("http")
+        }
+    }
+    assert saw_rejected
+    for di in 0..2u64 {
+        let dark = di == 1u64
+        let lay = render_layout(s.clone(), 0u64, 720.0, dark, 0.0)
+        let text = rendered_text(lay)
+        assert text.contains("**unclosed") && text.contains("[partial](")
+        assert text.contains("<script>alert(1)</script>")
+        assert text.contains("مرحبا") && text.contains("שלום") && text.contains("👋")
+        assert text.contains("snake_case_name")
+        let has_isolate = false
+        for c in text.chars() { if c == 8294u32 || c == 8297u32 { has_isolate = true } }
+        assert !has_isolate
+        assert layout_bounds_ok(lay, 720.0)
+        // Long token wraps across multiple lines rather than overflowing.
+        let ys: Vec<f32> = []
+        for i in 0..lay.runs.len() {
+            let r = lay.runs[i].clone()
+            if r.text.len() >= 16u64 {
+                let only_aj = true
+                for k in 0..r.text.len() {
+                    let b = r.text.byte(k)
+                    if b < 97u8 || b > 106u8 { only_aj = false }
+                }
+                if only_aj {
+                    let seen_y = false
+                    for k in 0..ys.len() { if ys[k] == r.y { seen_y = true } }
+                    if !seen_y { ys.push(r.y) }
+                }
+            }
+        }
+        assert ys.len() >= 2u64
+        let compact = render_layout(s.clone(), 0u64, 300.0, dark, 0.0)
+        assert layout_bounds_ok(compact, 300.0)
+    }
+    // Copy keeps exact Unicode source.
+    if anvil.rich.selection_text(s) is .Some(_) { assert false }
+    let _ = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:select_all", value: "edge" }, rich_frame(720.0, 600.0, false, 0.0))
+    if anvil.rich.selection_text(s) is .Some(sel) { assert sel == source } else { assert false }
+    let fx = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy_focused", value: "edge" }, rich_frame(720.0, 600.0, false, 0.1))
+    if effect_copy_text(move fx) is .Some(copied) { assert copied == source } else { assert false }
+}
+
+test "selection hit testing and copy fidelity preserve exact source" {
+    let source = "Choose **this** exact [link](https://anvil.example.com/docs) text.\n\n```rust\nlet answer = 42;\n```"
+    let s = anvil.rich.initial()
+    anvil.rich.upsert_item(mut s, "sel", "turn-sel", source, false)
+    let lay = render_layout(s.clone(), 0u64, 520.0, false, 0.0)
+    if find_run(lay, "Choose") is .Some(ci) {
+        let r = lay.runs[ci].clone()
+        let hit = anvil.rich.hit_test_layout(lay, source, r.x + r.w * 0.25, r.y + r.h * 0.5)
+        assert hit.link_index == anvil.rich.NO_LINK
+        assert hit.offset <= 6u64
+    } else { assert false }
+    if find_run(lay, "text.") is .Some(ti) {
+        let r = lay.runs[ti].clone()
+        let hit = anvil.rich.hit_test_layout(lay, source, r.x + r.w, r.y + r.h * 0.5)
+        assert hit.offset > 40u64
+    } else { assert false }
+    if find_run(lay, "link") is .Some(li) {
+        let r = lay.runs[li].clone()
+        let hit = anvil.rich.hit_test_layout(lay, source, r.x + r.w * 0.5, r.y + r.h * 0.5)
+        assert hit.link_index == 0u64
+        assert hit.block_index == 0u64
+    } else { assert false }
+
+    // Scene interaction: pointer drag creates a raw source selection.
+    let app = make_app(s.clone(), 520.0, 700.0, false, 0.0)
+    let w = ui.Scene.open<anvil.contracts.Intent>(512u64, 520.0, 700.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, test_draw)
+    let stack_id = ui.key("rich-root").child("rich-item-sel").child("doc")
+    if w.rect_of(stack_id) is .Some(rect) {
+        if find_run(lay, "Choose") is .Some(a_ix) && find_run(lay, "text.") is .Some(b_ix) {
+            let ra = lay.runs[a_ix].clone()
+            let rb = lay.runs[b_ix].clone()
+            let ax = rect.x + ra.x + 1.0
+            let ay = rect.y + ra.y + ra.h * 0.5
+            let bx = rect.x + rb.x + rb.w
+            let by = rect.y + rb.y + rb.h * 0.5
+            w.input_with(mut app, ui.Input.Down { x: ax, y: ay }, test_draw, test_on)
+            w.input_with(mut app, ui.Input.Move { x: bx, y: by }, test_draw, test_on)
+            w.input_with(mut app, ui.Input.Up { x: bx, y: by }, test_draw, test_on)
+            if anvil.rich.selection_text(app.state) is .Some(sel) {
+                assert sel.starts_with("Choose")
+                assert sel.ends_with("text.")
+                assert sel.contains("**this**")
+                assert sel.contains("[link](https://anvil.example.com/docs)")
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+
+    // Copy selection returns raw source unchanged.
+    app.effects = []
+    let fx = anvil.rich.update(mut app.state, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy_focused", value: "" }, rich_frame(520.0, 700.0, false, 0.1))
+    if effect_copy_text(move fx) is .Some(copied) {
+        if anvil.rich.selection_text(app.state) is .Some(sel2) { assert copied == sel2 } else { assert false }
+        assert copied.starts_with("Choose") && copied.contains("**this**")
+    } else { assert false }
+
+    // Select-all + copy copies the complete raw Markdown source.
+    let _ = anvil.rich.update(mut app.state, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:select_all", value: "sel" }, rich_frame(520.0, 700.0, false, 0.1))
+    if anvil.rich.selection_text(app.state) is .Some(all) { assert all == source } else { assert false }
+    let fx2 = anvil.rich.update(mut app.state, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy_focused", value: "" }, rich_frame(520.0, 700.0, false, 0.1))
+    if effect_copy_text(move fx2) is .Some(all2) { assert all2 == source } else { assert false }
+
+    // Code copy button click copies the exact code body without mutating source.
+    let code_src = "```rust\nlet answer = 42;\n```"
+    let s2 = anvil.rich.initial()
+    anvil.rich.upsert_item(mut s2, "code-item", "turn-code", code_src, false)
+    let app2 = make_app(s2, 520.0, 400.0, false, 0.0)
+    let w2 = ui.Scene.open<anvil.contracts.Intent>(256u64, 520.0, 400.0)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_outline_with(app2, mut sh2, ui.OutlineText {}, test_draw)
+    let btn_id = ui.key("rich-root").child("rich-item-code-item").child("doc").child("copy-slot-0").child("copy-0")
+    if w2.rect_of(btn_id) is .Some(br) {
+        let cx = br.x + br.w * 0.5
+        let cy = br.y + br.h * 0.5
+        w2.input_with(mut app2, ui.Input.Move { x: cx, y: cy }, test_draw, test_on)
+        w2.input_with(mut app2, ui.Input.Down { x: cx, y: cy }, test_draw, test_on)
+        w2.input_with(mut app2, ui.Input.Up { x: cx, y: cy }, test_draw, test_on)
+        let _ = w2.step_outline_with(app2, mut sh2, ui.OutlineText {}, test_draw)
+        if effect_copy_text(app2.effects.clone()) is .Some(copied_code) {
+            assert copied_code == "let answer = 42;"
+        } else { assert false }
+        assert app2.state.copied_block.len() > 0u64
+        if anvil.rich.item_text(app2.state, "code-item") is .Some(raw2) { assert raw2 == code_src } else { assert false }
+    } else { assert false }
+}
+
+test "links validate turn citations and external navigation needs explicit confirmation" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_text("fixtures/rich/unsafe_links.md")?
+        let s = anvil.rich.initial()
+        let ids = Vec.new<u32>()
+        ids.push(1u32)
+        anvil.rich.set_turn_citations(mut s, "turn-links", move ids)
+        anvil.rich.upsert_item(mut s, "links-item", "turn-links", source, false)
+        assert s.items[0].blocks[0].links.len() == 2u64
+        let citation_link: u64 = 99u64
+        let external_link: u64 = 99u64
+        for j in 0..s.items[0].blocks[0].links.len() {
+            if s.items[0].blocks[0].links[j].kind is .Citation {
+                citation_link = j
+                assert s.items[0].blocks[0].links[j].citation == 1u64
+            }
+            if s.items[0].blocks[0].links[j].kind is .External {
+                external_link = j
+                assert s.items[0].blocks[0].links[j].url == "https://anvil.example.com/docs"
+            }
+        }
+        assert citation_link != 99u64 && external_link != 99u64
+        assert s.items[0].blocks[0].rejected_links.contains("anvil-cite:2")
+        assert s.items[0].blocks[0].rejected_links.contains("javascript:alert(1)")
+        assert s.items[0].blocks[0].rejected_links.contains("data:text/html,hi")
+        let lay = render_layout(s.clone(), 0u64, 752.0, false, 0.0)
+        let text = rendered_text(lay)
+        assert text.contains("alt text") && text.contains("script") && text.contains("payload")
+        assert layout_bounds_ok(lay, 752.0)
+
+        // Citation click routes to the answers lane with the validated cite URL.
+        let fx = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:link:links-item", value: "0:${citation_link}" }, rich_frame(752.0, 600.0, false, 0.0))
+        if effect_route_value(move fx, .Answers, "open_citation") is .Some(url) { assert url == "anvil-cite:1" } else { assert false }
+        if s.active_link is .Some(a) { assert a.kind is .Citation && a.citation == 1u64 } else { assert false }
+
+        // External click never emits a route; it opens an explicit confirmation state.
+        s.active_link = .None
+        let fx_ext = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:link:links-item", value: "0:${external_link}" }, rich_frame(752.0, 600.0, false, 0.0))
+        assert fx_ext.len() == 0u64
+        if s.pending_external is .Some(p) { assert p.url == "https://anvil.example.com/docs" } else { assert false }
+        // Banner controls appear in the view.
+        let app = make_app(s.clone(), 752.0, 600.0, false, 0.0)
+        let w = ui.Scene.open<anvil.contracts.Intent>(512u64, 752.0, 600.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, test_draw)
+        let open_id = ui.key("rich-root").child("rich-external-banner").child("rich-external-actions").child("rich-external-open")
+        let cancel_id = ui.key("rich-root").child("rich-external-banner").child("rich-external-actions").child("rich-external-cancel")
+        assert w.rect_of(open_id) is .Some(_)
+        assert w.rect_of(cancel_id) is .Some(_)
+
+        // Confirm is the separate explicit action for external HTTP(S) navigation.
+        let fx_confirm = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:confirm_external", value: "" }, rich_frame(752.0, 600.0, false, 0.0))
+        if effect_route_value(move fx_confirm, .Answers, "open_external_url") is .Some(url2) { assert url2 == "https://anvil.example.com/docs" } else { assert false }
+        assert s.pending_external is .None
+
+        // Re-open and cancel; missing citation after revocation is rejected.
+        let _ = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:link:links-item", value: "0:${external_link}" }, rich_frame(752.0, 600.0, false, 0.0))
+        let _ = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:cancel_external", value: "" }, rich_frame(752.0, 600.0, false, 0.0))
+        assert s.pending_external is .None
+        let none_ids: Vec<u32> = []
+        anvil.rich.set_turn_citations(mut s, "turn-links", move none_ids)
+        assert s.items[0].blocks[0].links.len() == 1u64
+        assert s.items[0].blocks[0].links[0].kind is .External
+    }
+}
+
+test "math and mermaid source fallbacks are explicit and tracked separately" {
+    let source = r#"Inline $x^2$ ok and $\badmacro{x}$ bad.
+
+$$
+\int_0^1 x^2 \, dx = \frac{1}{3}
+$$
+
+$$
+\badmacro{x}
+$$
+
+```math
+\brokenfn(x)
+```
+
+```math
+\begin{matrix} a & b \end{matrix}
+```
+
+```math
+f(x) = x^2
+```
+
+```mermaid
+erDiagram
+  A ||--o{ B : has
+```
+
+```mermaid
+flowchart LR
+  A[One] --> B[Two]
+```
+"#
+    let s = anvil.rich.initial()
+    anvil.rich.upsert_item(mut s, "math-item", "turn-math", source, false)
+    let records = anvil.rich.parity_records(s)
+    let rendered_mermaid = 0u64
+    let math_fallback = 0u64
+    let math_rendered = 0u64
+    let math_invalid = 0u64
+    let mermaid_fallback = 0u64
+    for i in 0..records.len() {
+        if records[i].language == "mermaid" && records[i].parity == .Rendered { rendered_mermaid += 1u64 }
+        if records[i].language == "mermaid" && records[i].parity == .SourceFallback { mermaid_fallback += 1u64 }
+        if records[i].language == "math" && records[i].parity == .SourceFallback { math_fallback += 1u64 }
+        if records[i].language == "math" && records[i].parity == .Rendered { math_rendered += 1u64 }
+        if records[i].language == "math" && records[i].parity == .Invalid { math_invalid += 1u64 }
+    }
+    assert rendered_mermaid == 1u64
+    assert mermaid_fallback == 1u64
+    assert math_fallback == 1u64
+    assert math_rendered >= 2u64
+    assert math_invalid >= 3u64
+    let lay = render_layout(s.clone(), 0u64, 752.0, false, 0.0)
+    let text = rendered_text(lay)
+    assert has_run(lay, "∫")
+    assert !text.contains("\\int_0^1")
+    assert text.contains("\\badmacro{x}")
+    assert text.contains("\\brokenfn(x)")
+    assert text.contains("\\begin{matrix}")
+    assert text.contains("erDiagram")
+    assert text.contains("Flowchart") && text.contains("One") && text.contains("Two")
+    assert text.contains("math · source fallback")
+    assert text.contains("mermaid · source fallback")
+    assert lay.strokes.len() >= 2u64
+    assert layout_bounds_ok(lay, 752.0)
+    let dark = render_layout(s.clone(), 0u64, 752.0, true, 0.0)
+    assert layout_bounds_ok(dark, 752.0)
+    // Stored native diagram scenes carry both themes and differ by palette.
+    let saw_native_scene = false
+    for i in 0..s.items[0].blocks.len() {
+        if s.items[0].blocks[i].kind == .Mermaid && s.items[0].blocks[i].parity == .Rendered {
+            if s.items[0].blocks[i].diagram_light is .Some(sl) && s.items[0].blocks[i].diagram_dark is .Some(sd) {
+                assert sl.fills.len() > 0u64 && sl.strokes.len() > 0u64 && sl.labels.len() > 0u64
+                assert sd.fills.len() > 0u64 && sd.strokes.len() > 0u64 && sd.labels.len() > 0u64
+                assert sl.fills[0] != sd.fills[0]
+                saw_native_scene = true
+            }
+        }
+    }
+    assert saw_native_scene
+    let light_diff = false
+    if lay.rects.len() == dark.rects.len() {
+        for i in 0..lay.rects.len() {
+            if lay.rects[i].color != dark.rects[i].color { light_diff = true }
+        }
+    }
+    assert light_diff
+}
+
+test "native math layout renders fractions scripts parentheses and classification" {
+    let frac = anvil.rich.math_layout(r"\frac{a}{b}", 16.0)?
+    assert frac.rules.len() == 1u64
+    assert frac.glyphs.len() >= 2u64
+    let rule = frac.rules[0]
+    let a_y: f32 = 0.0
+    let b_y: f32 = 0.0
+    let a_ok = false
+    let b_ok = false
+    for i in 0..frac.glyphs.len() {
+        if frac.glyphs[i].text == "a" { a_y = frac.glyphs[i].y; a_ok = true }
+        if frac.glyphs[i].text == "b" { b_y = frac.glyphs[i].y; b_ok = true }
+    }
+    assert a_ok && b_ok
+    assert a_y < rule.y && b_y > rule.y
+    assert rule.w > 4.0 && rule.h > 0.0
+
+    let sup = anvil.rich.math_layout("x^2", 16.0)?
+    let x_pt: f32 = 0.0
+    let two_pt: f32 = 0.0
+    let two_y: f32 = 0.0
+    let x_ok = false
+    let two_ok = false
+    for i in 0..sup.glyphs.len() {
+        if sup.glyphs[i].text == "x" { x_pt = sup.glyphs[i].pt; x_ok = true }
+        if sup.glyphs[i].text == "2" { two_pt = sup.glyphs[i].pt; two_y = sup.glyphs[i].y; two_ok = true }
+    }
+    assert x_ok && two_ok && two_pt < x_pt && two_y < 0.0
+
+    let root = anvil.rich.math_layout(r"\sqrt{x^2 + 1}", 16.0)?
+    assert root.rules.len() >= 1u64
+    let root_glyph = false
+    for i in 0..root.glyphs.len() { if root.glyphs[i].text == "√" { root_glyph = true } }
+    assert root_glyph
+
+    let combo = anvil.rich.math_layout(r"\sum_{k=0}^{2} \binom{2}{k} x^k", 16.0)?
+    let sum_glyph = false
+    let paren = false
+    for i in 0..combo.glyphs.len() {
+        if combo.glyphs[i].text == "∑" { sum_glyph = true }
+        if combo.glyphs[i].text == "(" { paren = true }
+    }
+    assert sum_glyph && paren && combo.width > 20.0
+
+    assert anvil.rich.math_classify(r"\frac{a}{b}").0 is .Rendered
+    assert anvil.rich.math_classify(r"\int_0^1 x^2 \, dx = \frac{1}{3}").0 is .Rendered
+    assert anvil.rich.math_classify(r"\badmacro{x}").0 is .Invalid
+    assert anvil.rich.math_classify(r"\begin{matrix} a & b \end{matrix}").0 is .SourceFallback
+}
+
+test "native math and mermaid render into headless frame buffers" {
+    let state = anvil.rich.initial()
+    let ids = Vec.new<u32>()
+    anvil.rich.set_turn_citations(mut state, "turn-native", move ids)
+    let src = r#"$$
+\frac{a}{b} = x^2
+$$
+
+```mermaid
+flowchart LR
+  A[One] --> B[Two]
+```"#
+    anvil.rich.upsert_item(mut state, "native-item", "turn-native", src, false)
+    let saw_math = false
+    let saw_diagram = false
+    for i in 0..state.items[0].blocks.len() {
+        if state.items[0].blocks[i].kind == .Math && state.items[0].blocks[i].parity == .Rendered { saw_math = true }
+        if state.items[0].blocks[i].kind == .Mermaid && state.items[0].blocks[i].parity == .Rendered {
+            if state.items[0].blocks[i].diagram_light is .Some(sc) {
+                assert sc.fills.len() > 0u64 && sc.strokes.len() > 0u64 && sc.labels.len() > 0u64
+                saw_diagram = true
+            }
+        }
+    }
+    assert saw_math && saw_diagram
+
+    let app = make_app(state.clone(), 640.0, 600.0, false, 0.0)
+    let w = ui.Scene.open<anvil.contracts.Intent>(512u64, 640.0, 600.0)
+    let sh = ui.Window.headless(ui.tokens.Theme.Light)
+    let _ = w.step_outline_with(app, mut sh, ui.OutlineText {}, test_draw)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Light, mut fb)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let all = ""
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        let off = r.byte_off.to_u64()
+        let len = r.byte_len.to_u64()
+        if off + len <= bytes.len {
+            all.push(std.text.from_utf8_slice(bytes[off..off + len]) ?? "")
+            all.push("|")
+        }
+    }
+    assert all.contains("a|") || all.contains("|a")
+    assert all.contains("b|") || all.contains("|b")
+    assert all.contains("Flowchart") && all.contains("One") && all.contains("Two")
+    assert fb.quads.len() >= 4u64
+    assert fb.strokes.len() >= 2u64
+    // Fraction bar / quadratic rules and diagram fills produced real geometry.
+    let small_quads = 0u64
+    for i in 0..fb.quads.len() {
+        let rect = std.simd.f32x4.to_array(fb.quads[i].rect)
+        if rect[2] > 1.0 && rect[3] <= 2.0 { small_quads += 1u64 }
+    }
+    assert small_quads >= 1u64
+    // Dark theme produces distinct rendered colors from stored dark scene.
+    let app_d = make_app(state.clone(), 640.0, 600.0, true, 0.0)
+    let wd = ui.Scene.open<anvil.contracts.Intent>(512u64, 640.0, 600.0)
+    let shd = ui.Window.headless(ui.tokens.Theme.Dark)
+    let _ = wd.step_outline_with(app_d, mut shd, ui.OutlineText {}, test_draw)
+    let fbd = ui.engine.FrameBuffers.new()
+    fbd.ensure_for(wd.slab.v.decl, wd.slab.shown)
+    ui.engine.encode_gpu(wd.slab.v.decl, wd.slab.shown, ui.tokens.Theme.Dark, mut fbd)
+    assert fbd.strokes.len() >= 2u64
+}
+
+
+
+test "dispatch receive reports faults, expires copy confirmation and keeps plain ans prose raw" {
+    let s = anvil.rich.initial()
+    let fx = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy:missing", value: "blk" }, rich_frame(600.0, 400.0, false, 0.0))
+    if effect_report_kind(move fx) is .Some(kind) { assert kind == .InvalidRequest } else { assert false }
+    let fx_other = anvil.rich.update(mut s, anvil.contracts.Intent.Activate { owner: .Shell, control: "rich:copy_focused", value: "" }, rich_frame(600.0, 400.0, false, 0.0))
+    assert fx_other.len() == 0u64
+    let key = anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope { server: "fixture", generation: 1u64 }
+        request_id: 1u64
+        operation: "markdown"
+        entity: "item"
+    }
+    let failed = anvil.contracts.BackendMsg {
+        key: key
+        owner: .Rich
+        reply: .Failed(anvil.contracts.Fault { kind: .Transport, message: "offline".clone() })
+    }
+    let _ = anvil.rich.receive(mut s, failed, rich_frame(600.0, 400.0, false, 0.0))
+    if s.last_fault is .Some(f) { assert f.kind is .Transport && f.message == "offline" } else { assert false }
+
+    // Plain prose, snake_case and trailing whitespace stay exact and copyable.
+    let prose = "Turns outside active_path_turn_ids are ignored. Rich **answer** ending with a space "
+    let s2 = anvil.rich.initial()
+    anvil.rich.upsert_item(mut s2, "prose", "turn-prose", prose, false)
+    let lay = render_layout(s2.clone(), 0u64, 752.0, false, 0.0)
+    let text = rendered_text(lay)
+    assert text.contains("active_path_turn_ids")
+    assert text.contains("Rich answer ending with a space")
+    let has_isolate = false
+    for c in text.chars() { if c == 8294u32 || c == 8297u32 { has_isolate = true } }
+    assert !has_isolate
+    assert layout_bounds_ok(lay, 752.0)
+    let _ = anvil.rich.update(mut s2, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy_source", value: "prose" }, rich_frame(752.0, 400.0, false, 0.0))
+    let fx2 = anvil.rich.update(mut s2, anvil.contracts.Intent.Activate { owner: .Rich, control: "rich:copy_focused", value: "prose" }, rich_frame(752.0, 400.0, false, 0.0))
+    if effect_copy_text(move fx2) is .Some(copied) { assert copied == prose } else { assert false }
+    if anvil.rich.item_text(s2, "prose") is .Some(raw) { assert raw == prose } else { assert false }
+}
