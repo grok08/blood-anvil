@@ -1,0 +1,175 @@
+namespace anvil.tests.chat
+
+test "03.04 lost send response reconciles saved state without auto resubmit and allows manual retry" {
+    let summary = anvil.chat.thread_summary("thread-lost-send", "Lost response send")
+    let s = ready_thread_state("thread-lost-send", "Lost response send", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-lost-send"))
+    let eff = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Lost response prompt")), f)
+    let open_cmd = first_command(eff)
+    let fail_eff = anvil.chat.receive(mut s, backend(open_cmd, .Failed(anvil.contracts.Fault { kind: .Transport, message: "lost open response" })), f)
+    let snap_cmd = first_command(fail_eff)
+    assert snap_cmd.op is .Snapshot
+    assert anvil.chat.selected_reconcile_blocked(s)
+    assert anvil.chat.selected_send_error(s) is .Some("lost open response")
+    // Duplicate enter while blocked sends no write.
+    let dup = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Lost response prompt")), f)
+    assert command_count(dup) == 0u64
+
+    let saved = anvil.chat.completed_snapshot(summary, "turn-lost-send", "Lost response prompt", "Saved answer after lost response.")
+    let _ = anvil.chat.receive(mut s, backend(snap_cmd, .Snapshot(saved)), f)
+    assert !anvil.chat.selected_reconcile_blocked(s)
+    assert anvil.chat.snapshot_turn_status(s, "thread-lost-send", "turn-lost-send") == .Some(.Completed)
+    assert s.live.len() == 0u64
+    assert anvil.chat.selected_send_error(s) is .Some("lost open response")
+
+    // Manual retry is a fresh user submission; definite 409 is reported without auto-resubmission.
+    let retry = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Lost response prompt manual retry")), f)
+    let retry_cmd = first_command(retry)
+    let reject = anvil.chat.receive(mut s, backend(retry_cmd, .Failed(anvil.contracts.Fault { kind: .Http, message: "Manual retry refused", http_status: .Some(409u16) })), f)
+    assert command_count(reject) == 0u64
+    let err = anvil.chat.selected_send_error(s)
+    assert err is .Some("Manual retry refused (HTTP 409)")
+}
+
+test "03.07 lost open running reconciliation blocks duplicates until terminal retry" {
+    let summary = anvil.chat.thread_summary("thread-open-running", "Running open recovery")
+    let s = ready_thread_state("thread-open-running", "Running open recovery", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-open-running"))
+    let eff = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Lost open prompt")), f)
+    let open_cmd = first_command(eff)
+    let fail_eff = anvil.chat.receive(mut s, backend(open_cmd, .Failed(anvil.contracts.Fault { kind: .Transport, message: "lost open response" })), f)
+    let snap_cmd = first_command(fail_eff)
+
+    let running_turn = anvil.chat.turn_record(summary.clone(), "turn-open-running", .None, "Lost open prompt", "Server partial while running.", .Running)
+    let running = anvil.contracts.ThreadSnapshot { thread: summary.clone(), turns: [running_turn], active_path_turn_ids: ["turn-open-running"] }
+    let _ = anvil.chat.receive(mut s, backend(snap_cmd, .Snapshot(running.clone())), f)
+    assert anvil.chat.selected_reconcile_blocked(s)
+    assert anvil.chat.selected_send_error(s) is .Some("The server turn is still running; refresh after it completes.")
+    assert anvil.chat.snapshot_turn_status(s, "thread-open-running", "turn-open-running") == .Some(.Running)
+    let dup = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Lost open prompt")), f)
+    assert command_count(dup) == 0u64
+
+    // Retry server check dispatches a fresh snapshot.
+    let retry_eff = anvil.chat.update(mut s, anvil.contracts.Intent.Activate { owner: .Chat, control: anvil.chat.RECONCILE_RETRY_KEY, value: "" }, f)
+    let retry_cmd = first_command(retry_eff)
+    assert retry_cmd.op is .Snapshot
+    let terminal = anvil.chat.completed_snapshot(summary, "turn-open-running", "Lost open prompt", "Server completed after retry.")
+    let _ = anvil.chat.receive(mut s, backend(retry_cmd, .Snapshot(terminal)), f)
+    assert !anvil.chat.selected_reconcile_blocked(s)
+    assert anvil.chat.snapshot_turn_status(s, "thread-open-running", "turn-open-running") == .Some(.Completed)
+    let live = anvil.chat.is_running_thread(s, "thread-open-running")
+    assert !live
+}
+
+test "03.04 lost create response reconciles via thread list and opens the created thread once" {
+    let s = base_state()
+    let f = frame(.None)
+    let eff = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Create a thread whose response is lost")), f)
+    let create_cmd = first_command(eff)
+    let fail_eff = anvil.chat.receive(mut s, backend(create_cmd, .Failed(anvil.contracts.Fault { kind: .Transport, message: "lost create response" })), f)
+    let list_cmd = first_command(fail_eff)
+    assert list_cmd.key.operation == "threads"
+    assert list_cmd.op is .Threads
+    assert anvil.chat.selected_reconcile_blocked(s)
+    let dup = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Duplicate create")), f)
+    assert command_count(dup) == 0u64
+
+    let created = anvil.chat.thread_summary("thread-created", "Created during lost response")
+    let list_eff = anvil.chat.receive(mut s, backend(list_cmd, .Threads(anvil.contracts.ThreadsResponse { threads: [created.clone()] })), f)
+    let open_cmd = first_command(list_eff)
+    assert open_cmd.key.operation == "open_turn"
+    assert s.selected_thread == .Some("thread-created")
+    assert !anvil.chat.selected_reconcile_blocked(s)
+    let accept_eff = anvil.chat.receive(mut s, backend(open_cmd, .Accepted(1u64)), f)
+    assert route_count(accept_eff) == 1u64
+    assert anvil.chat.is_running_thread(s, "thread-created")
+}
+
+test "03.07 truncated stream surfaces error, keeps partial failed turn, and saved reload replaces it" {
+    let summary = anvil.chat.thread_summary("thread-trunc", "Truncated stream recovery")
+    let s = ready_thread_state("thread-trunc", "Truncated stream recovery", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-trunc"))
+    accept_open(mut s, "thread-trunc", "TRUNCATED_TURN Stream a partial answer then end.", "turn-trunc")
+    let cmd = command_for_seq(s, "thread-trunc", 1u64, "open_turn")
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-trunc", "turn-trunc", "itm-trunc", .AgentMessage) }), f)
+    let partial = "Partial delta before EOF "
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-trunc", "turn-trunc", "itm-trunc", partial) }), f)
+    // Clean EOF without turn/completed is a truncation error.
+    let close_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Closed { seq: 1u64, error: .None }), f)
+    let snap_cmd = first_command(close_eff)
+    let expected = "event stream ended before `turn/completed` after 3 event(s)"
+    assert anvil.chat.selected_send_error(s) == .Some(expected.clone())
+    assert s.streams.len() == 0u64
+    let live = match s.live.lookup("thread-trunc") { .Some(l) => l.clone(), .None => { assert false; return } }
+    assert live.status == .Failed
+    assert live.final_status_applied
+    assert anvil.chat.live_agent_text(live) == partial
+    match live.error {
+        .Some(err) => {
+            assert err.code == "stream_error"
+            assert err.message == expected.clone()
+            assert err.retryable
+        }
+        .None => assert false
+    }
+    assert !anvil.chat.is_running_thread(s, "thread-trunc")
+
+    // Automatic refresh returns a snapshot that does not yet include the unpersisted turn.
+    let empty = anvil.chat.empty_snapshot(summary.clone())
+    let _ = anvil.chat.receive(mut s, backend(snap_cmd, .Snapshot(empty)), f)
+    assert s.live.lookup("thread-trunc") is .Some(_)
+    assert anvil.chat.selected_send_error(s) == .Some(expected.clone())
+
+    // Re-selecting reloads saved state and replaces the terminal failed live turn.
+    let select_eff = anvil.chat.update(mut s, anvil.contracts.Intent.SelectThread("thread-trunc"), f)
+    let reselect_cmd = first_command(select_eff)
+    let saved = anvil.chat.completed_snapshot(summary, "turn-saved", "Previously saved question", "Previously saved answer after reload.")
+    let _ = anvil.chat.receive(mut s, backend(reselect_cmd, .Snapshot(saved)), f)
+    assert s.live.len() == 0u64
+    assert anvil.chat.snapshot_turn_status(s, "thread-trunc", "turn-saved") == .Some(.Completed)
+}
+
+test "03.04 failed completion refresh remains retryable and unchanged snapshot clears retry block" {
+    let summary = anvil.chat.thread_summary("thread-refresh", "Failed refresh")
+    let s = ready_thread_state("thread-refresh", "Failed refresh", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-refresh"))
+    accept_open(mut s, "thread-refresh", "Refresh this", "turn-refresh")
+    let cmd = command_for_seq(s, "thread-refresh", 1u64, "open_turn")
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-refresh", "turn-refresh", "itm-refresh", "Completed answer") }), f)
+    let comp_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-refresh", "turn-refresh", .Completed) }), f)
+    let snap_cmd = first_command(comp_eff)
+    let _ = anvil.chat.receive(mut s, backend(cmd, .Closed { seq: 1u64, error: .None }), f)
+    let _ = anvil.chat.receive(mut s, backend(snap_cmd, .Failed(anvil.contracts.Fault { kind: .Http, message: "snapshot failed", http_status: .Some(500u16) })), f)
+    // Server selection check failure exposes retry button state.
+    let select_eff = anvil.chat.update(mut s, anvil.contracts.Intent.SelectThread("thread-refresh"), f)
+    let sel_cmd = first_command(select_eff)
+    let _ = anvil.chat.receive(mut s, backend(sel_cmd, .Failed(anvil.contracts.Fault { kind: .Http, message: "snapshot unavailable", http_status: .Some(500u16) })), f)
+    assert anvil.chat.selected_reconcile_blocked(s)
+    let retry_eff = anvil.chat.update(mut s, anvil.contracts.Intent.Activate { owner: .Chat, control: anvil.chat.RECONCILE_RETRY_KEY, value: "" }, f)
+    let retry_cmd = first_command(retry_eff)
+    let saved = anvil.chat.completed_snapshot(summary, "turn-refresh", "Refresh this", "Completed answer")
+    let _ = anvil.chat.receive(mut s, backend(retry_cmd, .Snapshot(saved)), f)
+    assert !anvil.chat.selected_reconcile_blocked(s)
+    assert s.live.len() == 0u64
+}
+
+test "03.04 server generation change retires live streams, pending writes and cached selection" {
+    let summary = anvil.chat.thread_summary("thread-gen", "Generation change")
+    let s = ready_thread_state("thread-gen", "Generation change", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-gen"))
+    accept_open(mut s, "thread-gen", "Old generation prompt", "turn-gen")
+    let old_cmd = command_for_seq(s, "thread-gen", 1u64, "open_turn")
+    // New generation frame retires all previous work.
+    let f2 = frame_with(.Some("thread-gen"), 2u64)
+    let eff = anvil.chat.update(mut s, anvil.contracts.Intent.Tick(0.0), f2)
+    assert eff.len() == 0u64
+    assert s.generation == 2u64
+    assert s.live.len() == 0u64
+    assert s.streams.len() == 0u64
+    assert s.snapshots.len() == 0u64
+    assert s.selected_thread is .None
+    // Late packet from the retired generation and sequence is ignored.
+    let late = anvil.chat.receive(mut s, backend(old_cmd, .Packet { seq: 1u64, event: delta_event("thread-gen", "turn-gen", "itm-gen", "late") }), f2)
+    assert late.len() == 0u64
+    assert s.live.len() == 0u64
+}

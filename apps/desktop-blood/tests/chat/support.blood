@@ -1,0 +1,216 @@
+namespace anvil.tests.chat
+
+const SERVER: str = "http://127.0.0.1:3001"
+const MODEL_ID: str = "opencode-go/deepseek-v4.1-flash"
+
+pub fn frame_with(thread: Option<str>, generation: u64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: SERVER, generation: generation, thread_id: thread.clone() }
+        now_seconds: 0.0
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+pub fn frame(thread: Option<str>) -> anvil.contracts.FrameContext {
+    frame_with(thread, 1u64)
+}
+
+pub fn base_state() -> anvil.chat.State {
+    let s = anvil.chat.initial()
+    s.server = SERVER
+    s.generation = 1u64
+    s.selected_model = .Some(anvil.contracts.ModelSelection.Provider(MODEL_ID))
+    s
+}
+
+pub fn first_command(effects: Vec<anvil.contracts.Effect>) -> anvil.contracts.Command {
+    for e in effects {
+        match e {
+            .Dispatch(c) => return c.clone(),
+            _ => {}
+        }
+    }
+    assert false
+    anvil.contracts.Command {
+        key: anvil.contracts.RequestKey {
+            scope: anvil.contracts.Scope { server: "", generation: 0u64 }
+            request_id: 0u64
+            operation: ""
+            entity: ""
+        }
+        owner: .Chat
+        op: .DeleteThread
+    }
+}
+
+pub fn command_count(effects: Vec<anvil.contracts.Effect>) -> u64 {
+    let count = 0u64
+    for e in effects {
+        match e {
+            .Dispatch(_) => count += 1u64
+            _ => {}
+        }
+    }
+    count
+}
+
+pub fn first_route(effects: Vec<anvil.contracts.Effect>) -> Option<anvil.contracts.Intent> {
+    for e in effects {
+        match e {
+            .Route(i) => return .Some(i.clone()),
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn route_count(effects: Vec<anvil.contracts.Effect>) -> u64 {
+    let count = 0u64
+    for e in effects {
+        match e {
+            .Route(_) => count += 1u64
+            _ => {}
+        }
+    }
+    count
+}
+
+pub fn backend(cmd: anvil.contracts.Command, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg { key: cmd.key.clone(), owner: cmd.owner, reply: reply.clone() }
+}
+
+pub fn route_decision() -> anvil.contracts.RouteDecision {
+    anvil.contracts.RouteDecision {
+        task_type: .QuickFact
+        effort: .Instant
+        answer_shape: .ConciseDirect
+        needs_web_search: false
+        search_queries: []
+        needs_code_sandbox: false
+        memory_depth: .NoMemory
+        candidate_skill_names: []
+        should_clarify: false
+    }
+}
+
+pub fn started_event(thread_id: str, turn_id: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.TurnStarted {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        client_message_id: "client-$turn_id"
+        resolved_model_id: .Some(MODEL_ID)
+        escalated_from_model_id: .None
+        route: route_decision()
+    }
+}
+
+pub fn item_started_event(thread_id: str, turn_id: str, item_id: str, kind: anvil.contracts.TurnItemKind) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ItemStarted {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: item_id.clone()
+        role: .Bubble
+        item_kind: kind
+    }
+}
+
+pub fn delta_event(thread_id: str, turn_id: str, item_id: str, delta: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.AgentMessageDelta {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: item_id.clone()
+        delta: delta.clone()
+    }
+}
+
+pub fn replace_event(thread_id: str, turn_id: str, item_id: str, text: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.AgentMessageReplace {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: item_id.clone()
+        text: text.clone()
+    }
+}
+
+pub fn completed_event(thread_id: str, turn_id: str, status: anvil.contracts.TurnCompletionStatus) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.TurnCompleted {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        status: status
+        usage: .None
+        error: .None
+    }
+}
+
+pub fn approval_event(thread_id: str, turn_id: str, approval_id: str, server: str, tool: str, args: str, reason: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ApprovalRequired {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: "item-$approval_id"
+        approval_id: approval_id.clone()
+        server: server.clone()
+        tool_name: tool.clone()
+        args_preview: args.clone()
+        reason: reason.clone()
+    }
+}
+
+pub fn approval_resolved_event(thread_id: str, turn_id: str, approval_id: str, decision: anvil.contracts.ToolApprovalDecision) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ApprovalResolved {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        item_id: "item-$approval_id"
+        approval_id: approval_id.clone()
+        decision: decision
+    }
+}
+
+pub fn start_request(input: str) -> anvil.contracts.StartTurnRequest {
+    anvil.contracts.StartTurnRequest { input: input.clone() }
+}
+
+pub fn ready_thread_state(thread_id: str, title: str, snapshot: anvil.contracts.ThreadSnapshot) -> anvil.chat.State {
+    let s = base_state()
+    let summary = anvil.chat.thread_summary(thread_id.clone(), title)
+    s.threads = [summary]
+    s.selected_thread = .Some(thread_id.clone())
+    s.snapshots.insert(thread_id.clone(), snapshot.clone())
+    s
+}
+
+// Start a turn on an existing selected thread through the public intent path.
+// Returns the accepted sequence while mutating the state with the binding/live turn.
+pub fn accept_open(mut s: anvil.chat.State, thread_id: str, prompt: str, turn_id: str) {
+    let f = frame(.Some(thread_id.clone()))
+    let effs = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request(prompt)), f)
+    let cmd = first_command(effs)
+    assert cmd.key.operation == "open_turn"
+    let acc = anvil.chat.receive(mut s, backend(cmd, .Accepted(1u64)), f)
+    assert route_count(acc) == 1u64
+    let open_cmd = command_for_seq(s, thread_id.clone(), 1u64, "open_turn")
+    let effs2 = anvil.chat.receive(mut s, backend(open_cmd, .Packet { seq: 1u64, event: started_event(thread_id.clone(), turn_id.clone()) }), f)
+    assert effs2.len() == 0u64
+}
+
+// Reconstruct the accepted open command key for a thread/sequence from the public state.
+pub fn command_for_seq(s: anvil.chat.State, thread_id: str, seq: u64, operation: str) -> anvil.contracts.Command {
+    anvil.contracts.Command {
+        key: anvil.contracts.RequestKey {
+            scope: anvil.contracts.Scope { server: s.server.clone(), generation: s.generation, thread_id: .Some(thread_id.clone()) }
+            request_id: request_id_for_seq(s, seq)
+            operation: operation.clone()
+            entity: thread_id.clone()
+        }
+        owner: .Chat
+        op: .Snapshot
+    }
+}
+
+pub fn request_id_for_seq(s: anvil.chat.State, seq: u64) -> u64 {
+    match s.streams.lookup(seq) {
+        .Some(b) => b.request_id
+        .None => 0u64
+    }
+}

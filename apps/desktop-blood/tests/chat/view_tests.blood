@@ -1,0 +1,44 @@
+namespace anvil.tests.chat
+
+test "03.04 streaming scene view builds deterministic semantic nodes and a11y tree" {
+    let s = anvil.chat.scene_streaming()
+    let w = ui.Scene.open<anvil.contracts.Intent>(64u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, anvil.chat.draw_scene)
+    assert w.node_count() > 0u64
+    assert w.a11y_count() > 0u64
+    let w2 = ui.Scene.open<anvil.contracts.Intent>(64u64, 1024.0, 720.0)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(anvil.chat.scene_streaming(), mut sh2, ui.OutlineText {}, anvil.chat.draw_scene)
+    assert w2.node_count() == w.node_count()
+}
+
+test "03.05 steer and 03.06 approval scenes render stop and approval controls" {
+    let steer_state = anvil.chat.scene_steer()
+    let w = ui.Scene.open<anvil.contracts.Intent>(64u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(steer_state, mut sh, ui.OutlineText {}, anvil.chat.draw_scene)
+    assert w.node_count() > 0u64
+    assert w.a11y_count() > 0u64
+
+    let approval_state = anvil.chat.scene_approval()
+    assert anvil.chat.is_awaiting_approval(approval_state, "thread-approval")
+    let live = match approval_state.live.lookup("thread-approval") { .Some(l) => l.clone(), .None => { assert false; return } }
+    assert live.pending_approvals.len() == 1u64
+    let w2 = ui.Scene.open<anvil.contracts.Intent>(64u64, 1024.0, 720.0)
+    let sh2 = ui.FakeShell {}
+    let _ = w2.step_with(approval_state, mut sh2, ui.OutlineText {}, anvil.chat.draw_scene)
+    assert w2.node_count() > w.node_count()
+}
+
+test "03.07 chat recovery scene is deterministic and shows saved snapshot with error state" {
+    let s = anvil.chat.scene_chat_recovery()
+    assert s.selected_thread == .Some("thread-recovery")
+    assert anvil.chat.selected_send_error(s) is .Some(_)
+    assert anvil.chat.snapshot_turn_status(s, "thread-recovery", "turn-saved") == .Some(.Completed)
+    let w = ui.Scene.open<anvil.contracts.Intent>(64u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, anvil.chat.draw_scene)
+    assert w.node_count() > 0u64
+    assert w.a11y_count() > 0u64
+}

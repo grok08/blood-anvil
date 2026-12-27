@@ -1,0 +1,600 @@
+namespace anvil.chat
+
+// Chat lane (03.04-03.07) state, deterministic helpers and projections.
+// Owner: chat. Uses only frozen revision-2 contracts in anvil.contracts.
+
+@derive(Copy, Eq)
+pub enum StreamKind { Start, Steer }
+
+@derive(Copy, Eq)
+pub enum SnapshotReason { Completion, Selection, Reconcile, Retry, Failure }
+
+@derive(Copy, Eq)
+pub enum ReconcileKind { Threads, Snapshot, FailedRefresh }
+
+@derive(Copy, Eq)
+pub enum ApprovalNoticeKind { Failed, Expired }
+
+pub struct ChatItem {
+    pub id: str
+    pub role: anvil.contracts.ItemDisplayRole
+    pub kind: anvil.contracts.TurnItemKind
+    pub text: str
+    pub summary_index: Option<u64> = .None
+    pub artifact_id: Option<str> = .None
+    pub mime_type: Option<str> = .None
+    pub title: Option<str> = .None
+    pub completed: bool = false
+}
+
+pub struct PendingApproval {
+    pub thread_id: str
+    pub turn_id: str
+    pub item_id: str
+    pub approval_id: str
+    pub server: str
+    pub tool_name: str
+    pub args_preview: str
+    pub reason: str
+}
+
+pub struct ApprovalNotice {
+    pub approval_id: str
+    pub kind: ApprovalNoticeKind
+    pub message: str
+}
+
+pub struct LiveTurn {
+    pub thread_id: str
+    pub turn_id: str = ""
+    pub client_message_id: str = ""
+    pub user_text: str = ""
+    pub parent_turn_id: Option<str> = .None
+    pub model_id: str = ""
+    pub status: anvil.contracts.TurnStatus = .Running
+    pub completion_received: bool = false
+    pub final_status_applied: bool = false
+    pub error: Option<anvil.contracts.TurnError> = .None
+    pub items: Vec<ChatItem> = []
+    pub pending_approvals: Vec<PendingApproval> = []
+    pub resolving_approvals: Vec<str> = []
+    pub approval_notices: Vec<ApprovalNotice> = []
+    pub seen_approvals: Vec<str> = []
+    pub sources: Vec<anvil.contracts.SourceRecord> = []
+    pub followups: Vec<str> = []
+    pub event_count: u64 = 0
+    pub started: bool = false
+    pub steered_from: Option<str> = .None
+}
+
+pub struct PendingCreate {
+    pub request_id: u64
+    pub prompt: str
+    pub client_message_id: str
+    pub request: anvil.contracts.StartTurnRequest
+    pub scope_key: str
+}
+
+pub struct PendingOpen {
+    pub request_id: u64
+    pub thread_id: str
+    pub prompt: str
+    pub client_message_id: str
+    pub request: anvil.contracts.StartTurnRequest
+    pub scope_key: str
+}
+
+pub struct PendingSteer {
+    pub request_id: u64
+    pub thread_id: str
+    pub prompt: str
+    pub client_message_id: str
+    pub request: anvil.contracts.SteerTurnRequest
+    pub scope_key: str
+}
+
+pub struct PendingStop {
+    pub request_id: u64
+    pub thread_id: str
+    pub turn_id: str
+    pub scope_key: str
+}
+
+pub struct PendingApprovalRequest {
+    pub request_id: u64
+    pub thread_id: str
+    pub approval_id: str
+    pub decision: anvil.contracts.ToolApprovalDecision
+    pub scope_key: str
+}
+
+pub struct PendingSnapshot {
+    pub request_id: u64
+    pub thread_id: str
+    pub order: u64
+    pub reason: SnapshotReason
+    pub scope_key: str
+}
+
+pub struct PendingThreads {
+    pub request_id: u64
+    pub scope_key: str
+    pub purpose: str
+}
+
+pub struct StreamBinding {
+    pub seq: u64
+    pub thread_id: str
+    pub kind: StreamKind
+    pub request_id: u64
+    pub prompt: str
+    pub client_message_id: str
+}
+
+pub struct ReconcileBlock {
+    pub scope_key: str
+    pub thread_id: Option<str> = .None
+    pub kind: ReconcileKind
+    pub pending_request_id: u64
+    pub reason: str
+    pub message: str
+    pub order: u64
+}
+
+pub struct RetrySend {
+    pub scope_key: str
+    pub thread_id: Option<str> = .None
+    pub prompt: str
+    pub client_message_id: str
+    pub request: anvil.contracts.StartTurnRequest
+    pub steer: bool = false
+}
+
+pub struct State {
+    pub server: str = "http://127.0.0.1:3001"
+    pub generation: u64 = 0
+    pub selected_thread: Option<str> = .None
+    pub selected_model: Option<anvil.contracts.ModelSelection> = .None
+    pub verify: bool = false
+    pub next_request_id: u64 = 1
+    pub next_submit_id: u64 = 1
+    pub next_client_message_id: u64 = 1
+    pub next_snapshot_order: u64 = 1
+    pub threads: Vec<anvil.contracts.ThreadSummary> = []
+    pub snapshots: Map<str, anvil.contracts.ThreadSnapshot> = Map.new()
+    pub live: Map<str, LiveTurn> = Map.new()
+    pub streams: Map<u64, StreamBinding> = Map.new()
+    pub thread_stream_seq: Map<str, u64> = Map.new()
+    pub stopping_threads: Map<str, str> = Map.new()
+    pub awaiting_approval_threads: Vec<str> = []
+    pub pending_creates: Map<u64, PendingCreate> = Map.new()
+    pub pending_opens: Map<u64, PendingOpen> = Map.new()
+    pub pending_steers: Map<u64, PendingSteer> = Map.new()
+    pub pending_stops: Map<u64, PendingStop> = Map.new()
+    pub pending_approvals: Map<u64, PendingApprovalRequest> = Map.new()
+    pub pending_snapshots: Map<u64, PendingSnapshot> = Map.new()
+    pub pending_lists: Map<u64, PendingThreads> = Map.new()
+    pub send_errors: Map<str, str> = Map.new()
+    pub stop_errors: Map<str, str> = Map.new()
+    pub reconcile_blocks: Map<str, ReconcileBlock> = Map.new()
+    pub applied_snapshot_order: Map<str, u64> = Map.new()
+    pub retry_sends: Map<str, RetrySend> = Map.new()
+}
+
+pub fn initial() -> State { State {} }
+
+pub fn server_of(s: State) -> str { s.server.clone() }
+
+pub fn scope_key_for(server: str, thread_id: Option<str>) -> str {
+    match thread_id {
+        .Some(id) => "${server}|thread:$id"
+        .None => "${server}|new"
+    }
+}
+
+pub fn selected_scope_key(s: State) -> str {
+    match s.selected_thread {
+        .Some(id) => "${s.server}|thread:$id"
+        .None => "${s.server}|new"
+    }
+}
+
+pub fn thread_scope_key(server: str, thread_id: str) -> str {
+    "${server}|thread:$thread_id"
+}
+
+pub fn scope_for(frame: anvil.contracts.FrameContext, thread_id: Option<str>) -> anvil.contracts.Scope {
+    let sc = frame.scope.clone()
+    sc.thread_id = thread_id.clone()
+    sc
+}
+
+fn new_key(mut s: State, scope: anvil.contracts.Scope, operation: str, entity: str) -> anvil.contracts.RequestKey {
+    let id = s.next_request_id
+    s.next_request_id += 1
+    anvil.contracts.RequestKey { scope: scope.clone(), request_id: id, operation: operation.clone(), entity: entity.clone() }
+}
+
+fn alloc_client_id(mut s: State) -> str {
+    let n = s.next_client_message_id
+    s.next_client_message_id += 1
+    "desktop-$n"
+}
+
+pub fn thread_summary(id: str, title: str) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone()
+        user_id: "local"
+        title: title.clone()
+        memory_mode: .Full
+        active_leaf_turn_id: .None
+        created_at: "2026-12-16T10:00:00.000Z"
+        updated_at: "2026-12-16T10:00:00.000Z"
+    }
+}
+
+pub fn empty_snapshot(summary: anvil.contracts.ThreadSummary) -> anvil.contracts.ThreadSnapshot {
+    anvil.contracts.ThreadSnapshot {
+        thread: summary.clone()
+        turns: []
+        active_path_turn_ids: []
+    }
+}
+
+pub fn item_record(id: str, turn_id: str, seq: u64, role: anvil.contracts.ItemDisplayRole, kind: anvil.contracts.TurnItemKind, text: str) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone()
+        turn_id: turn_id.clone()
+        seq: seq
+        role: role
+        kind: kind
+        content: anvil.contracts.TurnItemContent { text: text.clone() }
+        created_at: "2026-12-16T10:00:00.000Z"
+    }
+}
+
+pub fn turn_record(summary: anvil.contracts.ThreadSummary, turn_id: str, parent_turn_id: Option<str>, prompt: str, answer: str, status: anvil.contracts.TurnStatus) -> anvil.contracts.TurnRecord {
+    let completed: Option<str> = match status {
+        .Completed | .Interrupted | .Failed => .Some("2026-12-16T10:00:05.000Z")
+        .Running => .None
+    }
+    anvil.contracts.TurnRecord {
+        id: turn_id.clone()
+        thread_id: summary.id.clone()
+        parent_turn_id: parent_turn_id.clone()
+        client_message_id: "client-$turn_id"
+        user_text: prompt.clone()
+        status: status
+        route: .None
+        model_id: "opencode-go/deepseek-v4.1-flash"
+        usage: .None
+        error: .None
+        created_at: "2026-12-16T10:00:00.000Z"
+        completed_at: completed
+        items: [
+            item_record("item-$turn_id-user", turn_id, 1u64, .Bubble, .UserMessage, prompt),
+            item_record("item-$turn_id-answer", turn_id, 2u64, .Bubble, .AgentMessage, answer),
+        ]
+        sources: []
+        memory_citations: []
+        attachments: []
+    }
+}
+
+pub fn completed_snapshot(summary: anvil.contracts.ThreadSummary, turn_id: str, prompt: str, answer: str) -> anvil.contracts.ThreadSnapshot {
+    let sum = summary.clone()
+    sum.active_leaf_turn_id = .Some(turn_id.clone())
+    let turn = turn_record(sum.clone(), turn_id.clone(), .None, prompt, answer, .Completed)
+    anvil.contracts.ThreadSnapshot {
+        thread: sum
+        turns: [turn]
+        active_path_turn_ids: [turn_id.clone()]
+    }
+}
+
+fn path_turns(snapshot: anvil.contracts.ThreadSnapshot) -> Vec<anvil.contracts.TurnRecord> {
+    let result: Vec<anvil.contracts.TurnRecord> = []
+    if snapshot.active_path_turn_ids.len() == 0u64 {
+        for turn in snapshot.turns { result.push(turn.clone()) }
+        return result
+    }
+    for id in snapshot.active_path_turn_ids {
+        for turn in snapshot.turns {
+            if turn.id == id { result.push(turn.clone()) }
+        }
+    }
+    result
+}
+
+pub fn find_snapshot_turn(snapshot: anvil.contracts.ThreadSnapshot, turn_id: str) -> Option<anvil.contracts.TurnRecord> {
+    for turn in snapshot.turns {
+        if turn.id == turn_id { return .Some(turn.clone()) }
+    }
+    .None
+}
+
+fn snapshot_has_running(snapshot: anvil.contracts.ThreadSnapshot) -> Option<str> {
+    for turn in snapshot.turns {
+        if turn.status == .Running { return .Some(turn.id.clone()) }
+    }
+    .None
+}
+
+fn find_live(s: State, thread_id: str) -> Option<LiveTurn> {
+    s.live.lookup(thread_id)
+}
+
+fn live_by_approval(s: State, approval_id: str) -> Option<PendingApproval> {
+    let found: Option<PendingApproval> = .None
+    s.live.for_each { _tid, turn =>
+        for ap in turn.pending_approvals {
+            if ap.approval_id == approval_id && found.is_none() { found = .Some(ap.clone()) }
+        }
+    }
+    found
+}
+
+pub fn is_running_thread(s: State, thread_id: str) -> bool {
+    if s.live.lookup(thread_id) is .Some(live) {
+        live.status == .Running && !live.final_status_applied
+    } else { false }
+}
+
+pub fn is_awaiting_approval(s: State, thread_id: str) -> bool {
+    s.awaiting_approval_threads.contains(thread_id)
+}
+
+pub fn is_stopping_thread(s: State, thread_id: str) -> bool {
+    s.stopping_threads.contains(thread_id)
+}
+
+pub fn selected_send_error(s: State) -> Option<str> {
+    let key = selected_scope_key(s)
+    s.send_errors.lookup(key)
+}
+
+pub fn selected_stop_error(s: State) -> Option<str> {
+    let key = selected_scope_key(s)
+    s.stop_errors.lookup(key)
+}
+
+pub fn selected_reconcile_blocked(s: State) -> bool {
+    s.reconcile_blocks.contains(selected_scope_key(s))
+}
+
+pub fn approval_card_key(approval_id: str) -> str { "timeline-approval-$approval_id" }
+
+pub fn approval_action_key(approval_id: str, decision: anvil.contracts.ToolApprovalDecision) -> str {
+    let action = match decision {
+        .Approve => "approve"
+        .AlwaysAllowSession => "always-allow"
+        .Deny => "deny"
+    }
+    "timeline-approval-$action-$approval_id"
+}
+
+pub fn live_agent_text(live: LiveTurn) -> str {
+    let out = ""
+    for item in live.items {
+        if item.kind == .AgentMessage { out.push(item.text) }
+    }
+    out
+}
+
+pub fn snapshot_turn_status(s: State, thread_id: str, turn_id: str) -> Option<anvil.contracts.TurnStatus> {
+    if s.snapshots.lookup(thread_id) is .Some(snapshot) {
+        if find_snapshot_turn(snapshot, turn_id) is .Some(turn) { return .Some(turn.status) }
+    }
+    .None
+}
+
+fn approval_decision_from_control(control: str) -> Option<(str, anvil.contracts.ToolApprovalDecision)> {
+    let approve_prefix = "timeline-approval-approve-"
+    let always_prefix = "timeline-approval-always-allow-"
+    let deny_prefix = "timeline-approval-deny-"
+    if control.starts_with(approve_prefix) {
+        return .Some((control[approve_prefix.len()..].clone(), .Approve))
+    }
+    if control.starts_with(always_prefix) {
+        return .Some((control[always_prefix.len()..].clone(), .AlwaysAllowSession))
+    }
+    if control.starts_with(deny_prefix) {
+        return .Some((control[deny_prefix.len()..].clone(), .Deny))
+    }
+    .None
+}
+
+fn refresh_awaiting(mut s: State) {
+    let waiting: Vec<str> = []
+    s.live.for_each { tid, turn =>
+        if turn.pending_approvals.len() > 0u64 { waiting.push(tid.clone()) }
+    }
+    s.awaiting_approval_threads = waiting
+}
+
+fn format_fault(f: anvil.contracts.Fault) -> str {
+    match f.http_status {
+        .Some(status) =>
+            if f.message.contains("$status") { f.message.clone() }
+            else { "${f.message} (HTTP $status)" }
+        .None => f.message.clone()
+    }
+}
+
+fn put_send_error(mut s: State, scope_key: str, message: str) {
+    s.send_errors.insert(scope_key.clone(), message.clone())
+}
+
+fn clear_send_error(mut s: State, scope_key: str) {
+    let removed = s.send_errors.remove(scope_key)
+}
+
+fn put_stop_error(mut s: State, scope_key: str, message: str) {
+    s.stop_errors.insert(scope_key.clone(), message.clone())
+}
+
+fn clear_stop_error(mut s: State, scope_key: str) {
+    let removed = s.stop_errors.remove(scope_key)
+}
+
+fn retire_generation(mut s: State, frame: anvil.contracts.FrameContext) {
+    s.server = frame.scope.server.clone()
+    s.generation = frame.scope.generation
+    s.selected_thread = .None
+    s.threads = []
+    s.snapshots = Map.new()
+    s.live = Map.new()
+    s.streams = Map.new()
+    s.thread_stream_seq = Map.new()
+    s.stopping_threads = Map.new()
+    s.awaiting_approval_threads = []
+    s.pending_creates = Map.new()
+    s.pending_opens = Map.new()
+    s.pending_steers = Map.new()
+    s.pending_stops = Map.new()
+    s.pending_approvals = Map.new()
+    s.pending_snapshots = Map.new()
+    s.pending_lists = Map.new()
+    s.send_errors = Map.new()
+    s.stop_errors = Map.new()
+    s.reconcile_blocks = Map.new()
+    s.applied_snapshot_order = Map.new()
+    s.retry_sends = Map.new()
+}
+
+fn sync_frame(mut s: State, frame: anvil.contracts.FrameContext) -> bool {
+    if s.generation == 0u64 {
+        s.generation = frame.scope.generation
+        s.server = frame.scope.server.clone()
+    } else if frame.scope.generation > s.generation {
+        retire_generation(mut s, frame)
+    } else if frame.scope.generation < s.generation {
+        return false
+    } else if frame.scope.server != s.server {
+        retire_generation(mut s, frame)
+    }
+    true
+}
+
+pub fn thread_ids(s: State) -> Vec<str> {
+    let ids: Vec<str> = []
+    for t in s.threads { ids.push(t.id.clone()) }
+    ids
+}
+
+pub fn has_pending_work(s: State) -> bool {
+    s.pending_creates.len() > 0u64 || s.pending_opens.len() > 0u64 || s.pending_steers.len() > 0u64 || s.pending_stops.len() > 0u64 || s.pending_approvals.len() > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic scene states for host/lead registration
+// ---------------------------------------------------------------------------
+
+pub fn scene_streaming() -> State {
+    let s = State {}
+    s.generation = 1u64
+    let summary = thread_summary("thread-stream", "Streaming visibility")
+    s.threads = [summary.clone()]
+    s.selected_thread = .Some("thread-stream")
+    s.selected_model = .Some(anvil.contracts.ModelSelection.Provider("opencode-go/deepseek-v4.1-flash"))
+    let snap = empty_snapshot(summary.clone())
+    s.snapshots.insert("thread-stream", snap)
+    let live = LiveTurn {
+        thread_id: "thread-stream"
+        turn_id: "turn-stream"
+        client_message_id: "desktop-1"
+        user_text: "Show the streaming answer"
+        model_id: "opencode-go/deepseek-v4.1-flash"
+        status: .Running
+        started: true
+        items: [
+            ChatItem { id: "itm-stream", role: .Bubble, kind: .AgentMessage, text: "The answer begins streaming before the final chunk arrives." }
+        ]
+    }
+    s.live.insert("thread-stream", live)
+    s.streams.insert(1u64, StreamBinding { seq: 1u64, thread_id: "thread-stream", kind: .Start, request_id: 1u64, prompt: "Show the streaming answer", client_message_id: "desktop-1" })
+    s.thread_stream_seq.insert("thread-stream", 1u64)
+    s
+}
+
+pub fn scene_steer() -> State {
+    let s = scene_streaming()
+    if s.live.remove("thread-stream") is .Some(live) {
+        let updated = live.clone()
+        updated.turn_id = "turn-old"
+        updated.items = [
+            ChatItem { id: "itm-old", role: .Bubble, kind: .AgentMessage, text: "Old provisional answer" }
+        ]
+        s.live.insert("thread-stream", updated)
+    }
+    let summary = thread_summary("thread-steer", "Accepted steer review")
+    s.selected_thread = .Some("thread-steer")
+    s.threads = [summary.clone()]
+    s.snapshots = Map.new()
+    s.snapshots.insert("thread-steer", empty_snapshot(summary))
+    if s.live.remove("thread-stream") is .Some(live) {
+        let moved = live.clone()
+        moved.thread_id = "thread-steer"
+        s.live.insert("thread-steer", moved)
+    }
+    s.streams = Map.new()
+    s.thread_stream_seq = Map.new()
+    s.streams.insert(1u64, StreamBinding { seq: 1u64, thread_id: "thread-steer", kind: .Start, request_id: 1u64, prompt: "Initial question", client_message_id: "desktop-1" })
+    s.thread_stream_seq.insert("thread-steer", 1u64)
+    s
+}
+
+pub fn scene_approval() -> State {
+    let s = scene_streaming()
+    let summary = thread_summary("thread-approval", "Approval review")
+    s.selected_thread = .Some("thread-approval")
+    s.threads = [summary.clone()]
+    s.snapshots = Map.new()
+    s.snapshots.insert("thread-approval", empty_snapshot(summary))
+    s.live = Map.new()
+    s.streams = Map.new()
+    s.thread_stream_seq = Map.new()
+    let live = LiveTurn {
+        thread_id: "thread-approval"
+        turn_id: "turn-approval"
+        client_message_id: "desktop-1"
+        user_text: "Update notes.md with the checklist."
+        model_id: "opencode-go/deepseek-v4.1-flash"
+        status: .Running
+        started: true
+        items: [
+            ChatItem { id: "itm-answer", role: .Bubble, kind: .AgentMessage, text: "I need permission before writing." }
+        ]
+    }
+    live.pending_approvals = [
+        PendingApproval {
+            thread_id: "thread-approval"
+            turn_id: "turn-approval"
+            item_id: "itm-tool"
+            approval_id: "apr_scene"
+            server: "filesystem"
+            tool_name: "write_file"
+            args_preview: "{\"path\":\"notes.md\",\"note\":\"<draft> & \\\"quoted\\\"\"}"
+            reason: "Writes outside the workspace"
+        }
+    ]
+    live.seen_approvals = ["apr_scene"]
+    s.live.insert("thread-approval", live)
+    s.streams.insert(1u64, StreamBinding { seq: 1u64, thread_id: "thread-approval", kind: .Start, request_id: 1u64, prompt: "Update notes.md with the checklist.", client_message_id: "desktop-1" })
+    s.thread_stream_seq.insert("thread-approval", 1u64)
+    refresh_awaiting(mut s)
+    s
+}
+
+pub fn scene_chat_recovery() -> State {
+    let s = State {}
+    s.generation = 1u64
+    let summary = thread_summary("thread-recovery", "Chat recovery")
+    s.threads = [summary.clone()]
+    s.selected_thread = .Some("thread-recovery")
+    s.selected_model = .Some(anvil.contracts.ModelSelection.Provider("opencode-go/deepseek-v4.1-flash"))
+    let snap = completed_snapshot(summary, "turn-saved", "Previously saved question", "Saved answer shown once after reload.")
+    s.snapshots.insert("thread-recovery", snap)
+    s.send_errors.insert("${s.server}|thread:thread-recovery", "event stream ended before `turn/completed` after 3 event(s)")
+    s
+}

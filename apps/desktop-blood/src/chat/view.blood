@@ -1,0 +1,210 @@
+namespace anvil.chat
+
+// Chat lane view: transcript, live items, approvals, stop/steer controls and recovery actions.
+
+fn render_items(items: Vec<ChatItem>, mut v: ui.View<anvil.contracts.Intent>) {
+    for item in items {
+        if item.kind == .UserMessage { continue }
+        if item.text.len() == 0u64 { continue }
+        v.text("timeline-item-${item.id}", item.text.clone(), ui.StyleId.none())
+    }
+}
+
+fn render_approval_notice(notice: ApprovalNotice, mut v: ui.View<anvil.contracts.Intent>) {
+    let prefix = if notice.kind == .Expired { "Approval expired" } else { "Approval failed" }
+    v.text("timeline-approval-error-${notice.approval_id}", "${prefix}: ${notice.message}", ui.StyleId.none())
+}
+
+fn is_resolving(live: LiveTurn, approval_id: str) -> bool {
+    for r in live.resolving_approvals { if r == approval_id { return true } }
+    false
+}
+
+fn approval_notice_for(live: LiveTurn, approval_id: str) -> Option<ApprovalNotice> {
+    for n in live.approval_notices {
+        if n.approval_id == approval_id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+fn render_approval(live: LiveTurn, approval: PendingApproval, mut v: ui.View<anvil.contracts.Intent>) {
+    let approval_id = approval.approval_id.clone()
+    let busy = is_resolving(live, approval_id.clone())
+    let card_key = approval_card_key(approval_id.clone())
+    v.col(card_key, ui.Box { gap: 4.0 }) { mut v =>
+        v.text("timeline-approval-heading-${approval_id}", "Approval required", ui.StyleId.none())
+        v.text("timeline-approval-server-${approval_id}", approval.server.clone(), ui.StyleId.none())
+        v.text("timeline-approval-tool-${approval_id}", approval.tool_name.clone(), ui.StyleId.none())
+        v.text("timeline-approval-reason-${approval_id}", approval.reason.clone(), ui.StyleId.none())
+        v.text("timeline-approval-args-${approval_id}", approval.args_preview.clone(), ui.StyleId.none())
+        if busy {
+            v.text("timeline-approval-pending-${approval_id}", "Submitting decision…", ui.StyleId.none())
+        }
+        if approval_notice_for(live, approval_id.clone()) is .Some(notice) {
+            render_approval_notice(notice, mut v)
+        }
+        for decision in [anvil.contracts.ToolApprovalDecision.Approve, anvil.contracts.ToolApprovalDecision.AlwaysAllowSession, anvil.contracts.ToolApprovalDecision.Deny] {
+            let label = match decision {
+                .Approve => "Approve"
+                .AlwaysAllowSession => "Always allow in thread"
+                .Deny => "Deny"
+            }
+            let key = approval_action_key(approval_id.clone(), decision)
+            if busy {
+                v.text(key.clone(), label, ui.StyleId.none())
+                v.describe(ui.DISABLED, label)
+            } else {
+                v.button(key.clone(), label, anvil.contracts.Intent.Activate { owner: .Chat, control: key.clone(), value: "" })
+            }
+        }
+    }
+}
+
+fn render_live(live: LiveTurn, mut v: ui.View<anvil.contracts.Intent>) {
+    if !live.started || live.turn_id.len() == 0u64 {
+        let tid = live.thread_id.clone()
+        v.col("timeline-pending-turn-$tid", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("timeline-pending-user-$tid", "You: ${live.user_text}", ui.StyleId.none())
+            v.text("timeline-pending-status-$tid", "Turn running…", ui.StyleId.none())
+        }
+        return
+    }
+    let turn_id = live.turn_id.clone()
+    v.col("timeline-turn-$turn_id", ui.Box { gap: 4.0 }) { mut v =>
+        if live.user_text.len() > 0u64 {
+            v.text("timeline-user-$turn_id", "You: ${live.user_text}", ui.StyleId.none())
+        }
+        render_items(live.items, mut v)
+        for ap in live.pending_approvals { render_approval(live, ap, mut v) }
+        for notice in live.approval_notices {
+            let pending = false
+            for ap in live.pending_approvals { if ap.approval_id == notice.approval_id { pending = true } }
+            if !pending {
+                let prefix = if notice.kind == .Expired { "Approval expired" } else { "Approval failed" }
+                v.text("timeline-approval-error-${notice.approval_id}", "${prefix}: ${notice.message}", ui.StyleId.none())
+            }
+        }
+        match live.error {
+            .Some(err) => v.text("timeline-turn-error-$turn_id", "Error (${err.code}): ${err.message}", ui.StyleId.none())
+            .None => match live.status {
+                .Completed => {}
+                .Running => v.text("timeline-turn-status-$turn_id", "Turn running…", ui.StyleId.none())
+                .Interrupted => v.text("timeline-turn-status-$turn_id", "Turn interrupted", ui.StyleId.none())
+                .Failed => v.text("timeline-turn-status-$turn_id", "Turn failed", ui.StyleId.none())
+            }
+        }
+    }
+}
+
+fn render_saved(snapshot: anvil.contracts.ThreadSnapshot, live_turn_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+    let ordered: Vec<anvil.contracts.TurnRecord> = []
+    if snapshot.active_path_turn_ids.len() > 0u64 {
+        for id in snapshot.active_path_turn_ids {
+            for turn in snapshot.turns {
+                if turn.id == id { ordered.push(turn.clone()) }
+            }
+        }
+    } else {
+        for turn in snapshot.turns { ordered.push(turn.clone()) }
+    }
+    for turn in ordered {
+        if live_turn_id.len() > 0u64 && turn.id == live_turn_id { continue }
+        let turn_id = turn.id.clone()
+        v.col("timeline-turn-$turn_id", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("timeline-saved-user-$turn_id", "You: ${turn.user_text}", ui.StyleId.none())
+            for item in turn.items {
+                if item.kind == .UserMessage { continue }
+                if item.content.text.len() > 0u64 {
+                    v.text("timeline-item-${item.id}", item.content.text.clone(), ui.StyleId.none())
+                }
+            }
+            match turn.error {
+                .Some(err) => v.text("timeline-turn-error-$turn_id", "Error (${err.code}): ${err.message}", ui.StyleId.none())
+                .None => match turn.status {
+                    .Completed => {}
+                    .Running => v.text("timeline-turn-status-$turn_id", "Turn running…", ui.StyleId.none())
+                    .Interrupted => v.text("timeline-turn-status-$turn_id", "Turn interrupted", ui.StyleId.none())
+                    .Failed => v.text("timeline-turn-status-$turn_id", "Turn failed", ui.StyleId.none())
+                }
+            }
+        }
+    }
+}
+
+// Deterministic scene draw entry for host/lead scene registration. Uses only
+// the injected state clock/theme defaults and performs no disk or network work.
+pub fn draw_scene(s: State, mut v: ui.View<anvil.contracts.Intent>) {
+    let frame = anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope {
+            server: s.server.clone()
+            generation: s.generation
+            thread_id: s.selected_thread.clone()
+        }
+        now_seconds: 0.0
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+    view(s, frame, mut v)
+}
+
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let _ = frame
+    v.col("timeline-main", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        let selected = s.selected_thread.clone()
+        match selected {
+            .Some(thread_id) => {
+                let live_opt = s.live.lookup(thread_id.clone())
+                let live_turn_id = match live_opt {
+                    .Some(live) => live.turn_id.clone()
+                    .None => ""
+                }
+                let snap_opt = s.snapshots.lookup(thread_id.clone())
+                v.scroll("timeline-transcript-$thread_id", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                    if snap_opt is .Some(snapshot) {
+                        render_saved(snapshot, live_turn_id.clone(), mut v)
+                    }
+                    if live_opt is .Some(live) {
+                        render_live(live, mut v)
+                    }
+                }
+                let error_key = thread_scope_key(s.server, thread_id.clone())
+                if s.send_errors.lookup(error_key.clone()) is .Some(message) {
+                    v.text("timeline-send-error", "Send failed: $message", ui.StyleId.none())
+                    if s.reconcile_blocks.lookup(error_key.clone()) is .Some(block) {
+                        if block.pending_request_id == 0u64 {
+                            v.button(RECONCILE_RETRY_KEY, "Retry server check", anvil.contracts.Intent.Activate { owner: .Chat, control: RECONCILE_RETRY_KEY, value: "" })
+                        } else {
+                            v.text(RECONCILE_RETRY_KEY, "Retry server check", ui.StyleId.none())
+                            v.describe(ui.DISABLED, "Waiting for the server state check to finish")
+                        }
+                    }
+                }
+                if s.stop_errors.lookup(error_key.clone()) is .Some(message) {
+                    v.text("timeline-stop-error", "Stop failed: $message", ui.StyleId.none())
+                }
+                if is_running_thread(s, thread_id.clone()) {
+                    let stopping = is_stopping_thread(s, thread_id.clone())
+                    let label = if stopping { "Stopping turn" } else { "Stop generating" }
+                    if stopping {
+                        v.text(COMPOSER_STOP_KEY, label, ui.StyleId.none())
+                        v.describe(ui.DISABLED, "Stopping turn")
+                    } else {
+                        v.button(COMPOSER_STOP_KEY, label, anvil.contracts.Intent.Activate { owner: .Chat, control: COMPOSER_STOP_KEY, value: "" })
+                    }
+                    if live_opt is .Some(live) {
+                        if live.turn_id.len() > 0u64 {
+                            v.text("timeline-steer-hint", "Steer the running turn by sending a message", ui.StyleId.none())
+                        }
+                    }
+                }
+            }
+            .None => {
+                let error_key = "${s.server}|new"
+                if s.send_errors.lookup(error_key.clone()) is .Some(message) {
+                    v.text("timeline-send-error", "Send failed: $message", ui.StyleId.none())
+                }
+            }
+        }
+    }
+}

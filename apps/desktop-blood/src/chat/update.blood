@@ -1,0 +1,1263 @@
+namespace anvil.chat
+
+// Chat command/stream/approval/reconciliation state transitions.
+
+pub const COMMIT_DRAFT_CONTROL: str = "chat-commit-draft"
+pub const RETRY_SEND_CONTROL: str = "chat-retry-send"
+pub const RECONCILE_RETRY_KEY: str = "timeline-reconcile-retry"
+pub const COMPOSER_VERIFY_KEY: str = "composer-verify"
+pub const COMPOSER_STOP_KEY: str = "composer-stop"
+
+fn normalize_start(s: State, req: anvil.contracts.StartTurnRequest, client_id: str) -> anvil.contracts.StartTurnRequest {
+    let out = req.clone()
+    out.client_message_id = .Some(client_id.clone())
+    if out.model_id is .None { out.model_id = s.selected_model.clone() }
+    if s.verify {
+        out.flags = .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+    }
+    out
+}
+
+fn normalize_steer(s: State, req: anvil.contracts.SteerTurnRequest, client_id: str, expected: str) -> anvil.contracts.SteerTurnRequest {
+    let out = req.clone()
+    out.expected_turn_id = expected.clone()
+    out.client_message_id = .Some(client_id.clone())
+    if out.model_id is .None { out.model_id = s.selected_model.clone() }
+    if s.verify {
+        out.flags = .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+    }
+    out
+}
+
+fn has_pending_open(s: State, thread_id: str, scope_key: str) -> bool {
+    let found = false
+    s.pending_opens.for_each { _id, p =>
+        if p.scope_key == scope_key || p.thread_id == thread_id { found = true }
+    }
+    found
+}
+
+fn has_pending_create(s: State, scope_key: str) -> bool {
+    let found = false
+    s.pending_creates.for_each { _id, p =>
+        if p.scope_key == scope_key { found = true }
+    }
+    found
+}
+
+fn has_pending_steer(s: State, thread_id: str, scope_key: str) -> bool {
+    let found = false
+    s.pending_steers.for_each { _id, p =>
+        if p.thread_id == thread_id || p.scope_key == scope_key { found = true }
+    }
+    found
+}
+
+fn has_pending_stop(s: State, thread_id: str, turn_id: str) -> bool {
+    let found = false
+    s.pending_stops.for_each { _id, p =>
+        if p.thread_id == thread_id && p.turn_id == turn_id { found = true }
+    }
+    found
+}
+
+fn has_pending_approval(s: State, approval_id: str) -> bool {
+    let found = false
+    s.pending_approvals.for_each { _id, p =>
+        if p.approval_id == approval_id { found = true }
+    }
+    found
+}
+
+fn has_pending_completion_snapshot(s: State, thread_id: str) -> bool {
+    let found = false
+    s.pending_snapshots.for_each { _id, p =>
+        if p.thread_id == thread_id && p.reason == .Completion { found = true }
+    }
+    found
+}
+
+fn dispatch_create(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, req: anvil.contracts.StartTurnRequest) {
+    let scope_key = "${s.server}|new"
+    clear_send_error(mut s, scope_key)
+    let client_id = match req.client_message_id {
+        .Some(id) => id.clone()
+        .None => alloc_client_id(mut s)
+    }
+    let norm = normalize_start(s, req, client_id.clone())
+    let key = new_key(mut s, scope_for(frame, .None), "create_thread", "new")
+    let rid = key.request_id
+    s.pending_creates.insert(rid, PendingCreate {
+        request_id: rid
+        prompt: norm.input.clone()
+        client_message_id: client_id.clone()
+        request: norm
+        scope_key: scope_key
+    })
+    effects.push(.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .Chat
+        op: .CreateThread(anvil.contracts.CreateThreadRequest {
+            title: .None
+            memory_mode: .Some(.Full)
+            project_id: .Null
+        })
+    }))
+}
+
+fn dispatch_open(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, req: anvil.contracts.StartTurnRequest, client_id: str, scope_key: str) {
+    clear_send_error(mut s, scope_key.clone())
+    let norm = normalize_start(s, req, client_id.clone())
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "open_turn", thread_id.clone())
+    let rid = key.request_id
+    s.pending_opens.insert(rid, PendingOpen {
+        request_id: rid
+        thread_id: thread_id.clone()
+        prompt: norm.input.clone()
+        client_message_id: client_id.clone()
+        request: norm
+        scope_key: scope_key.clone()
+    })
+    let open_req = match s.pending_opens.lookup(rid) {
+        .Some(p) => p.request.clone()
+        .None => req.clone()
+    }
+    effects.push(.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .Chat
+        op: .Start(open_req)
+    }))
+}
+
+fn dispatch_steer(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, req: anvil.contracts.SteerTurnRequest, scope_key: str) {
+    let client_id = match req.client_message_id {
+        .Some(id) => id.clone()
+        .None => alloc_client_id(mut s)
+    }
+    let expected = req.expected_turn_id.clone()
+    let norm = normalize_steer(s, req, client_id.clone(), expected)
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "steer_turn", thread_id.clone())
+    let rid = key.request_id
+    let move_req = norm.clone()
+    s.pending_steers.insert(rid, PendingSteer {
+        request_id: rid
+        thread_id: thread_id.clone()
+        prompt: norm.input.clone()
+        client_message_id: client_id.clone()
+        request: norm
+        scope_key: scope_key.clone()
+    })
+    clear_send_error(mut s, scope_key)
+    effects.push(.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .Chat
+        op: .Steer(move_req)
+    }))
+}
+
+fn dispatch_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, reason: SnapshotReason) -> u64 {
+    let scope_key = thread_scope_key(s.server, thread_id.clone())
+    let order = s.next_snapshot_order
+    s.next_snapshot_order += 1
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "snapshot", thread_id.clone())
+    let rid = key.request_id
+    s.pending_snapshots.insert(rid, PendingSnapshot {
+        request_id: rid
+        thread_id: thread_id.clone()
+        order: order
+        reason: reason
+        scope_key: scope_key
+    })
+    effects.push(.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .Chat
+        op: .Snapshot
+    }))
+    rid
+}
+
+fn dispatch_threads_list(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, scope_key: str, purpose: str) -> u64 {
+    let key = new_key(mut s, scope_for(frame, .None), "threads", "threads")
+    let rid = key.request_id
+    s.pending_lists.insert(rid, PendingThreads { request_id: rid, scope_key: scope_key.clone(), purpose: purpose.clone() })
+    effects.push(.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .Chat
+        op: .Threads
+    }))
+    rid
+}
+
+fn dispatch_reconcile_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, scope_key: str, reason: str, message: str, order: u64) -> u64 {
+    let rid = dispatch_snapshot(mut s, frame, mut effects, thread_id.clone(), .Reconcile)
+    s.reconcile_blocks.insert(scope_key.clone(), ReconcileBlock {
+        scope_key: scope_key.clone()
+        thread_id: .Some(thread_id.clone())
+        kind: .Snapshot
+        pending_request_id: rid
+        reason: reason.clone()
+        message: message.clone()
+        order: order
+    })
+    rid
+}
+
+fn remove_streams_for_thread(mut s: State, thread_id: str) {
+    let doomed: Vec<u64> = []
+    s.streams.for_each { seq, b =>
+        if b.thread_id == thread_id { doomed.push(seq) }
+    }
+    for seq in doomed {
+        let removed = s.streams.remove(seq)
+    }
+    let removed_seq = s.thread_stream_seq.remove(thread_id)
+}
+
+fn remove_pending_approval_requests_for_thread(mut s: State, thread_id: str) {
+    let doomed: Vec<u64> = []
+    s.pending_approvals.for_each { rid, p =>
+        if p.thread_id == thread_id { doomed.push(rid) }
+    }
+    for rid in doomed {
+        let removed = s.pending_approvals.remove(rid)
+    }
+}
+
+fn remove_pending_approval_request_for_id(mut s: State, thread_id: str, approval_id: str) {
+    let doomed: Vec<u64> = []
+    s.pending_approvals.for_each { rid, p =>
+        if p.thread_id == thread_id && p.approval_id == approval_id { doomed.push(rid) }
+    }
+    for rid in doomed {
+        let removed = s.pending_approvals.remove(rid)
+    }
+}
+
+fn remove_live(mut s: State, thread_id: str) {
+    let removed = s.live.remove(thread_id)
+    remove_streams_for_thread(mut s, thread_id)
+    remove_pending_approval_requests_for_thread(mut s, thread_id)
+    let removed_stop = s.stopping_threads.remove(thread_id)
+    refresh_awaiting(mut s)
+}
+
+fn ensure_thread_loaded(mut s: State, thread_id: str) {
+    let exists = false
+    for t in s.threads { if t.id == thread_id { exists = true } }
+    if !exists {
+        let title = if thread_id == "thread-stream" { "Streaming visibility" } else { "Conversation" }
+        let summary = thread_summary(thread_id, title)
+        s.threads.push(summary)
+    }
+}
+
+fn update_thread_summary(mut s: State, summary: anvil.contracts.ThreadSummary) {
+    let found = false
+    for i in 0..s.threads.len() {
+        if s.threads[i].id == summary.id {
+            s.threads[i] = summary.clone()
+            found = true
+        }
+    }
+    if !found { s.threads.push(summary.clone()) }
+}
+
+fn handle_submit(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, req: anvil.contracts.StartTurnRequest) {
+    if req.input.trim().is_empty() { return }
+    let thread_opt = s.selected_thread.clone()
+    match thread_opt {
+        .Some(thread_id) => {
+            let scope_key = thread_scope_key(s.server, thread_id.clone())
+            if s.reconcile_blocks.contains(scope_key) { return }
+            if s.live.lookup(thread_id) is .Some(live) {
+                if live.status == .Running && !live.final_status_applied {
+                    if live.turn_id.len() == 0u64 { return }
+                    if has_pending_steer(s, thread_id.clone(), scope_key.clone()) { return }
+                    let steer_req = anvil.contracts.SteerTurnRequest {
+                        expected_turn_id: live.turn_id.clone()
+                        input: req.input.clone()
+                        client_message_id: req.client_message_id.clone()
+                        model_id: req.model_id.clone()
+                        flags: req.flags.clone()
+                        attachment_ids: req.attachment_ids.clone()
+                    }
+                    dispatch_steer(mut s, frame, mut effects, thread_id, steer_req, scope_key)
+                    return
+                }
+            }
+            if has_pending_open(s, thread_id.clone(), scope_key.clone()) { return }
+            let client_id = match req.client_message_id {
+                .Some(id) => id.clone()
+                .None => alloc_client_id(mut s)
+            }
+            dispatch_open(mut s, frame, mut effects, thread_id, req, client_id, scope_key)
+        }
+        .None => {
+            let scope_key = "${s.server}|new"
+            if s.reconcile_blocks.contains(scope_key) { return }
+            if has_pending_create(s, scope_key.clone()) { return }
+            dispatch_create(mut s, frame, mut effects, req)
+        }
+    }
+}
+
+fn handle_steer_intent(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, req: anvil.contracts.SteerTurnRequest) {
+    let thread_id = match s.selected_thread {
+        .Some(id) => id.clone()
+        .None => match frame.scope.thread_id {
+            .Some(id) => id.clone()
+            .None => return
+        }
+    }
+    let scope_key = thread_scope_key(s.server, thread_id.clone())
+    if s.reconcile_blocks.contains(scope_key.clone()) { return }
+    if has_pending_steer(s, thread_id.clone(), scope_key.clone()) { return }
+    let live_opt = s.live.lookup(thread_id.clone())
+    let .Some(live) = live_opt else {
+        put_send_error(mut s, scope_key, "No active turn is running to steer.")
+        return
+    }
+    if live.status != .Running || live.final_status_applied { return }
+    let expected = if req.expected_turn_id.trim().len() == 0u64 { live.turn_id.clone() } else { req.expected_turn_id.clone() }
+    if expected.trim().len() == 0u64 { return }
+    let steer_req = anvil.contracts.SteerTurnRequest {
+        expected_turn_id: expected
+        input: req.input.clone()
+        client_message_id: req.client_message_id.clone()
+        model_id: req.model_id.clone()
+        flags: req.flags.clone()
+        attachment_ids: req.attachment_ids.clone()
+    }
+    dispatch_steer(mut s, frame, mut effects, thread_id, steer_req, scope_key)
+}
+
+fn handle_stop(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, turn_id_arg: str) {
+    let thread_id = match s.selected_thread {
+        .Some(id) => id.clone()
+        .None => match frame.scope.thread_id {
+            .Some(id) => id.clone()
+            .None => return
+        }
+    }
+    let scope_key = thread_scope_key(s.server, thread_id.clone())
+    let live_opt = s.live.lookup(thread_id.clone())
+    let .Some(live) = live_opt else { return }
+    if live.status != .Running || live.final_status_applied { return }
+    let actual = live.turn_id.clone()
+    let target = if turn_id_arg.trim().len() == 0u64 { actual.clone() } else { turn_id_arg.clone() }
+    if target.trim().len() == 0u64 { return }
+    if actual.len() > 0u64 && target != actual { return }
+    if s.stopping_threads.lookup(thread_id.clone()) is .Some(existing) {
+        if existing == target { return }
+    }
+    if has_pending_stop(s, thread_id.clone(), target.clone()) { return }
+    clear_stop_error(mut s, scope_key.clone())
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "interrupt_turn", target.clone())
+    let rid = key.request_id
+    s.pending_stops.insert(rid, PendingStop {
+        request_id: rid
+        thread_id: thread_id
+        turn_id: target.clone()
+        scope_key: scope_key
+    })
+    effects.push(.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .Chat
+        op: .Interrupt(anvil.contracts.InterruptTurnRequest { turn_id: .Some(target) })
+    }))
+}
+
+fn handle_approval_control(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, control: str) {
+    let parsed = approval_decision_from_control(control)
+    let .Some(pair) = parsed else { return }
+    let approval_id = pair.0.clone()
+    let decision = pair.1
+    let ap = live_by_approval(s, approval_id.clone())
+    let .Some(approval) = ap else { return }
+    let thread_id = approval.thread_id.clone()
+    let scope_key = thread_scope_key(s.server, thread_id.clone())
+    if has_pending_approval(s, approval_id.clone()) { return }
+    let .Some(live0) = s.live.remove(thread_id.clone()) else { return }
+    let live = live0.clone()
+    let is_pending = false
+    for p in live.pending_approvals { if p.approval_id == approval_id { is_pending = true } }
+    if !is_pending {
+        s.live.insert(thread_id, live)
+        return
+    }
+    let resolving = false
+    for r in live.resolving_approvals { if r == approval_id { resolving = true } }
+    if resolving {
+        s.live.insert(thread_id, live)
+        return
+    }
+    live.resolving_approvals.push(approval_id.clone())
+    s.live.insert(thread_id.clone(), live)
+    let key = new_key(mut s, scope_for(frame, .Some(thread_id.clone())), "resolve_tool_approval", approval_id.clone())
+    let rid = key.request_id
+    s.pending_approvals.insert(rid, PendingApprovalRequest {
+        request_id: rid
+        thread_id: thread_id
+        approval_id: approval_id
+        decision: decision
+        scope_key: scope_key
+    })
+    effects.push(.Dispatch(anvil.contracts.Command {
+        key: key
+        owner: .Chat
+        op: .Approve(anvil.contracts.ResolveToolApprovalRequest { decision: decision })
+    }))
+}
+
+fn handle_reconcile_retry(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>) {
+    let scope_key = selected_scope_key(s)
+    let block_opt = s.reconcile_blocks.lookup(scope_key.clone())
+    let .Some(block) = block_opt else {
+        let selected = s.selected_thread.clone()
+        if selected is .Some(thread_id) {
+            let _ = dispatch_snapshot(mut s, frame, mut effects, thread_id.clone(), .Retry)
+        }
+        return
+    }
+    if block.kind == .Threads {
+        let old_order = block.order
+        let rid = dispatch_threads_list(mut s, frame, mut effects, scope_key.clone(), "reconcile_create")
+        let next = ReconcileBlock {
+            scope_key: scope_key.clone()
+            thread_id: block.thread_id
+            kind: .Threads
+            pending_request_id: rid
+            reason: block.reason.clone()
+            message: block.message
+            order: old_order
+        }
+        s.reconcile_blocks.insert(scope_key, next)
+        return
+    }
+    let tid = match block.thread_id {
+        .Some(id) => id.clone()
+        .None => match s.selected_thread {
+            .Some(id) => id.clone()
+            .None => return
+        }
+    }
+    let rid = dispatch_snapshot(mut s, frame, mut effects, tid.clone(), .Retry)
+    let order = match s.pending_snapshots.lookup(rid) {
+        .Some(p) => p.order
+        .None => block.order
+    }
+    let next = ReconcileBlock {
+        scope_key: scope_key.clone()
+        thread_id: .Some(tid)
+        kind: .Snapshot
+        pending_request_id: rid
+        reason: block.reason.clone()
+        message: block.message
+        order: order
+    }
+    s.reconcile_blocks.insert(scope_key, next)
+}
+
+fn handle_retry_send(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>) {
+    let scope_key = selected_scope_key(s)
+    let retry_opt = s.retry_sends.lookup(scope_key)
+    let .Some(retry) = retry_opt else { return }
+    if s.reconcile_blocks.contains(scope_key.clone()) { return }
+    if retry.steer {
+        let thread_id = match retry.thread_id.clone() {
+            .Some(id) => id.clone()
+            .None => return
+        }
+        let steer_req = anvil.contracts.SteerTurnRequest {
+            expected_turn_id: ""
+            input: retry.prompt.clone()
+            client_message_id: .Some(retry.client_message_id.clone())
+            model_id: retry.request.model_id.clone()
+            flags: retry.request.flags.clone()
+            attachment_ids: retry.request.attachment_ids.clone()
+        }
+        handle_steer_intent(mut s, frame, mut effects, steer_req)
+    } else {
+        handle_submit(mut s, frame, mut effects, retry.request.clone())
+    }
+}
+
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !sync_frame(mut s, frame) { return effects }
+    match intent {
+        .Navigate(_) => {}
+        .Tick(_) => {}
+        .SelectThread(id) => {
+            if id.trim().len() == 0u64 {
+                s.selected_thread = .None
+            } else {
+                s.selected_thread = .Some(id.clone())
+                let _ = dispatch_snapshot(mut s, frame, mut effects, id, .Selection)
+            }
+        }
+        .Submit(req) => handle_submit(mut s, frame, mut effects, req.clone()),
+        .Steer(req) => handle_steer_intent(mut s, frame, mut effects, req.clone()),
+        .Stop(turn_id) => handle_stop(mut s, frame, mut effects, turn_id.clone()),
+        .Activate { owner, control, value: _value } => {
+            if owner == .Chat {
+                if control == COMPOSER_VERIFY_KEY {
+                    s.verify = !s.verify
+                } else if control == COMPOSER_STOP_KEY {
+                    handle_stop(mut s, frame, mut effects, "")
+                } else if control == RECONCILE_RETRY_KEY {
+                    handle_reconcile_retry(mut s, frame, mut effects)
+                } else if control == RETRY_SEND_CONTROL {
+                    handle_retry_send(mut s, frame, mut effects)
+                } else if control.starts_with("timeline-approval-") {
+                    handle_approval_control(mut s, frame, mut effects, control)
+                }
+            }
+        }
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// Backend reply handling
+// ---------------------------------------------------------------------------
+
+fn apply_accepted_open(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, request_id: u64, seq: u64) {
+    let pending_opt = s.pending_opens.remove(request_id)
+    let .Some(p) = pending_opt else { return }
+    let thread_id = p.thread_id.clone()
+    ensure_thread_loaded(mut s, thread_id.clone())
+    if !s.snapshots.contains(thread_id.clone()) {
+        let summary = thread_summary(thread_id.clone(), "Conversation")
+        s.snapshots.insert(thread_id.clone(), empty_snapshot(summary))
+    }
+    s.streams.insert(seq, StreamBinding {
+        seq: seq
+        thread_id: thread_id.clone()
+        kind: .Start
+        request_id: request_id
+        prompt: p.prompt.clone()
+        client_message_id: p.client_message_id.clone()
+    })
+    s.thread_stream_seq.insert(thread_id.clone(), seq)
+    let model = match p.request.model_id.clone() {
+        .Some(.Provider(id)) => id.clone()
+        _ => ""
+    }
+    let parent: Option<str> = match p.request.parent_turn_id.clone() {
+        .Turn(id) => .Some(id.clone())
+        .Root | .Omitted => .None
+    }
+    let live = LiveTurn {
+        thread_id: thread_id.clone()
+        turn_id: ""
+        client_message_id: p.client_message_id.clone()
+        user_text: p.prompt.clone()
+        parent_turn_id: parent
+        model_id: model
+        status: .Running
+        started: false
+    }
+    s.live.insert(thread_id.clone(), live)
+    clear_send_error(mut s, p.scope_key.clone())
+    let removed_retry = s.retry_sends.remove(p.scope_key.clone())
+    effects.push(.Route(anvil.contracts.Intent.Activate {
+        owner: .Composer
+        control: COMMIT_DRAFT_CONTROL
+        value: p.client_message_id.clone()
+    }))
+}
+
+fn apply_accepted_steer(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, request_id: u64, seq: u64) {
+    let pending_opt = s.pending_steers.remove(request_id)
+    let .Some(p) = pending_opt else { return }
+    let thread_id = p.thread_id.clone()
+    let old_turn = match s.live.lookup(thread_id.clone()) {
+        .Some(live) => live.turn_id.clone()
+        .None => ""
+    }
+    remove_streams_for_thread(mut s, thread_id.clone())
+    remove_pending_approval_requests_for_thread(mut s, thread_id.clone())
+    if s.live.remove(thread_id.clone()) is .Some(old_live) {
+        let cleared = old_live.clone()
+        cleared.pending_approvals = []
+        cleared.resolving_approvals = []
+        s.live.insert(thread_id.clone(), cleared)
+    }
+    s.streams.insert(seq, StreamBinding {
+        seq: seq
+        thread_id: thread_id.clone()
+        kind: .Steer
+        request_id: request_id
+        prompt: p.prompt.clone()
+        client_message_id: p.client_message_id.clone()
+    })
+    s.thread_stream_seq.insert(thread_id.clone(), seq)
+    let model = match p.request.model_id.clone() {
+        .Some(.Provider(id)) => id.clone()
+        _ => ""
+    }
+    let live = LiveTurn {
+        thread_id: thread_id.clone()
+        turn_id: ""
+        client_message_id: p.client_message_id.clone()
+        user_text: p.prompt.clone()
+        model_id: model
+        status: .Running
+        started: false
+        steered_from: if old_turn.len() > 0u64 { .Some(old_turn) } else { .None }
+    }
+    s.live.insert(thread_id.clone(), live)
+    refresh_awaiting(mut s)
+    clear_send_error(mut s, p.scope_key.clone())
+    let removed_retry = s.retry_sends.remove(p.scope_key.clone())
+    effects.push(.Route(anvil.contracts.Intent.Activate {
+        owner: .Composer
+        control: COMMIT_DRAFT_CONTROL
+        value: p.client_message_id.clone()
+    }))
+}
+
+fn ensure_item(mut items: Vec<ChatItem>, id: str, role: anvil.contracts.ItemDisplayRole, kind: anvil.contracts.TurnItemKind) -> u64 {
+    for i in 0..items.len() {
+        if items[i].id == id { return i }
+    }
+    items.push(ChatItem { id: id.clone(), role: role, kind: kind, text: "" })
+    items.len() - 1u64
+}
+
+fn append_text(mut items: Vec<ChatItem>, item_id: str, delta: str, role: anvil.contracts.ItemDisplayRole, kind: anvil.contracts.TurnItemKind) {
+    let ix = ensure_item(mut items, item_id, role, kind)
+    items[ix].text.push(delta)
+}
+
+fn handle_completion_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, scope_key: str) {
+    if !has_pending_completion_snapshot(s, thread_id.clone()) {
+        let _ = dispatch_snapshot(mut s, frame, mut effects, thread_id, .Completion)
+    }
+}
+
+fn apply_packet(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, seq: u64, event: anvil.contracts.TurnEvent) {
+    let binding_opt = s.streams.lookup(seq)
+    let .Some(binding) = binding_opt else { return }
+    let thread_id = binding.thread_id.clone()
+    let .Some(live0) = s.live.remove(thread_id.clone()) else { return }
+    let live = live0.clone()
+    match event {
+        .TurnStarted { thread_id: ev_thread, turn_id, client_message_id, resolved_model_id, route: _route } => {
+            if ev_thread == thread_id {
+                if live.turn_id.len() == 0u64 || live.turn_id == turn_id {
+                    live.turn_id = turn_id.clone()
+                    live.started = true
+                    live.client_message_id = client_message_id.clone()
+                    if resolved_model_id is .Some(model) { live.model_id = model.clone() }
+                    live.event_count += 1
+                }
+            }
+        }
+        .TurnStage { thread_id: ev_thread, turn_id, stage: _stage, detail: _detail } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                live.event_count += 1
+            }
+        }
+        .ItemStarted { thread_id: ev_thread, turn_id, item_id, role, item_kind } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                let _ = ensure_item(mut live.items, item_id.clone(), role, item_kind)
+                live.event_count += 1
+            }
+        }
+        .AgentMessageDelta { thread_id: ev_thread, turn_id, item_id, delta } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                append_text(mut live.items, item_id.clone(), delta.clone(), .Bubble, .AgentMessage)
+                live.event_count += 1
+            }
+        }
+        .AgentMessageReplace { thread_id: ev_thread, turn_id, item_id, text } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                let ix = ensure_item(mut live.items, item_id.clone(), .Bubble, .AgentMessage)
+                live.items[ix].text = text.clone()
+                live.event_count += 1
+            }
+        }
+        .ReasoningSummaryDelta { thread_id: ev_thread, turn_id, item_id, summary_index, delta } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                let ix = ensure_item(mut live.items, item_id.clone(), .Work, .ReasoningSummary)
+                live.items[ix].summary_index = .Some(summary_index)
+                live.items[ix].text.push(delta.clone())
+                live.event_count += 1
+            }
+        }
+        .ToolOutputDelta { thread_id: ev_thread, turn_id, item_id, delta } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                let ix = ensure_item(mut live.items, item_id.clone(), .Work, .ToolCall)
+                live.items[ix].text.push(delta.clone())
+                live.event_count += 1
+            }
+        }
+        .ArtifactDelta { thread_id: ev_thread, turn_id, item_id, artifact_id, mime_type, title, delta } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                let ix = ensure_item(mut live.items, item_id.clone(), .Work, .Artifact)
+                live.items[ix].artifact_id = .Some(artifact_id.clone())
+                live.items[ix].mime_type = .Some(mime_type.clone())
+                live.items[ix].title = .Some(title.clone())
+                live.items[ix].text.push(delta.clone())
+                live.event_count += 1
+            }
+        }
+        .ItemCompleted { thread_id: ev_thread, turn_id, item_id } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                for i in 0..live.items.len() {
+                    if live.items[i].id == item_id { live.items[i].completed = true }
+                }
+                live.event_count += 1
+            }
+        }
+        .SourceRegistered { thread_id: ev_thread, turn_id, source } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                let exists = false
+                for s0 in live.sources { if s0.id == source.id { exists = true } }
+                if !exists { live.sources.push(source.clone()) }
+                live.event_count += 1
+            }
+        }
+        .MemoryApplied { thread_id: ev_thread, turn_id, citations: _citations } => {
+            if ev_thread == thread_id && live.turn_id == turn_id { live.event_count += 1 }
+        }
+        .AttemptRecorded { thread_id: ev_thread, turn_id, attempt: _attempt } => {
+            if ev_thread == thread_id && live.turn_id == turn_id { live.event_count += 1 }
+        }
+        .Followups { thread_id: ev_thread, turn_id, suggestions } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                live.followups = []
+                for s0 in suggestions { live.followups.push(s0.clone()) }
+                live.event_count += 1
+            }
+        }
+        .ApprovalRequired { thread_id: ev_thread, turn_id, item_id, approval_id, server, tool_name, args_preview, reason } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                let seen = false
+                for id in live.seen_approvals { if id == approval_id { seen = true } }
+                if !seen {
+                    live.seen_approvals.push(approval_id.clone())
+                    live.pending_approvals.push(PendingApproval {
+                        thread_id: thread_id.clone()
+                        turn_id: turn_id.clone()
+                        item_id: item_id.clone()
+                        approval_id: approval_id.clone()
+                        server: server.clone()
+                        tool_name: tool_name.clone()
+                        args_preview: args_preview.clone()
+                        reason: reason.clone()
+                    })
+                }
+                live.event_count += 1
+            }
+        }
+        .ApprovalResolved { thread_id: ev_thread, turn_id, item_id: _item_id, approval_id, decision: _decision } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                let kept: Vec<PendingApproval> = []
+                for ap in live.pending_approvals {
+                    if ap.approval_id != approval_id { kept.push(ap.clone()) }
+                }
+                live.pending_approvals = kept
+                let kept_res: Vec<str> = []
+                for r in live.resolving_approvals {
+                    if r != approval_id { kept_res.push(r.clone()) }
+                }
+                live.resolving_approvals = kept_res
+                let kept_notes: Vec<ApprovalNotice> = []
+                for n in live.approval_notices {
+                    if n.approval_id != approval_id { kept_notes.push(n.clone()) }
+                }
+                live.approval_notices = kept_notes
+                remove_pending_approval_request_for_id(mut s, thread_id.clone(), approval_id.clone())
+                live.event_count += 1
+            }
+        }
+        .TurnCompleted { thread_id: ev_thread, turn_id, status, usage: _usage, error } => {
+            if ev_thread == thread_id && live.turn_id == turn_id {
+                match status {
+                    .Completed => live.status = .Completed
+                    .Interrupted => live.status = .Interrupted
+                    .Failed => live.status = .Failed
+                }
+                live.completion_received = true
+                live.final_status_applied = true
+                if error is .Some(err) { live.error = .Some(err.clone()) }
+                live.pending_approvals = []
+                live.resolving_approvals = []
+                remove_pending_approval_requests_for_thread(mut s, thread_id.clone())
+                let stopped = s.stopping_threads.remove(thread_id.clone())
+                live.event_count += 1
+            }
+        }
+        .Unknown { tag: _tag, raw: _raw } => {}
+    }
+    s.live.insert(thread_id.clone(), live)
+    refresh_awaiting(mut s)
+    if s.live.lookup(thread_id.clone()) is .Some(live_now) {
+        if live_now.completion_received && live_now.final_status_applied {
+            let scope_key = thread_scope_key(s.server, thread_id.clone())
+            handle_completion_snapshot(mut s, frame, mut effects, thread_id, scope_key)
+        }
+    }
+}
+
+fn mark_stream_failed(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, message: str) {
+    let .Some(live0) = s.live.remove(thread_id.clone()) else { return }
+    let live = live0.clone()
+    if live.final_status_applied || live.completion_received {
+        s.live.insert(thread_id.clone(), move live)
+        return
+    }
+    live.status = .Failed
+    live.final_status_applied = true
+    live.error = .Some(anvil.contracts.TurnError { code: "stream_error", message: message.clone(), retryable: true })
+    live.pending_approvals = []
+    live.resolving_approvals = []
+    s.live.insert(thread_id.clone(), move live)
+    remove_pending_approval_requests_for_thread(mut s, thread_id.clone())
+    let scope_key = thread_scope_key(s.server, thread_id.clone())
+    put_send_error(mut s, scope_key.clone(), message)
+    refresh_awaiting(mut s)
+    handle_completion_snapshot(mut s, frame, mut effects, thread_id, scope_key)
+}
+
+fn handle_closed(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, seq: u64, error: Option<anvil.contracts.Fault>) {
+    let binding_opt = s.streams.remove(seq)
+    let .Some(binding) = binding_opt else { return }
+    let thread_id = binding.thread_id.clone()
+    if s.thread_stream_seq.lookup(thread_id.clone()) is .Some(cur) {
+        if cur == seq { let removed = s.thread_stream_seq.remove(thread_id.clone()) }
+    }
+    let live_opt = s.live.lookup(thread_id.clone())
+    let .Some(live) = live_opt else { return }
+    if live.completion_received {
+        let scope_key = thread_scope_key(s.server, thread_id.clone())
+        handle_completion_snapshot(mut s, frame, mut effects, thread_id, scope_key)
+        return
+    }
+    match error {
+        .Some(fault) => {
+            if fault.kind == .Cancelled || fault.kind == .Superseded {
+                if s.live.lookup(thread_id.clone()) is .Some(still) {
+                    if still.status == .Running {
+                        mark_stream_failed(mut s, frame, mut effects, thread_id, format_fault(fault))
+                    }
+                }
+            } else {
+                mark_stream_failed(mut s, frame, mut effects, thread_id, format_fault(fault))
+            }
+        }
+        .None => {
+            let count = live.event_count
+            let message = "event stream ended before `turn/completed` after $count event(s)"
+            mark_stream_failed(mut s, frame, mut effects, thread_id, message)
+        }
+    }
+}
+
+fn apply_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, pending: PendingSnapshot, snapshot: anvil.contracts.ThreadSnapshot) {
+    let thread_id = pending.thread_id.clone()
+    if s.applied_snapshot_order.lookup(thread_id.clone()) is .Some(applied) {
+        if pending.order < applied { return }
+    }
+    s.applied_snapshot_order.insert(thread_id.clone(), pending.order)
+    update_thread_summary(mut s, snapshot.thread.clone())
+    let running_snapshot = snapshot_has_running(snapshot.clone())
+    s.snapshots.insert(thread_id.clone(), snapshot.clone())
+
+    let block_opt = s.reconcile_blocks.lookup(pending.scope_key.clone())
+    if block_opt is .Some(block) {
+        if block.kind == .Snapshot && block.pending_request_id == pending.request_id {
+            match running_snapshot {
+                .Some(_run_id) => {
+                    let next = ReconcileBlock {
+                        scope_key: pending.scope_key.clone()
+                        thread_id: .Some(thread_id.clone())
+                        kind: .Snapshot
+                        pending_request_id: 0u64
+                        reason: block.reason.clone()
+                        message: "The server turn is still running."
+                        order: pending.order
+                    }
+                    s.reconcile_blocks.insert(pending.scope_key.clone(), next)
+                    put_send_error(mut s, pending.scope_key.clone(), "The server turn is still running; refresh after it completes.")
+                }
+                .None => {
+                    let removed = s.reconcile_blocks.remove(pending.scope_key.clone())
+                }
+            }
+        } else if block.kind == .FailedRefresh && block.pending_request_id == pending.request_id {
+            let removed = s.reconcile_blocks.remove(pending.scope_key.clone())
+        }
+    }
+
+    let live_opt = s.live.lookup(thread_id.clone())
+    if live_opt is .Some(live) {
+        if live.turn_id.len() > 0u64 {
+            match find_snapshot_turn(snapshot.clone(), live.turn_id.clone()) {
+                .Some(saved_turn) => {
+                    if saved_turn.status != .Running {
+                        remove_live(mut s, thread_id.clone())
+                    }
+                }
+                .None => {
+                    // Re-selecting a thread reloads authoritative saved state and replaces a
+                    // terminal failed/interrupted live turn that was never persisted. A running
+                    // live turn is never erased by a stale selection snapshot.
+                    if pending.reason == .Selection && live.status != .Running {
+                        remove_live(mut s, thread_id.clone())
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_snapshot_failure(mut s: State, pending: PendingSnapshot, fault: anvil.contracts.Fault) {
+    let scope_key = pending.scope_key.clone()
+    let msg = format_fault(fault)
+    let full = "Could not reconcile server state: $msg"
+    let block_opt = s.reconcile_blocks.lookup(scope_key.clone())
+    if block_opt is .Some(block) {
+        if block.pending_request_id == pending.request_id {
+            let next = ReconcileBlock {
+                scope_key: scope_key.clone()
+                thread_id: block.thread_id
+                kind: .FailedRefresh
+                pending_request_id: 0u64
+                reason: block.reason.clone()
+                message: full.clone()
+                order: pending.order
+            }
+            s.reconcile_blocks.insert(scope_key.clone(), next)
+        }
+    } else if pending.reason == .Selection {
+        s.reconcile_blocks.insert(scope_key.clone(), ReconcileBlock {
+            scope_key: scope_key.clone()
+            thread_id: .Some(pending.thread_id.clone())
+            kind: .FailedRefresh
+            pending_request_id: 0u64
+            reason: "selection"
+            message: full.clone()
+            order: pending.order
+        })
+    }
+    if s.reconcile_blocks.contains(scope_key.clone()) {
+        put_send_error(mut s, scope_key, full)
+    }
+}
+
+fn handle_create_failed(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, p: PendingCreate, fault: anvil.contracts.Fault) {
+    let msg = format_fault(fault)
+    let scope_key = p.scope_key.clone()
+    put_send_error(mut s, scope_key.clone(), msg.clone())
+    s.retry_sends.insert(scope_key.clone(), RetrySend {
+        scope_key: scope_key.clone()
+        thread_id: .None
+        prompt: p.prompt.clone()
+        client_message_id: p.client_message_id.clone()
+        request: p.request.clone()
+        steer: false
+    })
+    if fault.is_definite_rejection() { return }
+    let order = s.next_snapshot_order
+    s.next_snapshot_order += 1
+    let rid = dispatch_threads_list(mut s, frame, mut effects, scope_key.clone(), "reconcile_create")
+    s.reconcile_blocks.insert(scope_key.clone(), ReconcileBlock {
+        scope_key: scope_key
+        thread_id: .None
+        kind: .Threads
+        pending_request_id: rid
+        reason: "lost_create"
+        message: msg
+        order: order
+    })
+}
+
+fn handle_open_failed(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, p: PendingOpen, fault: anvil.contracts.Fault) {
+    let msg = format_fault(fault)
+    let scope_key = p.scope_key.clone()
+    put_send_error(mut s, scope_key.clone(), msg.clone())
+    s.retry_sends.insert(scope_key.clone(), RetrySend {
+        scope_key: scope_key.clone()
+        thread_id: .Some(p.thread_id.clone())
+        prompt: p.prompt.clone()
+        client_message_id: p.client_message_id.clone()
+        request: p.request.clone()
+        steer: false
+    })
+    if fault.is_definite_rejection() { return }
+    let order = s.next_snapshot_order
+    s.next_snapshot_order += 1
+    let _ = dispatch_reconcile_snapshot(mut s, frame, mut effects, p.thread_id.clone(), scope_key, "lost_send", msg, order)
+}
+
+fn handle_steer_failed(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, p: PendingSteer, fault: anvil.contracts.Fault) {
+    let msg = format_fault(fault)
+    let scope_key = p.scope_key.clone()
+    put_send_error(mut s, scope_key.clone(), msg.clone())
+    let retry_req = anvil.contracts.StartTurnRequest {
+        input: p.prompt.clone()
+        model_id: p.request.model_id.clone()
+        flags: p.request.flags.clone()
+        attachment_ids: p.request.attachment_ids.clone()
+    }
+    s.retry_sends.insert(scope_key.clone(), RetrySend {
+        scope_key: scope_key.clone()
+        thread_id: .Some(p.thread_id.clone())
+        prompt: p.prompt.clone()
+        client_message_id: p.client_message_id.clone()
+        request: retry_req
+        steer: true
+    })
+    if fault.is_definite_rejection() { return }
+    let order = s.next_snapshot_order
+    s.next_snapshot_order += 1
+    let _ = dispatch_reconcile_snapshot(mut s, frame, mut effects, p.thread_id.clone(), scope_key, "lost_steer", msg, order)
+}
+
+fn handle_stop_reply(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, p: PendingStop, ok: bool) {
+    let scope_key = p.scope_key.clone()
+    if ok {
+        s.stopping_threads.insert(p.thread_id.clone(), p.turn_id.clone())
+    } else {
+        let removed = s.stopping_threads.remove(p.thread_id.clone())
+        let scope = scope_key.clone()
+        let tid = p.thread_id.clone()
+        if !has_pending_completion_snapshot(s, tid.clone()) {
+            let _ = dispatch_snapshot(mut s, frame, mut effects, tid, .Reconcile)
+        }
+    }
+}
+
+fn handle_stop_failed(mut s: State, p: PendingStop, fault: anvil.contracts.Fault) {
+    let msg = format_fault(fault)
+    put_stop_error(mut s, p.scope_key.clone(), msg)
+}
+
+fn handle_approval_reply(mut s: State, p: PendingApprovalRequest, ok: bool) {
+    let thread_id = p.thread_id.clone()
+    let approval_id = p.approval_id.clone()
+    let .Some(live0) = s.live.remove(thread_id.clone()) else { return }
+    let live = live0.clone()
+    let kept_res: Vec<str> = []
+    for r in live.resolving_approvals {
+        if r != approval_id { kept_res.push(r.clone()) }
+    }
+    live.resolving_approvals = kept_res
+    if ok {
+        let kept: Vec<PendingApproval> = []
+        for ap in live.pending_approvals {
+            if ap.approval_id != approval_id { kept.push(ap.clone()) }
+        }
+        live.pending_approvals = kept
+        let kept_notes: Vec<ApprovalNotice> = []
+        for n in live.approval_notices {
+            if n.approval_id != approval_id { kept_notes.push(n.clone()) }
+        }
+        live.approval_notices = kept_notes
+    } else {
+        let kept_notes: Vec<ApprovalNotice> = []
+        let replaced = false
+        for n in live.approval_notices {
+            if n.approval_id == approval_id {
+                kept_notes.push(ApprovalNotice { approval_id: approval_id.clone(), kind: .Failed, message: "The server did not apply the decision." })
+                replaced = true
+            } else { kept_notes.push(n.clone()) }
+        }
+        if !replaced {
+            kept_notes.push(ApprovalNotice { approval_id: approval_id, kind: .Failed, message: "The server did not apply the decision." })
+        }
+        live.approval_notices = kept_notes
+    }
+    s.live.insert(thread_id, live)
+    refresh_awaiting(mut s)
+}
+
+fn handle_approval_failed(mut s: State, p: PendingApprovalRequest, fault: anvil.contracts.Fault) {
+    let thread_id = p.thread_id.clone()
+    let approval_id = p.approval_id.clone()
+    let msg = format_fault(fault)
+    let expired = fault.http_status == .Some(404u16) || msg.contains("404")
+    let .Some(live0) = s.live.remove(thread_id.clone()) else { return }
+    let live = live0.clone()
+    let kept_res: Vec<str> = []
+    for r in live.resolving_approvals {
+        if r != approval_id { kept_res.push(r.clone()) }
+    }
+    live.resolving_approvals = kept_res
+    if expired {
+        let kept: Vec<PendingApproval> = []
+        for ap in live.pending_approvals {
+            if ap.approval_id != approval_id { kept.push(ap.clone()) }
+        }
+        live.pending_approvals = kept
+    }
+    let kept_notes: Vec<ApprovalNotice> = []
+    let replaced = false
+    for n in live.approval_notices {
+        if n.approval_id == approval_id {
+            kept_notes.push(ApprovalNotice {
+                approval_id: approval_id.clone()
+                kind: if expired { .Expired } else { .Failed }
+                message: msg.clone()
+            })
+            replaced = true
+        } else { kept_notes.push(n.clone()) }
+    }
+    if !replaced {
+        kept_notes.push(ApprovalNotice {
+            approval_id: approval_id
+            kind: if expired { .Expired } else { .Failed }
+            message: msg
+        })
+    }
+    live.approval_notices = kept_notes
+    s.live.insert(thread_id, live)
+    refresh_awaiting(mut s)
+}
+
+fn handle_threads_reply(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, request_id: u64, threads: Vec<anvil.contracts.ThreadSummary>) {
+    let pending_opt = s.pending_lists.remove(request_id)
+    let .Some(p) = pending_opt else { return }
+    let previous = thread_ids(s)
+    let new_ids: Vec<str> = []
+    for t in threads {
+        let known = false
+        for id in previous { if id == t.id { known = true } }
+        if !known { new_ids.push(t.id.clone()) }
+        update_thread_summary(mut s, t.clone())
+    }
+    if p.purpose == "reconcile_create" {
+        if new_ids.len() > 0u64 {
+            let created_id = new_ids[0u64].clone()
+            s.selected_thread = .Some(created_id.clone())
+            let summary_opt: Option<anvil.contracts.ThreadSummary> = .None
+            for t in s.threads { if t.id == created_id { summary_opt = .Some(t.clone()) } }
+            if summary_opt is .Some(summary) {
+                s.snapshots.insert(created_id.clone(), empty_snapshot(summary))
+            }
+            let removed = s.reconcile_blocks.remove(p.scope_key.clone())
+            let removed_err = s.send_errors.remove(p.scope_key.clone())
+            // The created thread is selected; its accepted prompt still needs an explicit open.
+            if s.retry_sends.lookup(p.scope_key.clone()) is .Some(retry) {
+                let retry_req = retry.request.clone()
+                let client_id = retry.client_message_id.clone()
+                let removed_retry = s.retry_sends.remove(p.scope_key.clone())
+                let threaded = thread_scope_key(s.server, created_id.clone())
+                s.retry_sends.insert(threaded.clone(), RetrySend {
+                    scope_key: threaded.clone()
+                    thread_id: .Some(created_id.clone())
+                    prompt: retry_req.input.clone()
+                    client_message_id: client_id.clone()
+                    request: retry_req.clone()
+                    steer: false
+                })
+                handle_submit(mut s, frame, mut effects, retry_req)
+            }
+        } else {
+            let removed = s.reconcile_blocks.remove(p.scope_key.clone())
+        }
+    }
+}
+
+fn handle_failed(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, request_id: u64, fault: anvil.contracts.Fault) {
+    if s.pending_creates.remove(request_id) is .Some(p) {
+        handle_create_failed(mut s, frame, mut effects, p, fault)
+        return
+    }
+    if s.pending_opens.remove(request_id) is .Some(p) {
+        handle_open_failed(mut s, frame, mut effects, p, fault)
+        return
+    }
+    if s.pending_steers.remove(request_id) is .Some(p) {
+        handle_steer_failed(mut s, frame, mut effects, p, fault)
+        return
+    }
+    if s.pending_stops.remove(request_id) is .Some(p) {
+        handle_stop_failed(mut s, p, fault)
+        return
+    }
+    if s.pending_approvals.remove(request_id) is .Some(p) {
+        handle_approval_failed(mut s, p, fault)
+        return
+    }
+    if s.pending_snapshots.remove(request_id) is .Some(p) {
+        apply_snapshot_failure(mut s, p, fault)
+        return
+    }
+    if s.pending_lists.remove(request_id) is .Some(p) {
+        let msg = format_fault(fault)
+        let full = "Could not reconcile server state: $msg"
+        put_send_error(mut s, p.scope_key.clone(), full.clone())
+        if s.reconcile_blocks.lookup(p.scope_key.clone()) is .Some(block) {
+            let next = ReconcileBlock {
+                scope_key: p.scope_key.clone()
+                thread_id: block.thread_id
+                kind: .FailedRefresh
+                pending_request_id: 0u64
+                reason: block.reason.clone()
+                message: full
+                order: block.order
+            }
+            s.reconcile_blocks.insert(p.scope_key.clone(), next)
+        }
+    }
+}
+
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !sync_frame(mut s, frame) { return effects }
+    if msg.owner != .Chat { return effects }
+    if msg.key.scope.generation != s.generation { return effects }
+    let request_id = msg.key.request_id
+    match msg.reply {
+        .Thread(resp) => {
+            let pending_opt = s.pending_creates.remove(request_id)
+            let .Some(p) = pending_opt else { return effects }
+            let thread = resp.thread.clone()
+            update_thread_summary(mut s, thread.clone())
+            s.selected_thread = .Some(thread.id.clone())
+            s.snapshots.insert(thread.id.clone(), empty_snapshot(thread.clone()))
+            let removed_live = s.live.remove(thread.id.clone())
+            let removed = s.retry_sends.remove(p.scope_key.clone())
+            let scope_key = thread_scope_key(s.server, thread.id.clone())
+            dispatch_open(mut s, frame, mut effects, thread.id.clone(), p.request.clone(), p.client_message_id.clone(), scope_key)
+        }
+        .Snapshot(snapshot) => {
+            let pending_opt = s.pending_snapshots.remove(request_id)
+            let .Some(p) = pending_opt else { return effects }
+            apply_snapshot(mut s, frame, mut effects, p, snapshot.clone())
+        }
+        .Threads(resp) => {
+            handle_threads_reply(mut s, frame, mut effects, request_id, resp.threads.clone())
+        }
+        .Accepted(seq) => {
+            if s.pending_opens.contains(request_id) {
+                apply_accepted_open(mut s, frame, mut effects, request_id, seq)
+            } else if s.pending_steers.contains(request_id) {
+                apply_accepted_steer(mut s, frame, mut effects, request_id, seq)
+            }
+        }
+        .Packet { seq, event } => {
+            apply_packet(mut s, frame, mut effects, seq, event.clone())
+        }
+        .Closed { seq, error } => {
+            handle_closed(mut s, frame, mut effects, seq, error.clone())
+        }
+        .Flag(ok) => {
+            if s.pending_stops.remove(request_id) is .Some(p) {
+                handle_stop_reply(mut s, frame, mut effects, p, ok)
+            } else if s.pending_approvals.remove(request_id) is .Some(p) {
+                handle_approval_reply(mut s, p, ok)
+            }
+        }
+        .Failed(fault) => {
+            handle_failed(mut s, frame, mut effects, request_id, fault.clone())
+        }
+        _ => {}
+    }
+    effects
+}

@@ -34,10 +34,10 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 03.01 | composer | pending | — |
 | 03.02 | runtime | pending | — |
 | 03.03 | runtime | pending | — |
-| 03.04 | chat | pending | — |
-| 03.05 | chat | pending | — |
-| 03.06 | chat | pending | — |
-| 03.07 | chat | pending | — |
+| 03.04 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
+| 03.05 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
+| 03.06 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
+| 03.07 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
 | 04.01 | rich | pending | — |
 | 04.02 | answers | review | 18 isolated passes across lane, integrated replay pending |
 | 04.03 | answers | review | 18 isolated passes across lane, integrated replay pending |
@@ -95,7 +95,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 4 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A7d272c2e-4f36-40b2-baba-c2af275a2a0a | runtime | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 5 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A843b329a-743d-4e3b-9982-bed64c4b1087 | shell | Awaiting build | pending review | pending | pending | results outstanding |
 | 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Repairing | source submitted | test exit 2 | pending | pointer selection and draft persistence |
-| 7 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Afea97c4a-55f2-43df-877c-b297c2ee826e | chat | Repairing | partial | Bun 5 passed, Blood check failed | pending | compiler errors |
+| 7 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Afea97c4a-55f2-43df-877c-b297c2ee826e | chat | Under review | source submitted | 32 Blood and 5 Bun passes | pending | native transport replay |
 | 8 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A94a3b34e-42b0-498c-8b54-0b51183b8ae8 | rich | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 9 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A5dc1a5cc-2886-4638-8c25-6acf90c110cc | answers | Under review | source submitted | 18 isolated passes | pending | rich, host and chat routing |
 | 10 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2c1a7feb-6aea-4fa3-8750-af6f549895f0 | history | Repairing | submitted | exit 1 | pending | diagnostics sent |
@@ -221,3 +221,10 @@ Snapshot bbaecc18339e449eb2fb23a10df3a8a2 executed and passed all 18 tests.
 Source, contracts and test hashes matched. Fixtures are inline. See the
 [answers handoff](../../apps/desktop-blood/reports/answers/README.md) for
 rich text, external navigation, export, focus, approval and chat routing.
+
+### Chat source checkpoint
+
+Snapshot 07e559d05ef8469396bffe8c47226d64 matches current source, tests and
+contracts. All 32 Blood tests passed including truncated stream reconciliation.
+The five Bun harness tests passed separately. The native client still needs
+to drive the harness over transport. See the [chat report](../../apps/desktop-blood/reports/chat/README.md).

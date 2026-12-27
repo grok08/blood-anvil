@@ -1,0 +1,293 @@
+namespace anvil.tests.chat
+
+test "03.04 first send creates thread, opens turn with verify, commits draft only on acceptance" {
+    let s = base_state()
+    let f0 = frame(.None)
+    let verify_effects = anvil.chat.update(mut s, anvil.contracts.Intent.Activate { owner: .Chat, control: "composer-verify", value: "" }, f0)
+    assert verify_effects.len() == 0u64
+    assert s.verify
+
+    let submit_effects = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("First streaming prompt")), f0)
+    let create_cmd = first_command(submit_effects)
+    assert create_cmd.owner == .Chat
+    assert create_cmd.key.operation == "create_thread"
+    match create_cmd.op {
+        .CreateThread(req) => {
+            assert req.title is .None
+            assert req.memory_mode == .Some(.Full)
+            assert req.project_id is .Null
+        }
+        _ => assert false
+    }
+    // Not accepted yet: no live turn, no commit route, thread not selected.
+    assert s.selected_thread is .None
+    assert s.live.len() == 0u64
+
+    let created = anvil.chat.thread_summary("thread-first", "New chat")
+    let open_effects = anvil.chat.receive(mut s, backend(create_cmd, .Thread(anvil.contracts.ThreadResponse { thread: created.clone() })), f0)
+    assert route_count(open_effects) == 0u64
+    let open_cmd = first_command(open_effects)
+    assert open_cmd.key.operation == "open_turn"
+    let client_id = ""
+    match open_cmd.op {
+        .Start(req) => {
+            assert req.input == "First streaming prompt"
+            match req.model_id {
+                .Some(.Provider(model)) => assert model == MODEL_ID
+                _ => assert false
+            }
+            assert req.parent_turn_id is .Omitted
+            assert req.read_only_memory is .None
+            assert req.attachment_ids is .None
+            match req.flags {
+                .Some(flags) => assert flags.selective_verify == .Some(true)
+                .None => assert false
+            }
+            match req.client_message_id {
+                .Some(id) => {
+                    assert id.starts_with("desktop-")
+                    client_id = id.clone()
+                }
+                .None => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert s.selected_thread == .Some("thread-first")
+    assert s.live.len() == 0u64
+    assert s.streams.len() == 0u64
+
+    let accept_effects = anvil.chat.receive(mut s, backend(open_cmd, .Accepted(1u64)), f0)
+    assert route_count(accept_effects) == 1u64
+    match first_route(accept_effects) {
+        .Some(anvil.contracts.Intent.Activate { owner, control, value }) => {
+            assert owner == .Composer
+            assert control == anvil.chat.COMMIT_DRAFT_CONTROL
+            assert value == client_id
+        }
+        _ => assert false
+    }
+    assert anvil.chat.is_running_thread(s, "thread-first")
+    assert s.send_errors.len() == 0u64
+}
+
+test "03.04 failed create keeps draft and shows actionable error without opening a turn" {
+    let s = base_state()
+    let f = frame(.None)
+    let effs = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Unsent after failed create")), f)
+    let cmd = first_command(effs)
+    let fail = anvil.chat.receive(mut s, backend(cmd, .Failed(anvil.contracts.Fault { kind: .InvalidRequest, message: "validation failed" })), f)
+    assert command_count(fail) == 0u64
+    assert route_count(fail) == 0u64
+    assert s.selected_thread is .None
+    assert s.live.len() == 0u64
+    assert s.streams.len() == 0u64
+    assert anvil.chat.selected_send_error(s) == .Some("validation failed")
+    assert s.retry_sends.contains("${SERVER}|new")
+}
+
+test "03.04 refused open keeps thread and draft and omits verify flags when verify is off" {
+    let summary = anvil.chat.thread_summary("thread-a", "Existing conversation")
+    let s = ready_thread_state("thread-a", "Existing conversation", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-a"))
+    let effs = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Existing prompt kept after refusal")), f)
+    assert command_count(effs) == 1u64
+    let cmd = first_command(effs)
+    match cmd.op {
+        .Start(req) => {
+            assert req.flags is .None
+            assert req.attachment_ids is .None
+        }
+        _ => assert false
+    }
+    let fail = anvil.chat.receive(mut s, backend(cmd, .Failed(anvil.contracts.Fault { kind: .Http, message: "turn refused (409)", http_status: .Some(409u16) })), f)
+    assert command_count(fail) == 0u64
+    assert route_count(fail) == 0u64
+    assert s.selected_thread == .Some("thread-a")
+    assert s.live.len() == 0u64
+    assert s.streams.len() == 0u64
+    let err = anvil.chat.selected_send_error(s)
+    assert err is .Some("turn refused (409)")
+}
+
+test "03.04 duplicate submit during gated open stays blocked and later events keep original prompt" {
+    let summary = anvil.chat.thread_summary("thread-open", "Existing")
+    let s = ready_thread_state("thread-open", "Existing", anvil.chat.empty_snapshot(summary))
+    let f = frame(.Some("thread-open"))
+    let effs = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Original prompt sent to server")), f)
+    let cmd = first_command(effs)
+    assert cmd.key.operation == "open_turn"
+    let dup = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Duplicate during open")), f)
+    assert command_count(dup) == 0u64
+
+    let accepted = anvil.chat.receive(mut s, backend(cmd, .Accepted(1u64)), f)
+    assert route_count(accepted) == 1u64
+    let live = match s.live.lookup("thread-open") { .Some(l) => l.clone(), .None => { assert false; return } }
+    assert live.user_text == "Original prompt sent to server"
+    // Additional draft typing is owned by composer; chat only commits the accepted revision.
+    match s.retry_sends.lookup("${SERVER}|thread:thread-open") {
+        .Some(_) => assert false
+        .None => {}
+    }
+}
+
+test "03.04 live answer renders before final chunk and saved snapshot replaces it once" {
+    let summary = anvil.chat.thread_summary("thread-stream", "Streaming visibility")
+    let s = ready_thread_state("thread-stream", "Streaming visibility", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-stream"))
+    accept_open(mut s, "thread-stream", "Show the streaming answer", "turn-stream")
+    let first_chunk = "The answer begins streaming before the final chunk arrives."
+    let final_answer = "The answer begins streaming before the final chunk arrives. FINAL_TAIL"
+    let cmd = command_for_seq(s, "thread-stream", 1u64, "open_turn")
+    let delta_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-stream", "turn-stream", "itm-stream", .AgentMessage) }), f)
+    assert delta_eff.len() == 0u64
+    let delta_eff2 = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-stream", "turn-stream", "itm-stream", first_chunk) }), f)
+    assert delta_eff2.len() == 0u64
+    assert s.streams.len() == 1u64
+    let live = match s.live.lookup("thread-stream") { .Some(l) => l.clone(), .None => { assert false; return } }
+    assert anvil.chat.live_agent_text(live) == first_chunk
+    assert live.status == .Running
+    assert !live.final_status_applied
+
+    let completion_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-stream", "turn-stream", .Completed) }), f)
+    let snap_cmd = first_command(completion_eff)
+    assert snap_cmd.op is .Snapshot
+    let delta_eff3 = anvil.chat.receive(mut s, backend(cmd, .Closed { seq: 1u64, error: .None }), f)
+    assert delta_eff3.len() == 0u64
+    // Delayed snapshot: completed live turn remains visible once until the snapshot arrives.
+    let live_done = match s.live.lookup("thread-stream") { .Some(l) => l.clone(), .None => { assert false; return } }
+    assert live_done.status == .Completed
+    assert live_done.final_status_applied
+
+    let saved = anvil.chat.completed_snapshot(summary, "turn-stream", "Show the streaming answer", final_answer)
+    let snap_eff = anvil.chat.receive(mut s, backend(snap_cmd, .Snapshot(saved)), f)
+    assert snap_eff.len() == 0u64
+    assert s.live.len() == 0u64
+    assert s.streams.len() == 0u64
+    assert anvil.chat.snapshot_turn_status(s, "thread-stream", "turn-stream") == .Some(.Completed)
+    let snap = match s.snapshots.lookup("thread-stream") { .Some(x) => x.clone(), .None => { assert false; return } }
+    let turn = match anvil.chat.find_snapshot_turn(snap, "turn-stream") { .Some(t) => t.clone(), .None => { assert false; return } }
+    let count = 0u64
+    let text = ""
+    for item in turn.items {
+        if item.kind == .AgentMessage { count += 1u64; text.push(item.content.text) }
+    }
+    assert count == 1u64
+    assert text == final_answer
+}
+
+test "03.04 stream replacement discards provisional text and corrected answer reconciles once" {
+    let summary = anvil.chat.thread_summary("thread-correction", "Correction review")
+    let s = ready_thread_state("thread-correction", "Correction review", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-correction"))
+    accept_open(mut s, "thread-correction", "Replace the draft answer", "turn-correction")
+    let cmd = command_for_seq(s, "thread-correction", 1u64, "open_turn")
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-correction", "turn-correction", "itm-correction", .AgentMessage) }), f)
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-correction", "turn-correction", "itm-correction", "Provisional draft should disappear completely") }), f)
+    let live = match s.live.lookup("thread-correction") { .Some(l) => l.clone(), .None => { assert false; return } }
+    assert anvil.chat.live_agent_text(live) == "Provisional draft should disappear completely"
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: replace_event("thread-correction", "turn-correction", "itm-correction", "Corrected answer") }), f)
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-correction", "turn-correction", "itm-correction", " after correction") }), f)
+    let corrected_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-correction", "turn-correction", .Completed) }), f)
+    let snap_cmd = first_command(corrected_eff)
+    let live2 = match s.live.lookup("thread-correction") { .Some(l) => l.clone(), .None => { assert false; return } }
+    let text = anvil.chat.live_agent_text(live2)
+    assert text == "Corrected answer after correction"
+    assert !text.contains("Provisional")
+    let saved = anvil.chat.completed_snapshot(summary, "turn-correction", "Replace the draft answer", "Corrected answer after correction")
+    let _ = anvil.chat.receive(mut s, backend(snap_cmd, .Snapshot(saved)), f)
+    assert s.live.len() == 0u64
+    assert anvil.chat.snapshot_turn_status(s, "thread-correction", "turn-correction") == .Some(.Completed)
+}
+
+test "03.04 background delivery updates hidden thread without changing selection" {
+    let alpha = anvil.chat.thread_summary("thread-a", "Alpha background")
+    let beta = anvil.chat.thread_summary("thread-b", "Beta selected")
+    let s = base_state()
+    s.threads = [alpha.clone(), beta.clone()]
+    s.selected_thread = .Some("thread-a")
+    s.snapshots.insert("thread-a", anvil.chat.empty_snapshot(alpha.clone()))
+    s.snapshots.insert("thread-b", anvil.chat.empty_snapshot(beta.clone()))
+    let fa = frame(.Some("thread-a"))
+    accept_open(mut s, "thread-a", "Alpha background question", "turn-alpha")
+    let old_cmd = command_for_seq(s, "thread-a", 1u64, "open_turn")
+
+    // Navigate to beta while alpha's reader stays live.
+    let select_eff = anvil.chat.update(mut s, anvil.contracts.Intent.SelectThread("thread-b"), frame(.Some("thread-b")))
+    let beta_cmd = first_command(select_eff)
+    assert beta_cmd.key.operation == "snapshot"
+    let beta_snap = anvil.chat.empty_snapshot(beta.clone())
+    let _ = anvil.chat.receive(mut s, backend(beta_cmd, .Snapshot(beta_snap)), frame(.Some("thread-b")))
+    assert s.selected_thread == .Some("thread-b")
+
+    let answer = "Alpha background answer arrives while beta stays selected."
+    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-a", "turn-alpha", "itm-alpha", .AgentMessage) }), fa)
+    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-a", "turn-alpha", "itm-alpha", answer) }), fa)
+    let live_alpha = match s.live.lookup("thread-a") { .Some(l) => l.clone(), .None => { assert false; return } }
+    assert anvil.chat.live_agent_text(live_alpha) == answer
+    assert s.selected_thread == .Some("thread-b")
+    assert anvil.chat.is_running_thread(s, "thread-a")
+    assert !anvil.chat.is_running_thread(s, "thread-b")
+
+    let comp_eff = anvil.chat.receive(mut s, backend(old_cmd, .Packet { seq: 1u64, event: completed_event("thread-a", "turn-alpha", .Completed) }), fa)
+    let snap_cmd = first_command(comp_eff)
+    let saved = anvil.chat.completed_snapshot(alpha.clone(), "turn-alpha", "Alpha background question", answer)
+    let _ = anvil.chat.receive(mut s, backend(snap_cmd, .Snapshot(saved)), fa)
+    assert s.live.len() == 0u64
+    assert s.selected_thread == .Some("thread-b")
+    let snap_b = match s.snapshots.lookup("thread-b") { .Some(x) => x.clone(), .None => { assert false; return } }
+    assert snap_b.thread.id == "thread-b"
+    assert snap_b.turns.len() == 0u64
+    assert anvil.chat.snapshot_turn_status(s, "thread-a", "turn-alpha") == .Some(.Completed)
+}
+
+test "03.04 delayed snapshot refresh failure keeps terminal live turn and allows retry reload" {
+    let summary = anvil.chat.thread_summary("thread-delay", "Delayed snapshot review")
+    let s = ready_thread_state("thread-delay", "Delayed snapshot review", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-delay"))
+    accept_open(mut s, "thread-delay", "Delay the snapshot refresh", "turn-delay")
+    let cmd = command_for_seq(s, "thread-delay", 1u64, "open_turn")
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-delay", "turn-delay", "itm-delay", .AgentMessage) }), f)
+    let answer = "The streamed answer is visible before its snapshot arrives."
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-delay", "turn-delay", "itm-delay", answer) }), f)
+    let comp_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-delay", "turn-delay", .Completed) }), f)
+    let snap_cmd = first_command(comp_eff)
+    let _ = anvil.chat.receive(mut s, backend(cmd, .Closed { seq: 1u64, error: .None }), f)
+    assert anvil.chat.is_running_thread(s, "thread-delay") == false
+    let live = match s.live.lookup("thread-delay") { .Some(l) => l.clone(), .None => { assert false; return } }
+    assert live.status == .Completed
+    assert live.final_status_applied
+    assert live.completion_received
+    assert s.pending_snapshots.len() == 1u64
+    // Gated snapshot leaves saved snapshot empty while live answer remains visible.
+    let snap_now = match s.snapshots.lookup("thread-delay") { .Some(x) => x.clone(), .None => { assert false; return } }
+    assert snap_now.turns.len() == 0u64
+    let saved = anvil.chat.completed_snapshot(summary, "turn-delay", "Delay the snapshot refresh", answer)
+    let _ = anvil.chat.receive(mut s, backend(snap_cmd, .Snapshot(saved)), f)
+    assert s.live.len() == 0u64
+    assert anvil.chat.snapshot_turn_status(s, "thread-delay", "turn-delay") == .Some(.Completed)
+    assert s.pending_snapshots.len() == 0u64
+}
+
+test "03.04 stale snapshot reply cannot erase later reconciled state" {
+    let summary = anvil.chat.thread_summary("thread-stale", "Stale snapshot")
+    let s = ready_thread_state("thread-stale", "Stale snapshot", anvil.chat.empty_snapshot(summary.clone()))
+    let f = frame(.Some("thread-stale"))
+    accept_open(mut s, "thread-stale", "Fresh prompt", "turn-fresh")
+    // Selection snapshot dispatched before completion arrives later.
+    let sel_eff = anvil.chat.update(mut s, anvil.contracts.Intent.SelectThread("thread-stale"), f)
+    let stale_cmd = first_command(sel_eff)
+    let cmd = command_for_seq(s, "thread-stale", 1u64, "open_turn")
+    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-stale", "turn-fresh", "itm-fresh", "Fresh answer") }), f)
+    let comp_eff = anvil.chat.receive(mut s, backend(cmd, .Packet { seq: 1u64, event: completed_event("thread-stale", "turn-fresh", .Completed) }), f)
+    let fresh_cmd = first_command(comp_eff)
+    let fresh = anvil.chat.completed_snapshot(summary.clone(), "turn-fresh", "Fresh prompt", "Fresh answer")
+    let _ = anvil.chat.receive(mut s, backend(fresh_cmd, .Snapshot(fresh)), f)
+    assert s.live.len() == 0u64
+    assert anvil.chat.snapshot_turn_status(s, "thread-stale", "turn-fresh") == .Some(.Completed)
+    // Earlier selection snapshot arrives out of order and is rejected.
+    let stale = anvil.chat.empty_snapshot(summary)
+    let _ = anvil.chat.receive(mut s, backend(stale_cmd, .Snapshot(stale)), f)
+    assert anvil.chat.snapshot_turn_status(s, "thread-stale", "turn-fresh") == .Some(.Completed)
+    assert s.live.len() == 0u64
+}
