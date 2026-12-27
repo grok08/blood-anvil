@@ -69,8 +69,8 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 10.02 | compare | pending | — |
 | 10.03 | preferences | pending | — |
 | 10.04 | preferences | pending | — |
-| 11.01 | quality | pending | — |
-| 11.02 | quality | pending | — |
+| 11.01 | quality | review | 19 harness tests across lane, live evidence pending |
+| 11.02 | quality | review | 19 harness tests across lane, live evidence pending |
 | 11.03 | release | pending | — |
 | 11.04 | release | pending | — |
 | 11.05 | release | pending | — |
@@ -105,7 +105,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Under review | source submitted | 40 isolated passes, check passed | pending | integrated replay |
 | 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Awaiting build | pending review | pending | pending | results outstanding |
 | 16 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A904ea0f4-333e-4cec-8232-1d7385463968 | compare | Awaiting build | source submitted | pending | pending | compiler queue |
-| 17 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2d0c281d-1fc1-48d0-abdc-137770365048 | quality | Repairing | submitted | exit 1 | pending | diagnostics sent |
+| 17 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2d0c281d-1fc1-48d0-abdc-137770365048 | quality | Under review | harness submitted | 19 isolated passes | pending | live measurements |
 | 18 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A85747a57-6b47-4e1e-a5df-e6a17d8a4e5c | release | Repairing | partial | check exit 1 | pending | diagnostics requested |
 
 ## Integration checkpoint 2 in progress
@@ -228,3 +228,10 @@ Snapshot 07e559d05ef8469396bffe8c47226d64 matches current source, tests and
 contracts. All 32 Blood tests passed including truncated stream reconciliation.
 The five Bun harness tests passed separately. The native client still needs
 to drive the harness over transport. See the [chat report](../../apps/desktop-blood/reports/chat/README.md).
+
+### Quality harness checkpoint
+
+Snapshot d343d4ba940b4fa18fa6d897ea28049a executed all 19 tests successfully.
+Source, tests, fixtures and contract content hashes matched. Standalone check
+queued. Integrated scenes, benchmark measurements, UI Automation, visual
+baselines and screen-reader evidence remain outstanding.

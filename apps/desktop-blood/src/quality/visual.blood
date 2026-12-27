@@ -1,0 +1,119 @@
+namespace anvil.quality
+
+// Visual regression primitives. The PowerShell harness decodes PNG files into
+// RGBA and applies the same policy as compare_rgba; Blood tests cover the math.
+
+pub struct ImageError {
+    pub message: str
+}
+
+pub struct DiffPolicy {
+    pub channel_tolerance: u64 = 0
+    pub max_changed_ratio: f64 = 0.0
+}
+
+pub struct VisualDiff {
+    pub width: u64
+    pub height: u64
+    pub total_pixels: u64
+    pub changed_pixels: u64
+    pub max_channel_delta: u64
+    pub mean_abs_delta: f64
+    pub changed_ratio: f64
+    pub has_bounds: bool
+    pub min_x: u64
+    pub min_y: u64
+    pub max_x: u64
+    pub max_y: u64
+    pub passed: bool
+}
+
+priv fn abs_channel_delta(first: u8, second: u8) -> u8 {
+    if first >= second {
+        first - second
+    } else {
+        second - first
+    }
+}
+
+/// Compare two RGBA8 buffers of identical dimensions. A pixel is "changed" when any channel
+/// differs by more than channel_tolerance; the image passes when changed_ratio <= max ratio.
+pub fn compare_rgba(width: u64, height: u64, baseline: [u8], current: [u8], policy: DiffPolicy) -> VisualDiff fails { ImageError } {
+    if width == 0 || height == 0 {
+        fail ImageError { message: "image dimensions must be positive" }
+    }
+    let total = width * height
+    let expected = total * 4
+    if baseline.len() != expected || current.len() != expected {
+        fail ImageError { message: "RGBA length mismatch: expected $expected bytes for ${width}x${height}" }
+    }
+    let changed: u64 = 0
+    let max_delta: u64 = 0
+    let sum_abs: u64 = 0
+    let min_x: u64 = width
+    let min_y: u64 = height
+    let max_x: u64 = 0
+    let max_y: u64 = 0
+    let has_bounds = false
+    for pixel in 0..total {
+        let offset = pixel * 4
+        let pixel_changed = false
+        let pixel_delta: u64 = 0
+        for channel in 0..4 {
+            let delta = abs_channel_delta(baseline[offset + channel], current[offset + channel]).to_u64()
+            sum_abs += delta
+            if delta > pixel_delta {
+                pixel_delta = delta
+            }
+            if delta > policy.channel_tolerance {
+                pixel_changed = true
+            }
+        }
+        if pixel_delta > max_delta {
+            max_delta = pixel_delta
+        }
+        if pixel_changed {
+            changed += 1
+            let x = pixel % width
+            let y = pixel / width
+            if x < min_x { min_x = x }
+            if y < min_y { min_y = y }
+            if x > max_x { max_x = x }
+            if y > max_y { max_y = y }
+            has_bounds = true
+        }
+    }
+    let ratio = changed.to_f64() / total.to_f64()
+    let mean = sum_abs.to_f64() / expected.to_f64()
+    VisualDiff {
+        width: width
+        height: height
+        total_pixels: total
+        changed_pixels: changed
+        max_channel_delta: max_delta
+        mean_abs_delta: mean
+        changed_ratio: ratio
+        has_bounds: has_bounds
+        min_x: min_x
+        min_y: min_y
+        max_x: max_x
+        max_y: max_y
+        passed: ratio <= policy.max_changed_ratio
+    }
+}
+
+/// Deterministic digest of raw RGBA bytes for capture manifests.
+pub fn rgba_digest(bytes: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037
+    for i in 0..bytes.len() {
+        hash ^= bytes[i].to_u64()
+        hash = hash.wrapping_mul(1099511628211)
+    }
+    hash
+}
+
+/// Compact one-line manifest entry for one capture comparison.
+pub fn visual_diff_summary(case_id: str, diff: VisualDiff) -> str {
+    let status = if diff.passed { "pass" } else { "fail" }
+    "$case_id status=$status changed=${diff.changed_pixels}/${diff.total_pixels} ratio=${diff.changed_ratio} max_delta=${diff.max_channel_delta} bbox=${diff.min_x},${diff.min_y},${diff.max_x},${diff.max_y}"
+}

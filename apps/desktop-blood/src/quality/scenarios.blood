@@ -1,0 +1,464 @@
+namespace anvil.quality
+
+// Fixture-driven quality scenario matrices: keyboard-only certification,
+// live UI Automation expectations, manual screen-reader checklist, visual
+// regression capture matrix and benchmark matrix.
+
+pub struct KeyboardScenario {
+    pub id: str
+    pub sequence: str
+    pub expected: str
+    pub evidence: str
+}
+
+pub struct UiaExpectation {
+    pub id: str
+    pub scene: str
+    pub name_fragment: str
+    pub invokable: bool
+    pub focusable: bool
+    pub notes: str
+}
+
+pub struct ManualCheck {
+    pub id: str
+    pub expectation: str
+    pub evidence_required: str
+    pub notes: str
+}
+
+pub struct VisualCase {
+    pub id: str
+    pub scene: str
+    pub theme: str
+    pub scale: u64
+    pub width: u64
+    pub height: u64
+    pub flags: str
+}
+
+pub struct VisualMatrix {
+    pub baseline_id: str
+    pub version: u64
+    pub cases: Vec<VisualCase>
+}
+
+pub struct BenchmarkCase {
+    pub id: str
+    pub kind: str
+    pub scene: str
+    pub theme: str
+    pub scale: u64
+    pub width: u64
+    pub height: u64
+    pub repetitions: u64
+}
+
+pub struct BenchmarkMatrix {
+    pub fixture_revision: str
+    pub warmup: u64
+    pub min_repetitions: u64
+    pub cases: Vec<BenchmarkCase>
+}
+
+priv fn parse_u64_field(raw: str, label: str) -> u64 fails { FixtureError } {
+    std.num.parse_u64(raw.trim()) catch {
+        _ => fail FixtureError { message: "invalid integer for $label: $raw" }
+    }
+}
+
+priv fn pipe_fields(line: str, expected: u64, label: str) -> Vec<str> fails { FixtureError } {
+    let fields = Vec.new<str>()
+    for part in line.split("|") {
+        fields.push(part.trim().clone())
+    }
+    if fields.len() != expected {
+        fail FixtureError { message: "$label expects $expected pipe fields, got ${fields.len()}" }
+    }
+    fields
+}
+
+/// Parse `# key=value` metadata lines into a map and return the remaining case lines.
+priv fn split_metadata(text: str) -> (Map<str, str>, Vec<str>) fails { FixtureError } {
+    let meta = Map.new<str, str>()
+    let lines = Vec.new<str>()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() {
+        } else if line.starts_with("#") {
+            let body = line[1..].trim()
+            let end = body.find("=") ?? body.len()
+            if end < body.len() {
+                let key = body[..end].trim().clone()
+                let value = body[end + 1..].trim().clone()
+                meta.insert(key, value)
+            }
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    (meta, lines)
+}
+
+priv fn meta_required(meta: Map<str, str>, key: str) -> str fails { FixtureError } {
+    match meta.lookup(key) {
+        .Some(value) => value.clone()
+        .None => fail FixtureError { message: "missing scenario metadata: $key" }
+    }
+}
+
+pub fn parse_keyboard_scenarios(text: str) -> Vec<KeyboardScenario> fails { FixtureError } {
+    let items = Vec.new<KeyboardScenario>()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && !line.starts_with("#") {
+            let f = pipe_fields(line, 4, "keyboard scenario")?
+            items.push(KeyboardScenario { id: f[0].clone(), sequence: f[1].clone(), expected: f[2].clone(), evidence: f[3].clone() })
+        }
+    }
+    items
+}
+
+pub fn required_keyboard_ids() -> Vec<str> {
+    let ids = Vec.new<str>()
+    ids.push("keyboard_send")
+    ids.push("keyboard_steer")
+    ids.push("keyboard_approval")
+    ids.push("keyboard_source_drawer")
+    ids.push("keyboard_export")
+    ids.push("keyboard_quick_switcher")
+    ids.push("keyboard_memory_mode_menu")
+    ids.push("keyboard_disabled_controls")
+    ids.push("keyboard_modal_focus")
+    ids.push("keyboard_virtualized_long_chat")
+    ids.push("keyboard_reduced_motion")
+    ids.push("keyboard_error_announcement")
+    ids
+}
+
+pub fn validate_keyboard_scenarios(items: Vec<KeyboardScenario>) -> Vec<str> {
+    let issues = Vec.new<str>()
+    let seen = Set.new<str>()
+    for item in items {
+        if item.id.trim().is_empty() || item.sequence.trim().is_empty() || item.expected.trim().is_empty() || item.evidence.trim().is_empty() {
+            issues.push("keyboard scenario has an empty field: ${item.id}")
+        }
+        if seen.contains(item.id) {
+            issues.push("duplicate keyboard scenario id: ${item.id}")
+        } else {
+            seen.insert(item.id.clone())
+        }
+    }
+    for required in required_keyboard_ids() {
+        if !seen.contains(required) {
+            issues.push("missing keyboard scenario: $required")
+        }
+    }
+    issues
+}
+
+pub fn parse_uia_expectations(text: str) -> Vec<UiaExpectation> fails { FixtureError } {
+    let items = Vec.new<UiaExpectation>()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && !line.starts_with("#") {
+            let f = pipe_fields(line, 6, "UIA expectation")?
+            if f[3] != "true" && f[3] != "false" {
+                fail FixtureError { message: "UIA invokable must be true or false: ${f[3]}" }
+            }
+            if f[4] != "true" && f[4] != "false" {
+                fail FixtureError { message: "UIA focusable must be true or false: ${f[4]}" }
+            }
+            items.push(UiaExpectation {
+                id: f[0].clone()
+                scene: f[1].clone()
+                name_fragment: f[2].clone()
+                invokable: f[3] == "true"
+                focusable: f[4] == "true"
+                notes: f[5].clone()
+            })
+        }
+    }
+    items
+}
+
+pub fn required_uia_ids() -> Vec<str> {
+    let ids = Vec.new<str>()
+    ids.push("approve_button")
+    ids.push("deny_button")
+    ids.push("export_html")
+    ids.push("close_sources")
+    ids.push("source_open")
+    ids.push("composer_input")
+    ids.push("stop_generating")
+    ids.push("long_chat_tail")
+    ids.push("long_chat_tail_copy")
+    ids.push("long_chat_composer")
+    ids
+}
+
+pub fn validate_uia_expectations(items: Vec<UiaExpectation>) -> Vec<str> {
+    let issues = Vec.new<str>()
+    let seen = Set.new<str>()
+    let scenes = Set.new<str>()
+    for item in items {
+        if item.id.trim().is_empty() || item.name_fragment.trim().is_empty() || item.scene.trim().is_empty() {
+            issues.push("UIA expectation has an empty field: ${item.id}")
+        }
+        if item.scene != "accessibility" && item.scene != "long-chat" {
+            issues.push("UIA expectation uses unknown scene: ${item.scene}")
+        }
+        if seen.contains(item.id) {
+            issues.push("duplicate UIA expectation id: ${item.id}")
+        } else {
+            seen.insert(item.id.clone())
+        }
+        scenes.insert(item.scene.clone())
+    }
+    for required in required_uia_ids() {
+        if !seen.contains(required) {
+            issues.push("missing UIA expectation: $required")
+        }
+    }
+    if !scenes.contains("accessibility") || !scenes.contains("long-chat") {
+        issues.push("UIA expectations must cover both accessibility and long-chat scenes")
+    }
+    issues
+}
+
+pub fn parse_manual_checklist(text: str) -> Vec<ManualCheck> fails { FixtureError } {
+    let items = Vec.new<ManualCheck>()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && !line.starts_with("#") {
+            let f = pipe_fields(line, 4, "manual checklist item")?
+            items.push(ManualCheck { id: f[0].clone(), expectation: f[1].clone(), evidence_required: f[2].clone(), notes: f[3].clone() })
+        }
+    }
+    items
+}
+
+pub fn required_manual_ids() -> Vec<str> {
+    let ids = Vec.new<str>()
+    ids.push("scene_review_accessibility")
+    ids.push("keyboard_send")
+    ids.push("keyboard_steer")
+    ids.push("approval_announcement")
+    ids.push("source_drawer")
+    ids.push("export_dialog")
+    ids.push("focus_restores")
+    ids.push("reduced_motion")
+    ids.push("long_chat_virtualization")
+    ids.push("live_error_status")
+    ids.push("theme_focus_contrast")
+    ids.push("compact_layout")
+    ids
+}
+
+pub fn validate_manual_checklist(items: Vec<ManualCheck>) -> Vec<str> {
+    let issues = Vec.new<str>()
+    let seen = Set.new<str>()
+    for item in items {
+        if item.id.trim().is_empty() || item.expectation.trim().is_empty() || item.evidence_required.trim().is_empty() {
+            issues.push("manual checklist item has an empty field: ${item.id}")
+        }
+        if seen.contains(item.id) {
+            issues.push("duplicate manual checklist id: ${item.id}")
+        } else {
+            seen.insert(item.id.clone())
+        }
+    }
+    for required in required_manual_ids() {
+        if !seen.contains(required) {
+            issues.push("missing manual checklist item: $required")
+        }
+    }
+    issues
+}
+
+pub fn parse_visual_matrix(text: str) -> VisualMatrix fails { FixtureError } {
+    let (meta, lines) = split_metadata(text)?
+    let cases = Vec.new<VisualCase>()
+    for line in lines {
+        let f = pipe_fields(line, 7, "visual case")?
+        cases.push(VisualCase {
+            id: f[0].clone()
+            scene: f[1].clone()
+            theme: f[2].clone()
+            scale: parse_u64_field(f[3], "visual scale")?
+            width: parse_u64_field(f[4], "visual width")?
+            height: parse_u64_field(f[5], "visual height")?
+            flags: f[6].clone()
+        })
+    }
+    VisualMatrix {
+        baseline_id: meta_required(meta, "baseline_id")?
+        version: parse_u64_field(meta_required(meta, "version")?, "visual version")?
+        cases: cases
+    }
+}
+
+pub fn validate_visual_matrix(m: VisualMatrix) -> Vec<str> {
+    let issues = Vec.new<str>()
+    if m.baseline_id.trim().is_empty() {
+        issues.push("visual matrix baseline_id must not be empty")
+    }
+    if m.version != 1 {
+        issues.push("visual matrix version must be 1")
+    }
+    let seen = Set.new<str>()
+    let scenes = Set.new<str>()
+    let themes = Set.new<str>()
+    let scales = Set.new<u64>()
+    let has_narrow = false
+    let has_wide = false
+    for case in m.cases {
+        if case.id.trim().is_empty() || case.scene.trim().is_empty() {
+            issues.push("visual case has an empty id or scene")
+        }
+        if seen.contains(case.id) {
+            issues.push("duplicate visual case id: ${case.id}")
+        } else {
+            seen.insert(case.id.clone())
+        }
+        if case.theme != "light" && case.theme != "dark" {
+            issues.push("visual case has unknown theme: ${case.id}")
+        }
+        if case.scale != 100 && case.scale != 120 {
+            issues.push("visual case must use 100 or 120 scale: ${case.id}")
+        }
+        if case.width == 0 || case.height == 0 {
+            issues.push("visual case dimensions must be positive: ${case.id}")
+        }
+        if !case.flags.contains("settle") {
+            issues.push("visual case must capture after settle: ${case.id}")
+        }
+        scenes.insert(case.scene.clone())
+        themes.insert(case.theme.clone())
+        scales.insert(case.scale)
+        if case.width <= 480 {
+            has_narrow = true
+        }
+        if case.width >= 1024 {
+            has_wide = true
+        }
+    }
+    for scene in ["long-chat", "accessibility", "rendering"] {
+        if !scenes.contains(scene) {
+            issues.push("visual matrix is missing scene: $scene")
+        }
+    }
+    if !themes.contains("light") || !themes.contains("dark") {
+        issues.push("visual matrix must cover light and dark themes")
+    }
+    if !scales.contains(100) || !scales.contains(120) {
+        issues.push("visual matrix must cover default and enlarged text scale")
+    }
+    if !has_narrow || !has_wide {
+        issues.push("visual matrix must cover wide and narrow layouts")
+    }
+    issues
+}
+
+pub fn parse_benchmark_matrix(text: str) -> BenchmarkMatrix fails { FixtureError } {
+    let (meta, lines) = split_metadata(text)?
+    let cases = Vec.new<BenchmarkCase>()
+    for line in lines {
+        let f = pipe_fields(line, 8, "benchmark case")?
+        cases.push(BenchmarkCase {
+            id: f[0].clone()
+            kind: f[1].clone()
+            scene: f[2].clone()
+            theme: f[3].clone()
+            scale: parse_u64_field(f[4], "benchmark scale")?
+            width: parse_u64_field(f[5], "benchmark width")?
+            height: parse_u64_field(f[6], "benchmark height")?
+            repetitions: parse_u64_field(f[7], "benchmark repetitions")?
+        })
+    }
+    BenchmarkMatrix {
+        fixture_revision: meta_required(meta, "fixture_revision")?
+        warmup: parse_u64_field(meta_required(meta, "warmup")?, "benchmark warmup")?
+        min_repetitions: parse_u64_field(meta_required(meta, "min_repetitions")?, "benchmark min_repetitions")?
+        cases: cases
+    }
+}
+
+pub fn required_benchmark_kinds() -> Vec<str> {
+    let kinds = Vec.new<str>()
+    kinds.push("startup")
+    kinds.push("memory")
+    kinds.push("cpu")
+    kinds.push("render")
+    kinds.push("scroll")
+    kinds.push("input")
+    kinds
+}
+
+pub fn validate_benchmark_matrix(m: BenchmarkMatrix) -> Vec<str> {
+    let issues = Vec.new<str>()
+    if m.fixture_revision.trim().is_empty() {
+        issues.push("benchmark fixture_revision must not be empty")
+    }
+    if m.warmup < 1 {
+        issues.push("benchmark warmup must be at least 1")
+    }
+    if m.min_repetitions < 5 {
+        issues.push("benchmark min_repetitions must be at least 5")
+    }
+    let seen = Set.new<str>()
+    let scenes = Set.new<str>()
+    let kinds = Set.new<str>()
+    let themes = Set.new<str>()
+    let has_wide = false
+    let has_compact = false
+    for case in m.cases {
+        if case.id.trim().is_empty() || case.scene.trim().is_empty() || case.kind.trim().is_empty() {
+            issues.push("benchmark case has an empty id, kind or scene")
+        }
+        if seen.contains(case.id) {
+            issues.push("duplicate benchmark case id: ${case.id}")
+        } else {
+            seen.insert(case.id.clone())
+        }
+        if case.kind != "startup" && case.kind != "memory" && case.kind != "cpu" && case.kind != "render" && case.kind != "scroll" && case.kind != "input" {
+            issues.push("benchmark case has unknown kind: ${case.id}")
+        }
+        if case.theme != "light" && case.theme != "dark" {
+            issues.push("benchmark case has unknown theme: ${case.id}")
+        }
+        if case.scale != 100 && case.scale != 120 {
+            issues.push("benchmark case must use 100 or 120 scale: ${case.id}")
+        }
+        if case.width == 0 || case.height == 0 {
+            issues.push("benchmark case dimensions must be positive: ${case.id}")
+        }
+        if case.repetitions < 5 || case.repetitions < m.min_repetitions {
+            issues.push("benchmark case needs at least 5 repetitions: ${case.id}")
+        }
+        scenes.insert(case.scene.clone())
+        kinds.insert(case.kind.clone())
+        themes.insert(case.theme.clone())
+        if case.width >= 1024 {
+            has_wide = true
+        }
+        if case.width <= 720 {
+            has_compact = true
+        }
+    }
+    for kind in required_benchmark_kinds() {
+        if !kinds.contains(kind) {
+            issues.push("benchmark matrix is missing kind: $kind")
+        }
+    }
+    if !scenes.contains("long-chat") || !scenes.contains("accessibility") {
+        issues.push("benchmark matrix must cover long-chat and accessibility scenes")
+    }
+    if !themes.contains("light") || !themes.contains("dark") {
+        issues.push("benchmark matrix must cover light and dark themes")
+    }
+    if !has_wide || !has_compact {
+        issues.push("benchmark matrix must cover wide and compact widths")
+    }
+    issues
+}

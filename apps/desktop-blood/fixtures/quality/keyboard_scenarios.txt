@@ -1,0 +1,14 @@
+# Keyboard-only accessibility certification scenarios (task 11.02).
+# Pipe-delimited: id | key sequence | expected outcome | evidence target.
+keyboard_send | Tab to Message composer, type prompt, press Enter | composer emits exactly one submit intent and stays offline | headless keyboard test + UIA smoke
+keyboard_steer | Tab to Message composer while streaming, type steer, press Enter | composer emits one steer intent with expected turn id | headless keyboard test + UIA smoke
+keyboard_approval | Tab to Approve, press Enter, observe pending state, Tab while pending | approval decision sent once, pending buttons disabled and skipped, focus stays on a named control | headless approval test + UIA probe
+keyboard_source_drawer | Tab to citation link, press Enter, Tab/Shift+Tab drawer controls, press Escape | drawer opens/closes and focus returns to citation or toggle | headless source drawer test + UIA probe
+keyboard_export | Tab to Export .html, press Enter, choose overwrite and confirm/cancel | save dialog path keyboard operable and focus restored | headless export test + UIA probe
+keyboard_quick_switcher | Press primary Ctrl+K from composer, type query, arrows, Escape | modal traps Tab/Shift+Tab, Escape restores focus to composer | headless shortcut test + UIA probe
+keyboard_memory_mode_menu | Tab to Memory mode trigger, press Enter, arrows, Escape | menu focuses selected option and returns focus to trigger | headless menu test + UIA probe
+keyboard_disabled_controls | Tab repeatedly across empty composer and disabled actions | disabled and hidden controls never receive keyboard focus | headless focus traversal + UIA probe
+keyboard_modal_focus | Open and close modal, Tab and Shift+Tab through all stops | focus stays trapped inside modal while open and restores on close | headless modal test + UIA probe
+keyboard_virtualized_long_chat | Tab through mounted long-chat tail actions and jump to turn 100 | virtual feed exposes set size/position and mounted controls are named and visible | headless long-chat test + UIA probe
+keyboard_reduced_motion | Enable reduced motion, toggle theme, open modal, close modal | no decorative animation frames and focus remains visible | headless reduced-motion test
+keyboard_error_announcement | Trigger unavailable action and observe visible status | error is exposed as visible text and accessible status, not color alone | headless state test + screen reader check

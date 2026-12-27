@@ -1,0 +1,23 @@
+# Benchmark matrix (task 11.01). Metadata lines use "# key=value".
+# Case lines are pipe-delimited:
+# case_id | kind | scene | theme | scale% | width | height | repetitions.
+# fixture_revision=quality-2026-12-27-r1
+# warmup=1
+# min_repetitions=5
+startup_empty_light | startup | empty | light | 100 | 1024 | 720 | 5
+startup_long_chat_light | startup | long-chat | light | 100 | 1024 | 720 | 5
+startup_long_chat_dark | startup | long-chat | dark | 100 | 1024 | 720 | 5
+startup_accessibility_light | startup | accessibility | light | 100 | 1024 | 720 | 5
+startup_long_chat_compact | startup | long-chat | light | 100 | 720 | 640 | 5
+memory_long_chat_light | memory | long-chat | light | 100 | 1024 | 720 | 5
+memory_accessibility_light | memory | accessibility | light | 100 | 1024 | 720 | 5
+cpu_idle_long_chat | cpu | long-chat | light | 100 | 1024 | 720 | 5
+cpu_idle_accessibility | cpu | accessibility | light | 100 | 1024 | 720 | 5
+render_long_chat_light | render | long-chat | light | 100 | 1024 | 720 | 5
+render_long_chat_dark | render | long-chat | dark | 100 | 1024 | 720 | 5
+render_accessibility_light | render | accessibility | light | 100 | 1024 | 720 | 5
+scroll_long_chat_light | scroll | long-chat | light | 100 | 1024 | 720 | 5
+scroll_long_chat_dark | scroll | long-chat | dark | 100 | 1024 | 720 | 5
+scroll_accessibility_light | scroll | accessibility | light | 100 | 1024 | 720 | 5
+input_long_chat_light | input | long-chat | light | 100 | 1024 | 720 | 5
+input_accessibility_light | input | accessibility | light | 100 | 1024 | 720 | 5

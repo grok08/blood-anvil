@@ -1,0 +1,384 @@
+namespace anvil.quality
+
+// Deterministic mixed 1,000-turn conversation fixture for task 11.01.
+// The line-oriented format is parsed without JSON or host services so both the
+// integrated app scene and isolated quality tests can share the same source.
+
+pub struct FixtureError {
+    pub message: str
+}
+
+pub struct Variant {
+    pub prompt: str
+    pub answer: str
+    pub sources: u64
+    pub memory_citations: u64
+    pub artifact_mime: str
+    pub artifact_title: str
+    pub artifact: str
+}
+
+pub struct LongChatFixture {
+    pub version: u64
+    pub revision: str
+    pub declared_variant_count: u64
+    pub thread_id: str
+    pub title: str
+    pub turn_count: u64
+    pub model_id: str
+    pub variants: Vec<Variant>
+    pub tail_turn_id: str
+    pub tail_item_id: str
+    pub tail_prompt: str
+    pub tail_initial: str
+    pub burst_count: u64
+    pub burst_chunk: str
+}
+
+/// One generated saved turn with all strings expanded for its ordinal.
+pub struct QualityTurn {
+    pub ordinal: u64
+    pub id: str
+    pub parent_id: Option<str>
+    pub variant_index: u64
+    pub prompt: str
+    pub answer: str
+    pub sources: u64
+    pub memory_citations: u64
+    pub artifact_mime: Option<str>
+    pub artifact_title: Option<str>
+    pub artifact: Option<str>
+}
+
+priv fn decode_text(value: str) -> str {
+    value.replace("\\n", "\n")
+}
+
+priv fn expand_text(template: str, ordinal: u64) -> str {
+    template.replace("{n}", "$ordinal")
+}
+
+priv fn lookup_field(fields: Map<str, str>, key: str) -> Option<str> {
+    match fields.lookup(key) {
+        .Some(value) => .Some(value.clone())
+        .None => .None
+    }
+}
+
+priv fn require_field(fields: Map<str, str>, key: str) -> str fails { FixtureError } {
+    match lookup_field(fields, key) {
+        .Some(value) => value
+        .None => fail FixtureError { message: "missing fixture field: $key" }
+    }
+}
+
+priv fn require_number(fields: Map<str, str>, key: str) -> u64 fails { FixtureError } {
+    let raw = require_field(fields, key)?
+    std.num.parse_u64(raw.trim()) catch {
+        _ => fail FixtureError { message: "fixture field is not an unsigned integer: $key" }
+    }
+}
+
+/// Parse the checked-in long-chat fixture text. Unknown extra keys are ignored for forward
+/// compatibility; required keys and cross-field invariants fail with FixtureError.
+pub fn parse_fixture(text: str) -> LongChatFixture fails { FixtureError } {
+    let fields = Map.new<str, str>()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if !line.is_empty() && !line.starts_with("#") {
+            let end = line.find("=") ?? line.len()
+            if end < line.len() {
+                let key = line[..end].trim().clone()
+                let value = line[end + 1..].trim().clone()
+                fields.insert(key, value)
+            }
+        }
+    }
+    let version = require_number(fields, "version")?
+    if version != 2 {
+        fail FixtureError { message: "unsupported fixture version: $version" }
+    }
+    let declared_variant_count = require_number(fields, "variant_count")?
+    if declared_variant_count == 0 {
+        fail FixtureError { message: "fixture variant_count must be positive" }
+    }
+    let turn_count = require_number(fields, "turn_count")?
+    if turn_count == 0 {
+        fail FixtureError { message: "fixture turn_count must be positive" }
+    }
+    let burst_count = require_number(fields, "burst_count")?
+    if burst_count == 0 {
+        fail FixtureError { message: "fixture burst_count must be positive" }
+    }
+    let variants = Vec.with_capacity<Variant>(declared_variant_count)
+    for index in 0..declared_variant_count {
+        let prefix = "variant.$index."
+        let variant = Variant {
+            prompt: decode_text(require_field(fields, "${prefix}prompt")?)
+            answer: decode_text(require_field(fields, "${prefix}answer")?)
+            sources: require_number(fields, "${prefix}sources")?
+            memory_citations: require_number(fields, "${prefix}memory_citations")?
+            artifact_mime: decode_text(require_field(fields, "${prefix}artifact_mime")?)
+            artifact_title: decode_text(require_field(fields, "${prefix}artifact_title")?)
+            artifact: decode_text(require_field(fields, "${prefix}artifact")?)
+        }
+        variants.push(variant)
+    }
+    let fixture = LongChatFixture {
+        version: version
+        revision: require_field(fields, "revision")?
+        declared_variant_count: declared_variant_count
+        thread_id: require_field(fields, "thread_id")?
+        title: require_field(fields, "title")?
+        turn_count: turn_count
+        model_id: require_field(fields, "model_id")?
+        variants: variants
+        tail_turn_id: require_field(fields, "tail_turn_id")?
+        tail_item_id: require_field(fields, "tail_item_id")?
+        tail_prompt: require_field(fields, "tail_prompt")?
+        tail_initial: require_field(fields, "tail_initial")?
+        burst_count: burst_count
+        burst_chunk: require_field(fields, "burst_chunk")?
+    }
+    let issues = validate_fixture(fixture)
+    if !issues.is_empty() {
+        fail FixtureError { message: issues[0].clone() }
+    }
+    fixture
+}
+
+/// Return every invariant violation in a parsed fixture; an empty vector means valid.
+pub fn validate_fixture(f: LongChatFixture) -> Vec<str> {
+    let issues = Vec.new<str>()
+    if f.version != 2 {
+        issues.push("version must be 2")
+    }
+    if f.revision.trim().is_empty() {
+        issues.push("revision must not be empty")
+    }
+    if f.thread_id.trim().is_empty() {
+        issues.push("thread_id must not be empty")
+    }
+    if f.title.trim().is_empty() {
+        issues.push("title must not be empty")
+    }
+    if f.model_id.trim().is_empty() {
+        issues.push("model_id must not be empty")
+    }
+    if f.turn_count == 0 {
+        issues.push("turn_count must be positive")
+    }
+    if f.burst_count == 0 {
+        issues.push("burst_count must be positive")
+    }
+    if f.variants.len() == 0 {
+        issues.push("variants must not be empty")
+    }
+    if f.declared_variant_count != f.variants.len() {
+        issues.push("variant_count must equal parsed variant count")
+    }
+    if f.tail_turn_id.trim().is_empty() || f.tail_item_id.trim().is_empty() {
+        issues.push("tail turn and item ids must not be empty")
+    }
+    if f.tail_prompt.trim().is_empty() || f.tail_initial.trim().is_empty() {
+        issues.push("tail prompt and initial text must not be empty")
+    }
+    if f.burst_chunk.trim().is_empty() || !f.burst_chunk.contains("{n}") {
+        issues.push("burst_chunk must contain its {n} ordinal template")
+    }
+    if f.tail_turn_id == f.tail_item_id {
+        issues.push("tail turn id and item id must be distinct")
+    }
+    for index in 0..f.variants.len() {
+        let v = f.variants[index]
+        if v.prompt.trim().is_empty() {
+            issues.push("variant $index prompt must not be empty")
+        }
+        if v.answer.trim().is_empty() {
+            issues.push("variant $index answer must not be empty")
+        }
+        if v.prompt.contains("{n}") == false {
+            issues.push("variant $index prompt must contain {n}")
+        }
+        let has_artifact = !v.artifact_mime.trim().is_empty()
+        if has_artifact && v.artifact.trim().is_empty() {
+            issues.push("variant $index artifact body is required when artifact_mime is set")
+        }
+        if !has_artifact && !v.artifact.trim().is_empty() {
+            issues.push("variant $index artifact body requires artifact_mime")
+        }
+        if !has_artifact && !v.artifact_title.trim().is_empty() {
+            issues.push("variant $index artifact_title requires artifact_mime")
+        }
+    }
+    issues
+}
+
+/// Generate one deterministic turn by 1-based ordinal, interpolating {n} everywhere.
+pub fn turn_at(f: LongChatFixture, ordinal: u64) -> QualityTurn fails { FixtureError } {
+    if ordinal == 0 || ordinal > f.turn_count {
+        fail FixtureError { message: "turn ordinal out of range: $ordinal" }
+    }
+    if f.variants.len() == 0 {
+        fail FixtureError { message: "fixture has no variants" }
+    }
+    let variant_index = (ordinal - 1) % f.variants.len()
+    let variant = f.variants[variant_index]
+    let id = "turn-${f.thread_id}-$ordinal"
+    let parent: Option<str> = if ordinal > 1 {
+        .Some("turn-${f.thread_id}-${ordinal - 1}")
+    } else {
+        .None
+    }
+    let artifact_mime: Option<str> = if variant.artifact_mime.trim().is_empty() {
+        .None
+    } else {
+        .Some(variant.artifact_mime.clone())
+    }
+    let artifact_title: Option<str> = if variant.artifact_title.trim().is_empty() {
+        .None
+    } else {
+        .Some(expand_text(variant.artifact_title, ordinal))
+    }
+    let artifact: Option<str> = if variant.artifact.trim().is_empty() {
+        .None
+    } else {
+        .Some(expand_text(variant.artifact, ordinal))
+    }
+    QualityTurn {
+        ordinal: ordinal
+        id: id
+        parent_id: parent
+        variant_index: variant_index
+        prompt: expand_text(variant.prompt, ordinal)
+        answer: expand_text(variant.answer, ordinal)
+        sources: variant.sources
+        memory_citations: variant.memory_citations
+        artifact_mime: artifact_mime
+        artifact_title: artifact_title
+        artifact: artifact
+    }
+}
+
+/// Count generated turns per variant index (all declared variants must be represented).
+pub fn variant_coverage(f: LongChatFixture) -> Vec<u64> {
+    let counts = Vec.filled<u64>(f.variants.len(), 0)
+    if f.variants.len() > 0 {
+        for ordinal in 1..=f.turn_count {
+            let index = (ordinal - 1) % f.variants.len()
+            counts[index] += 1
+        }
+    }
+    counts
+}
+
+/// Count turns carrying an artifact, a source, or a memory citation.
+pub struct FixtureMix {
+    pub total: u64
+    pub with_sources: u64
+    pub with_memory_citations: u64
+    pub with_artifacts: u64
+    pub total_sources: u64
+    pub total_memory_citations: u64
+    pub rich_answer_turns: u64
+}
+
+pub fn fixture_mix(f: LongChatFixture) -> FixtureMix {
+    let mix = FixtureMix {
+        total: f.turn_count
+        with_sources: 0
+        with_memory_citations: 0
+        with_artifacts: 0
+        total_sources: 0
+        total_memory_citations: 0
+        rich_answer_turns: 0
+    }
+    if f.variants.len() == 0 {
+        return mix
+    }
+    for ordinal in 1..=f.turn_count {
+        let v = f.variants[(ordinal - 1) % f.variants.len()]
+        if v.sources > 0 {
+            mix.with_sources += 1
+        }
+        if v.memory_citations > 0 {
+            mix.with_memory_citations += 1
+        }
+        if !v.artifact_mime.trim().is_empty() {
+            mix.with_artifacts += 1
+        }
+        if v.answer.contains("```") || v.answer.contains("| ---") || v.answer.contains("`") || v.answer.contains("$") || v.answer.contains("](") {
+            mix.rich_answer_turns += 1
+        }
+        mix.total_sources += v.sources
+        mix.total_memory_citations += v.memory_citations
+    }
+    mix
+}
+
+/// Exact streaming burst deltas; each begins with a leading space so concatenation is lossless.
+pub fn burst_deltas(f: LongChatFixture) -> Vec<str> {
+    let deltas = Vec.with_capacity<str>(f.burst_count)
+    for ordinal in 1..=f.burst_count {
+        let chunk = expand_text(f.burst_chunk, ordinal)
+        deltas.push(" $chunk")
+    }
+    deltas
+}
+
+/// Expected complete tail answer after every burst delta is applied in order.
+pub fn expected_tail_after_burst(f: LongChatFixture) -> str {
+    let out = f.tail_initial.clone()
+    for delta in burst_deltas(f) {
+        out.push(delta)
+    }
+    out
+}
+
+/// Deterministic digest over the canonical generated turn content and tail specification.
+pub fn fixture_digest(f: LongChatFixture) -> u64 {
+    let canonical = ""
+    canonical.push("v${f.version}|rev=${f.revision}|thread=${f.thread_id}|turns=${f.turn_count}|model=${f.model_id}|")
+    for v in f.variants {
+        canonical.push("variant|${v.prompt}|${v.answer}|${v.sources}|${v.memory_citations}|${v.artifact_mime}|${v.artifact_title}|${v.artifact}|")
+    }
+    canonical.push("tail|${f.tail_turn_id}|${f.tail_item_id}|${f.tail_prompt}|${f.tail_initial}|${f.burst_count}|${f.burst_chunk}")
+    fnv1a64(canonical)
+}
+
+/// Digest of every expanded turn, catching interpolation or ordering drift.
+pub fn content_digest(f: LongChatFixture) -> u64 fails { FixtureError } {
+    let canonical = ""
+    for ordinal in 1..=f.turn_count {
+        let turn = turn_at(f, ordinal)?
+        canonical.push("${turn.ordinal}|${turn.id}|${turn.prompt}|${turn.answer}|${turn.sources}|${turn.memory_citations}|")
+        if turn.artifact_mime is .Some(mime) {
+            canonical.push("$mime|")
+        }
+        if turn.artifact is .Some(body) {
+            canonical.push("$body|")
+        }
+    }
+    fnv1a64(canonical)
+}
+
+/// Deterministic SSE fixture text used to seed the streaming tail through a reader.
+pub fn tail_events_sse(f: LongChatFixture, delta: str) -> str {
+    let thread = json_quote(f.thread_id)
+    let turn = json_quote(f.tail_turn_id)
+    let item = json_quote(f.tail_item_id)
+    let quoted_delta = json_quote(delta)
+    let out = "data: {\"type\":\"turn/started\",\"threadId\":$thread,\"turnId\":$turn,\"clientMessageId\":\"msg-quality-live\",\"route\":{\"taskType\":\"quick_fact\",\"effort\":\"instant\",\"answerShape\":\"concise_direct\",\"needsWebSearch\":false,\"searchQueries\":[],\"needsCodeSandbox\":false,\"memoryDepth\":\"none\",\"candidateSkillNames\":[],\"shouldClarify\":false}}\n\n"
+    out.push("data: {\"type\":\"item/started\",\"threadId\":$thread,\"turnId\":$turn,\"itemId\":$item,\"role\":\"bubble\",\"itemKind\":\"agentMessage\"}\n\n")
+    out.push("data: {\"type\":\"item/agentMessage/delta\",\"threadId\":$thread,\"turnId\":$turn,\"itemId\":$item,\"delta\":$quoted_delta}\n\n")
+    out.push("data: {\"type\":\"turn/completed\",\"threadId\":$thread,\"turnId\":$turn,\"status\":\"completed\"}\n\n")
+    out
+}
+
+/// Canonical manifest line for reports: revision, counts, digest and mix.
+pub fn fixture_manifest(f: LongChatFixture) -> str fails { FixtureError } {
+    let mix = fixture_mix(f)
+    let digest = fixture_digest(f)
+    let content = content_digest(f)?
+    "fixture_revision=${f.revision} turns=${f.turn_count} variants=${f.variants.len()} sources=${mix.with_sources} memory_citations=${mix.with_memory_citations} artifacts=${mix.with_artifacts} rich_turns=${mix.rich_answer_turns} digest=${hex_u64(digest)} content_digest=${hex_u64(content)}"
+}

@@ -1,0 +1,14 @@
+# Manual live screen-reader checklist (task 11.02). Never auto-mark passed.
+# Pipe-delimited: id | narration expectation | evidence required | notes.
+scene_review_accessibility | Narrator announces "Accessibility review" and the saved answer citation | operator note + recording reference | accessibility scene
+keyboard_send | Narrator announces Message composer and Send button state | operator note | keyboard-only send
+keyboard_steer | Narrator announces steering input while a turn is running | operator note | keyboard-only steer
+approval_announcement | Narrator announces Approval required and each decision button | operator note | approval card
+source_drawer | Narrator announces source drawer, source open button and close button | operator note | citation drawer
+export_dialog | Narrator announces export control and overwrite confirmation | operator note | artifact HTML export
+focus_restores | Narrator reports focus returning to trigger after Escape | operator note | modal and drawer
+reduced_motion | Narrator and visual check confirm content usable with reduced motion | operator note | Windows animation setting off
+long_chat_virtualization | Narrator reports feed position 1000 and turn 100 after jump | operator note | long-chat scene
+live_error_status | Narrator announces unavailable/error status without color-only cues | operator note | error path
+theme_focus_contrast | Focus ring and status are distinguishable in light and dark | operator note + screenshot reference | both themes
+compact_layout | All primary controls remain reachable at compact width and enlarged text | operator note | compact 720x640 and 480x720

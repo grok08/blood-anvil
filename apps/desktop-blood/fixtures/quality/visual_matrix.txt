@@ -1,0 +1,33 @@
+# Visual regression capture matrix (task 11.02).
+# Metadata lines use "# key=value". Case lines are pipe-delimited:
+# case_id | scene | theme | scale% | width | height | flags.
+# baseline_id=quality-visual-v1
+# version=1
+long_chat_light_wide_100 | long-chat | light | 100 | 1024 | 720 | settle
+long_chat_light_wide_120 | long-chat | light | 120 | 1024 | 720 | settle
+long_chat_dark_wide_100 | long-chat | dark | 100 | 1024 | 720 | settle
+long_chat_dark_wide_120 | long-chat | dark | 120 | 1024 | 720 | settle
+long_chat_light_compact_100 | long-chat | light | 100 | 720 | 640 | settle
+long_chat_light_compact_120 | long-chat | light | 120 | 720 | 640 | settle
+long_chat_dark_compact_100 | long-chat | dark | 100 | 720 | 640 | settle
+long_chat_dark_compact_120 | long-chat | dark | 120 | 720 | 640 | settle
+long_chat_light_narrow_100 | long-chat | light | 100 | 480 | 720 | settle
+long_chat_light_narrow_120 | long-chat | light | 120 | 480 | 720 | settle
+long_chat_dark_narrow_100 | long-chat | dark | 100 | 480 | 720 | settle
+long_chat_dark_narrow_120 | long-chat | dark | 120 | 480 | 720 | settle
+accessibility_light_wide_100 | accessibility | light | 100 | 1024 | 720 | settle
+accessibility_light_wide_120 | accessibility | light | 120 | 1024 | 720 | settle
+accessibility_dark_wide_100 | accessibility | dark | 100 | 1024 | 720 | settle
+accessibility_dark_wide_120 | accessibility | dark | 120 | 1024 | 720 | settle
+accessibility_light_compact_100 | accessibility | light | 100 | 720 | 640 | settle
+accessibility_light_compact_120 | accessibility | light | 120 | 720 | 640 | settle
+accessibility_dark_compact_100 | accessibility | dark | 100 | 720 | 640 | settle
+accessibility_dark_compact_120 | accessibility | dark | 120 | 720 | 640 | settle
+accessibility_light_narrow_100 | accessibility | light | 100 | 480 | 720 | settle
+accessibility_light_narrow_120 | accessibility | light | 120 | 480 | 720 | settle
+accessibility_dark_narrow_100 | accessibility | dark | 100 | 480 | 720 | settle
+accessibility_dark_narrow_120 | accessibility | dark | 120 | 480 | 720 | settle
+rendering_light_wide_100 | rendering | light | 100 | 1024 | 720 | settle
+rendering_dark_wide_100 | rendering | dark | 100 | 1024 | 720 | settle
+rendering_light_compact_100 | rendering | light | 100 | 720 | 640 | settle
+rendering_dark_compact_100 | rendering | dark | 100 | 720 | 640 | settle

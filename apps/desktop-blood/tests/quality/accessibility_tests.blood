@@ -1,0 +1,271 @@
+namespace anvil.tests.quality
+
+priv fn bad_color(text: str) -> bool {
+    try {
+        let _ = anvil.quality.parse_hex_color(text)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+priv fn good_node(key: str) -> anvil.quality.AuditNode {
+    anvil.quality.AuditNode {
+        key: key.clone()
+        role: "button"
+        label: "Continue"
+        accessible_name: "Continue"
+        rect: anvil.quality.Rect { x: 10.0, y: 10.0, w: 100.0, h: 30.0 }
+        visible_rect: anvil.quality.Rect { x: 10.0, y: 10.0, w: 100.0, h: 30.0 }
+        focusable: true
+    }
+}
+
+test "accessibility color parser and WCAG contrast ratios are exact" {
+    let black = anvil.quality.parse_hex_color("#000000")?
+    let white = anvil.quality.parse_hex_color("#ffffff")?
+    assert black.r == 0 && black.g == 0 && black.b == 0
+    assert white.r == 255 && white.g == 255 && white.b == 255
+    assert anvil.quality.parse_hex_color("#2c67C5")?.b == 197
+    assert anvil.quality.contrast_ratio(black, white) > 20.99
+    assert anvil.quality.contrast_ratio(black, white) < 21.01
+    assert anvil.quality.contrast_ratio(white, black) == anvil.quality.contrast_ratio(black, white)
+    assert anvil.quality.contrast_ratio(black, black) == 1.0
+    let grey = anvil.quality.parse_hex_color("#777777")?
+    assert anvil.quality.contrast_ratio(grey, white) < 4.5
+    assert anvil.quality.contrast_ratio(grey, white) > 4.4
+
+    assert bad_color("fff")
+    assert bad_color("#ffff")
+    assert bad_color("#gggggg")
+    assert bad_color("")
+    assert bad_color("#1234567")
+}
+
+test "both Anvil theme token sets meet contrast minimums" {
+    let light = anvil.quality.light_tokens()
+    let dark = anvil.quality.dark_tokens()
+    assert !light.dark && dark.dark
+    assert light.dark == false
+    assert light.background == "#ffffff"
+    assert light.foreground == "#171717"
+    assert light.muted_foreground == "#666666"
+    assert light.ring == "#2c67c5"
+    assert dark.background == "#000000"
+    assert dark.foreground == "#ededed"
+    assert dark.muted_foreground == "#a1a1a1"
+    assert dark.ring == "#3a83f7"
+    assert dark.brand == "#52a1ff"
+    assert anvil.quality.theme_tokens(false).card == light.card
+    assert anvil.quality.theme_tokens(true).card == dark.card
+
+    for is_dark in [false, true] {
+        let findings = anvil.quality.audit_theme_contrast(is_dark)
+        assert findings.len() == anvil.quality.contrast_pairs(is_dark).len()
+        assert findings.len() >= 24
+        for finding in findings {
+            assert finding.passed
+            assert finding.ratio >= finding.minimum
+        }
+        assert anvil.quality.theme_contrast_passes(is_dark)
+    }
+    // Sanity: a deliberately too-light token pair fails the same ratio math.
+    let poor = anvil.quality.contrast_ratio(
+        anvil.quality.parse_hex_color("#eeeeee")?,
+        anvil.quality.parse_hex_color("#ffffff")?
+    )
+    assert poor < 1.2
+}
+
+test "semantic node audit passes valid trees and reports each defect class" {
+    let first = good_node("continue")
+    let second = anvil.quality.AuditNode {
+        key: "cancel"
+        role: "button"
+        label: "Cancel"
+        accessible_name: "Cancel"
+        rect: anvil.quality.Rect { x: 120.0, y: 10.0, w: 100.0, h: 30.0 }
+        visible_rect: anvil.quality.Rect { x: 120.0, y: 10.0, w: 100.0, h: 30.0 }
+        focusable: true
+        focused: true
+        focus_visible: true
+        text_color: .Some("#171717")
+        background: .Some("#ffffff")
+    }
+    let valid = [first, second]
+    let clean = anvil.quality.audit_nodes(valid, 1024.0, 720.0)
+    assert clean.node_count == 2
+    assert clean.focusable_count == 2
+    assert clean.issues.len() == 0
+    assert clean.focused_key is .Some("cancel")
+
+    let missing_name = anvil.quality.AuditNode {
+        key: "icon"
+        role: "button"
+        label: "Save"
+        accessible_name: "  "
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+        focusable: true
+    }
+    let name_report = anvil.quality.audit_nodes([missing_name], 1024.0, 720.0)
+    assert anvil.quality.issue_count(name_report, .MissingAccessibleName) == 1
+
+    let missing_label = anvil.quality.AuditNode {
+        key: "unlabeled"
+        role: "button"
+        accessible_name: "Mystery"
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+    }
+    assert anvil.quality.issue_count(anvil.quality.audit_nodes([missing_label], 1024.0, 720.0), .MissingVisibleLabel) == 1
+
+    let disabled = anvil.quality.AuditNode {
+        key: "disabled"
+        role: "button"
+        label: "Disabled"
+        accessible_name: "Disabled"
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+        focusable: true
+        disabled: true
+    }
+    assert anvil.quality.issue_count(anvil.quality.audit_nodes([disabled], 1024.0, 720.0), .FocusableDisabled) == 1
+
+    let hidden = anvil.quality.AuditNode {
+        key: "hidden"
+        role: "button"
+        label: "Hidden"
+        accessible_name: "Hidden"
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 0.0, h: 20.0 }
+        focusable: true
+        hidden: true
+        focused: true
+        focus_visible: true
+    }
+    let hidden_report = anvil.quality.audit_nodes([hidden], 1024.0, 720.0)
+    assert anvil.quality.issue_count(hidden_report, .FocusableHidden) >= 1
+    assert anvil.quality.issue_count(hidden_report, .FocusClipped) == 1
+
+    let invisible_focus = anvil.quality.AuditNode {
+        key: "focus"
+        role: "link"
+        label: "Source"
+        accessible_name: "Source"
+        rect: anvil.quality.Rect { x: 10.0, y: 10.0, w: 80.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 10.0, y: 10.0, w: 80.0, h: 20.0 }
+        focusable: true
+        focused: true
+        focus_visible: false
+    }
+    assert anvil.quality.issue_count(anvil.quality.audit_nodes([invisible_focus], 1024.0, 720.0), .FocusNotVisible) == 1
+
+    let offscreen_focus = anvil.quality.AuditNode {
+        key: "offscreen"
+        role: "button"
+        label: "Offscreen"
+        accessible_name: "Offscreen"
+        rect: anvil.quality.Rect { x: 1200.0, y: 10.0, w: 80.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 1200.0, y: 10.0, w: 80.0, h: 20.0 }
+        focusable: true
+        focused: true
+        focus_visible: true
+    }
+    let offscreen_report = anvil.quality.audit_nodes([offscreen_focus], 1024.0, 720.0)
+    assert anvil.quality.issue_count(offscreen_report, .FocusedOutOfViewport) == 1
+
+    let duplicate = [good_node("same"), good_node("same")]
+    let duplicate_report = anvil.quality.audit_nodes(duplicate, 1024.0, 720.0)
+    assert anvil.quality.issue_count(duplicate_report, .DuplicateKey) == 1
+
+    let empty_key = anvil.quality.AuditNode {
+        role: "button"
+        label: "Continue"
+        accessible_name: "Continue"
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+    }
+    let empty_report = anvil.quality.audit_nodes([empty_key], 1024.0, 720.0)
+    assert anvil.quality.issue_count(empty_report, .EmptyKey) == 1
+    assert anvil.quality.issue_count(empty_report, .MissingRole) == 0
+
+    let empty_role = anvil.quality.AuditNode {
+        key: "roleless"
+        label: "Note"
+        accessible_name: "Note"
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 40.0, h: 20.0 }
+    }
+    let role_report = anvil.quality.audit_nodes([empty_role], 1024.0, 720.0)
+    assert anvil.quality.issue_count(role_report, .MissingRole) == 1
+
+    let low_contrast = anvil.quality.AuditNode {
+        key: "faint"
+        role: "text"
+        label: "faint text"
+        accessible_name: ""
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 80.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 80.0, h: 20.0 }
+        text_color: .Some("#f0f0f0")
+        background: .Some("#ffffff")
+    }
+    assert anvil.quality.issue_count(anvil.quality.audit_nodes([low_contrast], 1024.0, 720.0), .LowTextContrast) == 1
+
+    let bad_hex = anvil.quality.AuditNode {
+        key: "badhex"
+        role: "text"
+        label: "bad"
+        accessible_name: ""
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 80.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 80.0, h: 20.0 }
+        text_color: .Some("not-a-color")
+        background: .Some("#ffffff")
+    }
+    assert anvil.quality.issue_count(anvil.quality.audit_nodes([bad_hex], 1024.0, 720.0), .InvalidNodeColor) == 1
+}
+
+test "visual focus order sorts by visual position and skips unavailable controls" {
+    let a = anvil.quality.AuditNode {
+        key: "top-right"
+        role: "button"
+        label: "Top"
+        accessible_name: "Top"
+        rect: anvil.quality.Rect { x: 200.0, y: 10.0, w: 80.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 200.0, y: 10.0, w: 80.0, h: 20.0 }
+        focusable: true
+    }
+    let b = anvil.quality.AuditNode {
+        key: "bottom"
+        role: "button"
+        label: "Bottom"
+        accessible_name: "Bottom"
+        rect: anvil.quality.Rect { x: 10.0, y: 100.0, w: 80.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 10.0, y: 100.0, w: 80.0, h: 20.0 }
+        focusable: true
+    }
+    let c = anvil.quality.AuditNode {
+        key: "top-left"
+        role: "button"
+        label: "Top left"
+        accessible_name: "Top left"
+        rect: anvil.quality.Rect { x: 10.0, y: 10.0, w: 80.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 10.0, y: 10.0, w: 80.0, h: 20.0 }
+        focusable: true
+    }
+    let skipped = anvil.quality.AuditNode {
+        key: "skipped"
+        role: "button"
+        label: "Skipped"
+        accessible_name: "Skipped"
+        rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 80.0, h: 20.0 }
+        visible_rect: anvil.quality.Rect { x: 0.0, y: 0.0, w: 80.0, h: 20.0 }
+        focusable: true
+        inert: true
+    }
+    let order = anvil.quality.visual_focus_order([a, b, c, skipped])
+    assert order.len() == 3
+    assert order[0] == "top-left"
+    assert order[1] == "top-right"
+    assert order[2] == "bottom"
+}

@@ -1,0 +1,215 @@
+namespace anvil.tests.quality
+
+priv fn rejected_scenario_parse(kind: u64, text: str) -> bool {
+    try {
+        if kind == 1 {
+            let _ = anvil.quality.parse_keyboard_scenarios(text)?
+        } else if kind == 2 {
+            let _ = anvil.quality.parse_uia_expectations(text)?
+        } else if kind == 3 {
+            let _ = anvil.quality.parse_visual_matrix(text)?
+        } else if kind == 4 {
+            let _ = anvil.quality.parse_benchmark_matrix(text)?
+        } else {
+            let _ = anvil.quality.parse_manual_checklist(text)?
+        }
+        false
+    } catch {
+        _ => true
+    }
+}
+
+test "keyboard, UIA and manual accessibility fixtures are complete and valid" {
+    provide { std.sys.Host } {
+        let keyboard_raw = std.sys.Fs.read_text("fixtures/quality/keyboard_scenarios.txt")?
+        let keyboard = anvil.quality.parse_keyboard_scenarios(keyboard_raw)?
+        assert keyboard.len() == 12
+        assert anvil.quality.validate_keyboard_scenarios(keyboard).len() == 0
+        assert anvil.quality.required_keyboard_ids().len() == 12
+        let has_send = false
+        for item in keyboard {
+            assert !item.id.is_empty()
+            assert !item.sequence.is_empty()
+            assert !item.expected.is_empty()
+            assert !item.evidence.is_empty()
+            if item.id == "keyboard_send" {
+                assert item.sequence.contains("Enter")
+                assert item.expected.contains("submit")
+                has_send = true
+            }
+        }
+        assert has_send
+
+        let uia_raw = std.sys.Fs.read_text("fixtures/quality/uia_expectations.txt")?
+        let uia = anvil.quality.parse_uia_expectations(uia_raw)?
+        assert uia.len() == 10
+        assert anvil.quality.validate_uia_expectations(uia).len() == 0
+        let approve_invokable = false
+        for item in uia {
+            assert !item.id.is_empty()
+            assert !item.name_fragment.is_empty()
+            if item.id == "approve_button" {
+                assert item.scene == "accessibility"
+                assert item.name_fragment == "Approve"
+                assert item.invokable
+                assert item.focusable
+                approve_invokable = true
+            }
+            if item.scene == "long-chat" {
+                assert item.name_fragment.len() > 0
+            }
+        }
+        assert approve_invokable
+
+        let manual_raw = std.sys.Fs.read_text("fixtures/quality/screen_reader_checklist.txt")?
+        let manual = anvil.quality.parse_manual_checklist(manual_raw)?
+        assert manual.len() == 12
+        assert anvil.quality.validate_manual_checklist(manual).len() == 0
+        for item in manual {
+            assert !item.expectation.is_empty()
+            assert !item.evidence_required.is_empty()
+        }
+
+        // Missing required entries are reported, not silently accepted.
+        let missing = Vec.new<anvil.quality.KeyboardScenario>()
+        missing.push(anvil.quality.KeyboardScenario { id: "keyboard_send", sequence: "Enter", expected: "submit", evidence: "unit" })
+        let missing_issues = anvil.quality.validate_keyboard_scenarios(missing)
+        assert missing_issues.len() == 11
+        assert missing_issues[0].contains("missing keyboard scenario")
+
+        let duplicate = Vec.new<anvil.quality.UiaExpectation>()
+        duplicate.push(anvil.quality.UiaExpectation { id: "approve_button", scene: "accessibility", name_fragment: "Approve", invokable: true, focusable: true, notes: "a" })
+        duplicate.push(anvil.quality.UiaExpectation { id: "approve_button", scene: "accessibility", name_fragment: "Approve", invokable: true, focusable: true, notes: "b" })
+        let duplicate_issues = anvil.quality.validate_uia_expectations(duplicate)
+        assert duplicate_issues.len() >= 9
+        let saw_duplicate = false
+        for issue in duplicate_issues {
+            if issue.contains("duplicate UIA expectation id") {
+                saw_duplicate = true
+            }
+        }
+        assert saw_duplicate
+
+        assert rejected_scenario_parse(1, "bad line without pipes")
+        assert rejected_scenario_parse(1, "id | only two")
+        assert rejected_scenario_parse(2, "id | accessibility | Approve | maybe | true | note")
+        assert rejected_scenario_parse(3, "# baseline_id=x\n# version=1\ncase | scene | light | 100 | 1024 | 720")
+        assert rejected_scenario_parse(4, "# fixture_revision=x\n# warmup=1\n# min_repetitions=5\ncase | startup | scene | light | 100 | 1024 | 720")
+        assert rejected_scenario_parse(5, "only | three | fields")
+    }
+}
+
+test "visual regression matrix covers scenes, themes, sizes and scales" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/quality/visual_matrix.txt")?
+        let matrix = anvil.quality.parse_visual_matrix(raw)?
+        assert matrix.baseline_id == "quality-visual-v1"
+        assert matrix.version == 1
+        assert matrix.cases.len() == 28
+        assert anvil.quality.validate_visual_matrix(matrix).len() == 0
+        let scenes = Set.new<str>()
+        let themes = Set.new<str>()
+        let scales = Set.new<u64>()
+        let has_narrow = false
+        let has_compact = false
+        let has_wide = false
+        for case in matrix.cases {
+            assert case.flags.contains("settle")
+            scenes.insert(case.scene.clone())
+            themes.insert(case.theme.clone())
+            scales.insert(case.scale)
+            if case.width <= 480 { has_narrow = true }
+            if case.width <= 720 && case.width > 480 { has_compact = true }
+            if case.width >= 1024 { has_wide = true }
+            if case.scene == "long-chat" {
+                assert case.width == 480 || case.width == 720 || case.width == 1024
+            }
+            if case.theme == "dark" {
+                assert case.scale == 100 || case.scale == 120
+            }
+        }
+        assert scenes.len() == 3
+        assert scenes.contains("long-chat")
+        assert scenes.contains("accessibility")
+        assert scenes.contains("rendering")
+        assert themes.len() == 2
+        assert scales.len() == 2
+        assert has_narrow && has_compact && has_wide
+
+        let broken = anvil.quality.VisualMatrix {
+            baseline_id: ""
+            version: 2
+            cases: []
+        }
+        let issues = anvil.quality.validate_visual_matrix(broken)
+        assert issues.len() >= 5
+        let duplicate = anvil.quality.VisualMatrix {
+            baseline_id: "b"
+            version: 1
+            cases: [
+                anvil.quality.VisualCase { id: "same", scene: "long-chat", theme: "light", scale: 100, width: 1024, height: 720, flags: "settle" },
+                anvil.quality.VisualCase { id: "same", scene: "long-chat", theme: "neon", scale: 90, width: 0, height: 720, flags: "instant" }
+            ]
+        }
+        let duplicate_issues = anvil.quality.validate_visual_matrix(duplicate)
+        let saw_duplicate = false
+        let saw_theme = false
+        let saw_scale = false
+        let saw_settle = false
+        for issue in duplicate_issues {
+            if issue.contains("duplicate visual case id") { saw_duplicate = true }
+            if issue.contains("unknown theme") { saw_theme = true }
+            if issue.contains("100 or 120 scale") { saw_scale = true }
+            if issue.contains("after settle") { saw_settle = true }
+        }
+        assert saw_duplicate && saw_theme && saw_scale && saw_settle
+    }
+}
+
+test "benchmark matrix requires five repetitions per mode and all benchmark kinds" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/quality/benchmark_matrix.txt")?
+        let matrix = anvil.quality.parse_benchmark_matrix(raw)?
+        assert matrix.fixture_revision == "quality-2026-12-27-r1"
+        assert matrix.warmup == 1
+        assert matrix.min_repetitions == 5
+        assert matrix.cases.len() == 17
+        assert anvil.quality.validate_benchmark_matrix(matrix).len() == 0
+        let kinds = Set.new<str>()
+        for case in matrix.cases {
+            assert case.repetitions >= 5
+            assert case.scale == 100
+            kinds.insert(case.kind.clone())
+            if case.kind == "cpu" || case.kind == "memory" || case.kind == "scroll" {
+                assert case.scene == "long-chat" || case.scene == "accessibility"
+            }
+        }
+        assert kinds.len() == 6
+        for required in anvil.quality.required_benchmark_kinds() {
+            assert kinds.contains(required)
+        }
+
+        let broken = anvil.quality.BenchmarkMatrix {
+            fixture_revision: ""
+            warmup: 0
+            min_repetitions: 4
+            cases: []
+        }
+        let issues = anvil.quality.validate_benchmark_matrix(broken)
+        assert issues.len() >= 5
+        let low_rep = anvil.quality.BenchmarkMatrix {
+            fixture_revision: "r"
+            warmup: 1
+            min_repetitions: 5
+            cases: [
+                anvil.quality.BenchmarkCase { id: "a", kind: "startup", scene: "long-chat", theme: "light", scale: 100, width: 1024, height: 720, repetitions: 2 }
+            ]
+        }
+        let low_issues = anvil.quality.validate_benchmark_matrix(low_rep)
+        let saw_rep = false
+        for issue in low_issues {
+            if issue.contains("at least 5 repetitions") { saw_rep = true }
+        }
+        assert saw_rep
+    }
+}

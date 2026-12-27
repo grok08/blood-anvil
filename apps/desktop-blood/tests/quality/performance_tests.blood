@@ -1,0 +1,85 @@
+namespace anvil.tests.quality
+
+test "long conversation fixture generation is repeatable and bounded across five samples" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/quality/long_chat_1000.txt")?
+        let fixture = anvil.quality.parse_fixture(raw)?
+        let expected_digest = anvil.quality.fixture_digest(fixture)
+        let samples_ms = Vec.new<f64>()
+        for _ in 0..5 {
+            let started = std.perf.now_ns()
+            let parsed = anvil.quality.parse_fixture(raw)?
+            assert anvil.quality.fixture_digest(parsed) == expected_digest
+            let count: u64 = 0
+            let chars: u64 = 0
+            for ordinal in 1..=1000 {
+                let turn = anvil.quality.turn_at(parsed, ordinal)?
+                count += 1
+                chars += turn.answer.len()
+                if ordinal == 1000 {
+                    assert turn.id == "turn-thread-quality-long-1000"
+                    assert turn.answer.contains("fn turn_1000")
+                }
+            }
+            assert count == 1000
+            assert chars > 20_000
+            let elapsed_ns = std.perf.now_ns() - started
+            samples_ms.push(elapsed_ns.to_f64() / 1_000_000.0)
+        }
+        let stats = anvil.quality.summarize(samples_ms)
+        assert stats.count == 5
+        assert stats.min >= 0.0
+        assert stats.p50 >= 0.0
+        assert stats.p95 >= stats.p50
+        assert stats.max <= 5000.0
+        assert anvil.quality.fixture_manifest(fixture)?.contains("turns=1000")
+        assert anvil.quality.fixture_manifest(fixture)?.contains("content_digest=")
+    }
+}
+
+test "long conversation burst preserves every segment and exact tail text" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/quality/long_chat_1000.txt")?
+        let fixture = anvil.quality.parse_fixture(raw)?
+        let deltas = anvil.quality.burst_deltas(fixture)
+        let assembled = fixture.tail_initial.clone()
+        for index in 0..deltas.len() {
+            assert index < 120
+            assert deltas[index].contains("Segment ${index + 1}")
+            assembled.push(deltas[index])
+        }
+        assert assembled == anvil.quality.expected_tail_after_burst(fixture)
+        assert assembled.contains("Segment 1 keeps")
+        assert assembled.contains("Segment 120 keeps")
+        assert !assembled.contains("Segment 121")
+        assert assembled.len() > 7000
+    }
+}
+
+test "quality budgets reject uncovered manual evidence and missing capture cases" {
+    // The acceptance gate requires manual evidence to be explicit rather than inferred.
+    provide { std.sys.Host } {
+        let long_raw = std.sys.Fs.read_text("fixtures/quality/long_chat_1000.txt")?
+        let long_fixture = anvil.quality.parse_fixture(long_raw)?
+        let bench_raw = std.sys.Fs.read_text("fixtures/quality/benchmark_matrix.txt")?
+        let bench_matrix = anvil.quality.parse_benchmark_matrix(bench_raw)?
+        assert bench_matrix.fixture_revision == long_fixture.revision
+        let manual_raw = std.sys.Fs.read_text("fixtures/quality/screen_reader_checklist.txt")?
+        let manual = anvil.quality.parse_manual_checklist(manual_raw)?
+        assert manual.len() == 12
+        for item in manual {
+            assert !item.id.is_empty()
+            assert item.evidence_required.contains("operator") || item.evidence_required.contains("recording")
+        }
+        let visual_raw = std.sys.Fs.read_text("fixtures/quality/visual_matrix.txt")?
+        let matrix = anvil.quality.parse_visual_matrix(visual_raw)?
+        let settled_cases: u64 = 0
+        let scale_cases: u64 = 0
+        for case in matrix.cases {
+            if case.flags.contains("settle") { settled_cases += 1 }
+            if case.scale == 120 { scale_cases += 1 }
+        }
+        assert settled_cases == matrix.cases.len()
+        assert scale_cases == 12
+    }
+}

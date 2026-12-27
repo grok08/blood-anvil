@@ -1,0 +1,422 @@
+namespace anvil.quality
+
+// Accessibility audit primitives for task 11.02: exact Anvil theme tokens,
+// WCAG contrast, semantic-node checks and keyboard-only scenario definitions.
+
+pub struct ColorError {
+    pub message: str
+}
+
+@derive(Copy, Eq)
+pub struct RgbColor {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+priv fn nibble(byte: u8) -> u8 fails { ColorError } {
+    if byte >= '0' && byte <= '9' {
+        byte - '0'
+    } else if byte >= 'a' && byte <= 'f' {
+        byte - 'a' + 10
+    } else if byte >= 'A' && byte <= 'F' {
+        byte - 'A' + 10
+    } else {
+        fail ColorError { message: "hex color has an invalid digit" }
+    }
+}
+
+/// Parse a #rrggbb color string into sRGB channels.
+pub fn parse_hex_color(text: str) -> RgbColor fails { ColorError } {
+    let trimmed = text.trim()
+    if trimmed.len() != 7 || trimmed.byte(0) != '#' {
+        fail ColorError { message: "expected a #rrggbb color, got: $text" }
+    }
+    let r = nibble(trimmed.byte(1))? * 16 + nibble(trimmed.byte(2))?
+    let g = nibble(trimmed.byte(3))? * 16 + nibble(trimmed.byte(4))?
+    let b = nibble(trimmed.byte(5))? * 16 + nibble(trimmed.byte(6))?
+    RgbColor { r: r, g: g, b: b }
+}
+
+priv fn linear_channel(channel: u8) -> f64 {
+    let c = channel.to_f64() / 255.0
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        std.f64.pow((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance from sRGB channels.
+pub fn relative_luminance(color: RgbColor) -> f64 {
+    0.2126 * linear_channel(color.r) + 0.7152 * linear_channel(color.g) + 0.0722 * linear_channel(color.b)
+}
+
+/// WCAG 2.1 contrast ratio in [1, 21].
+pub fn contrast_ratio(first: RgbColor, second: RgbColor) -> f64 {
+    let a = relative_luminance(first)
+    let b = relative_luminance(second)
+    let high = if a >= b { a } else { b }
+    let low = if a >= b { b } else { a }
+    (high + 0.05) / (low + 0.05)
+}
+
+/// Exact Anvil semantic tokens mirroring apps/desktop/src/theme.rs (authoritative hex values).
+pub struct ThemeTokens {
+    pub dark: bool
+    pub background: str
+    pub foreground: str
+    pub card: str
+    pub popover: str
+    pub sidebar: str
+    pub secondary: str
+    pub secondary_foreground: str
+    pub muted: str
+    pub muted_foreground: str
+    pub accent: str
+    pub surface_sunken: str
+    pub text_secondary: str
+    pub border: str
+    pub input: str
+    pub ring: str
+    pub brand: str
+    pub brand_fill: str
+    pub brand_foreground: str
+    pub warning: str
+    pub destructive: str
+    pub destructive_foreground: str
+    pub emerald: str
+    pub sky: str
+    pub violet: str
+    pub rose: str
+}
+
+pub fn light_tokens() -> ThemeTokens {
+    ThemeTokens {
+        dark: false
+        background: "#ffffff"
+        foreground: "#171717"
+        card: "#fafafa"
+        popover: "#ffffff"
+        sidebar: "#fafafa"
+        secondary: "#f2f2f2"
+        secondary_foreground: "#222222"
+        muted: "#f0f0f0"
+        muted_foreground: "#666666"
+        accent: "#eeeeee"
+        surface_sunken: "#f2f2f2"
+        text_secondary: "#525252"
+        border: "#e5e5e5"
+        input: "#d4d4d4"
+        ring: "#2c67c5"
+        brand: "#245cb4"
+        brand_fill: "#2c67c5"
+        brand_foreground: "#ffffff"
+        warning: "#876016"
+        destructive: "#b91c1c"
+        destructive_foreground: "#ffffff"
+        emerald: "#047857"
+        sky: "#0369a1"
+        violet: "#6d28d9"
+        rose: "#be123c"
+    }
+}
+
+pub fn dark_tokens() -> ThemeTokens {
+    ThemeTokens {
+        dark: true
+        background: "#000000"
+        foreground: "#ededed"
+        card: "#0f0f0f"
+        popover: "#141414"
+        sidebar: "#0a0a0a"
+        secondary: "#171717"
+        secondary_foreground: "#ededed"
+        muted: "#191919"
+        muted_foreground: "#a1a1a1"
+        accent: "#202020"
+        surface_sunken: "#0d0d0d"
+        text_secondary: "#b3b3b3"
+        border: "#262626"
+        input: "#333333"
+        ring: "#3a83f7"
+        brand: "#52a1ff"
+        brand_fill: "#2c67c5"
+        brand_foreground: "#ffffff"
+        warning: "#f1ca80"
+        destructive: "#f87171"
+        destructive_foreground: "#220e0e"
+        emerald: "#34d399"
+        sky: "#38bdf8"
+        violet: "#a78bfa"
+        rose: "#fb7185"
+    }
+}
+
+pub fn theme_tokens(dark: bool) -> ThemeTokens {
+    if dark {
+        dark_tokens()
+    } else {
+        light_tokens()
+    }
+}
+
+pub struct ContrastPair {
+    pub label: str
+    pub foreground: str
+    pub background: str
+    pub minimum: f64
+}
+
+pub struct ContrastFinding {
+    pub dark: bool
+    pub label: str
+    pub ratio: f64
+    pub minimum: f64
+    pub passed: bool
+}
+
+/// Text pairs require 4.5:1, focus rings 3:1 and borders 1.2:1 as in the reference audit.
+pub fn contrast_pairs(dark: bool) -> Vec<ContrastPair> {
+    let t = theme_tokens(dark)
+    let pairs = Vec.new<ContrastPair>()
+    let text_min: f64 = 4.5
+    let background = t.background.clone()
+    let card = t.card.clone()
+    let sunken = t.surface_sunken.clone()
+    pairs.push(ContrastPair { label: "foreground/background", foreground: t.foreground.clone(), background: background.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "foreground/card", foreground: t.foreground.clone(), background: card.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "secondary/background", foreground: t.text_secondary.clone(), background: background.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "secondary/card", foreground: t.text_secondary.clone(), background: card.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "secondary/sunken", foreground: t.text_secondary.clone(), background: sunken.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "faint/background", foreground: t.muted_foreground.clone(), background: background.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "faint/card", foreground: t.muted_foreground.clone(), background: card.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "faint/muted", foreground: t.muted_foreground.clone(), background: t.muted.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "faint/sunken", foreground: t.muted_foreground.clone(), background: sunken.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "brand/background", foreground: t.brand.clone(), background: background.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "brand/card", foreground: t.brand.clone(), background: card.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "brand/accent", foreground: t.brand.clone(), background: t.accent.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "brand_fg/brand_fill", foreground: t.brand_foreground.clone(), background: t.brand_fill.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "warning/background", foreground: t.warning.clone(), background: background.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "warning/card", foreground: t.warning.clone(), background: card.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "destructive/background", foreground: t.destructive.clone(), background: background.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "destructive/card", foreground: t.destructive.clone(), background: card.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "destructive_fg/destructive", foreground: t.destructive_foreground.clone(), background: t.destructive.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "emerald/background", foreground: t.emerald.clone(), background: background.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "emerald/card", foreground: t.emerald.clone(), background: card.clone(), minimum: text_min })
+    pairs.push(ContrastPair { label: "focus ring/background", foreground: t.ring.clone(), background: background.clone(), minimum: 3.0 })
+    pairs.push(ContrastPair { label: "focus ring/card", foreground: t.ring.clone(), background: card.clone(), minimum: 3.0 })
+    pairs.push(ContrastPair { label: "focus ring/sunken", foreground: t.ring.clone(), background: sunken.clone(), minimum: 3.0 })
+    pairs.push(ContrastPair { label: "border/background", foreground: t.border.clone(), background: background.clone(), minimum: 1.2 })
+    pairs
+}
+
+/// Audit every required Anvil token contrast pair for one theme.
+pub fn audit_theme_contrast(dark: bool) -> Vec<ContrastFinding> {
+    let findings = Vec.new<ContrastFinding>()
+    for pair in contrast_pairs(dark) {
+        let foreground = parse_hex_color(pair.foreground) ?? RgbColor { r: 0, g: 0, b: 0 }
+        let background = parse_hex_color(pair.background) ?? RgbColor { r: 0, g: 0, b: 0 }
+        let ratio = contrast_ratio(foreground, background)
+        findings.push(ContrastFinding {
+            dark: dark
+            label: pair.label.clone()
+            ratio: ratio
+            minimum: pair.minimum
+            passed: ratio >= pair.minimum
+        })
+    }
+    findings
+}
+
+/// True when any token pair fails its minimum contrast for either theme.
+pub fn theme_contrast_passes(dark: bool) -> bool {
+    for finding in audit_theme_contrast(dark) {
+        if !finding.passed {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum IssueKind {
+    EmptyKey
+    MissingRole
+    MissingAccessibleName
+    MissingVisibleLabel
+    FocusableDisabled
+    FocusableHidden
+    FocusNotVisible
+    FocusClipped
+    FocusedOutOfViewport
+    DuplicateKey
+    LowTextContrast
+    InvalidNodeColor
+}
+
+pub struct Rect {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+}
+
+/// Semantic node projection consumed from a host tree or deterministic test double.
+pub struct AuditNode {
+    pub key: str = ""
+    pub role: str = ""
+    pub label: str = ""
+    pub accessible_name: str = ""
+    pub rect: Rect = Rect {}
+    pub visible_rect: Rect = Rect {}
+    pub focused: bool = false
+    pub focus_visible: bool = false
+    pub focusable: bool = false
+    pub disabled: bool = false
+    pub inert: bool = false
+    pub hidden: bool = false
+    pub expanded: Option<bool> = .None
+    pub text_color: Option<str> = .None
+    pub background: Option<str> = .None
+}
+
+pub struct AuditIssue {
+    pub kind: IssueKind
+    pub key: str
+    pub detail: str
+}
+
+pub struct AuditReport {
+    pub node_count: u64
+    pub focusable_count: u64
+    pub focused_key: Option<str>
+    pub issues: Vec<AuditIssue>
+}
+
+priv fn rect_inside(rect: Rect, viewport_w: f64, viewport_h: f64) -> bool {
+    rect.x >= -0.5 && rect.y >= -0.5 && rect.x + rect.w <= viewport_w + 0.5 && rect.y + rect.h <= viewport_h + 0.5
+}
+
+priv fn push_issue(mut issues: Vec<AuditIssue>, kind: IssueKind, key: str, detail: str) {
+    issues.push(AuditIssue { kind: kind, key: key.clone(), detail: detail.clone() })
+}
+
+priv fn try_parse_color(text: str) -> Option<RgbColor> {
+    try {
+        .Some(parse_hex_color(text)?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// Audit a complete semantic projection against visible labeling, focus rules, sizing,
+/// duplicate key and text contrast requirements.
+pub fn audit_nodes(nodes: [AuditNode], viewport_w: f64, viewport_h: f64) -> AuditReport {
+    let issues = Vec.new<AuditIssue>()
+    let seen = Set.new<str>()
+    let focusable_count: u64 = 0
+    let focused_key: Option<str> = .None
+    let focusable_total: u64 = 0
+    for node in nodes {
+        if !node.key.trim().is_empty() {
+            if seen.contains(node.key) {
+                push_issue(mut issues, .DuplicateKey, node.key.clone(), "duplicate semantic key")
+            } else {
+                seen.insert(node.key.clone())
+            }
+        } else {
+            push_issue(mut issues, .EmptyKey, "", "semantic node has no stable key")
+        }
+        if node.role.trim().is_empty() {
+            push_issue(mut issues, .MissingRole, node.key.clone(), "semantic node has no role")
+        }
+        let interactive = node.role == "button" || node.role == "link" || node.role == "checkbox" || node.role == "menuitem" || node.role == "tab"
+        if node.focusable {
+            focusable_total += 1
+            if node.accessible_name.trim().is_empty() {
+                push_issue(mut issues, .MissingAccessibleName, node.key.clone(), "focusable node needs an accessible name")
+            }
+            if node.disabled {
+                push_issue(mut issues, .FocusableDisabled, node.key.clone(), "disabled node must not be focusable")
+            }
+            if node.hidden || node.inert || node.visible_rect.w <= 0.0 || node.visible_rect.h <= 0.0 {
+                push_issue(mut issues, .FocusableHidden, node.key.clone(), "hidden or inert node must not be focusable")
+            }
+        }
+        if interactive && node.label.trim().is_empty() {
+            push_issue(mut issues, .MissingVisibleLabel, node.key.clone(), "interactive control needs a visible label")
+        }
+        if node.focused {
+            let key = if node.key.trim().is_empty() { "<unkeyed>" } else { node.key.clone() }
+            focused_key = .Some(key)
+            if node.disabled || node.inert || node.hidden {
+                push_issue(mut issues, .FocusableHidden, node.key.clone(), "focus landed on a disabled, inert or hidden node")
+            }
+            if !node.focus_visible {
+                push_issue(mut issues, .FocusNotVisible, node.key.clone(), "focused node must show a visible focus indicator")
+            }
+            if !rect_inside(node.visible_rect, viewport_w, viewport_h) || node.visible_rect.w <= 0.0 || node.visible_rect.h <= 0.0 {
+                push_issue(mut issues, .FocusClipped, node.key.clone(), "focused node is clipped or not in the visible viewport")
+            }
+            if !rect_inside(node.rect, viewport_w, viewport_h) {
+                push_issue(mut issues, .FocusedOutOfViewport, node.key.clone(), "focused node bounds escape the viewport")
+            }
+        }
+        match node.text_color.clone() {
+            .Some(foreground) => match node.background.clone() {
+                .Some(background) => match try_parse_color(foreground) {
+                    .Some(fg) => match try_parse_color(background) {
+                        .Some(bg) => {
+                            let ratio = contrast_ratio(fg, bg)
+                            if ratio < 4.5 {
+                                push_issue(mut issues, .LowTextContrast, node.key.clone(), "text contrast ${ratio} is below 4.5")
+                            }
+                        }
+                        .None => push_issue(mut issues, .InvalidNodeColor, node.key.clone(), "background is not a #rrggbb color")
+                    }
+                    .None => push_issue(mut issues, .InvalidNodeColor, node.key.clone(), "text_color is not a #rrggbb color")
+                }
+                .None => {}
+            }
+            .None => {}
+        }
+    }
+    focusable_count = focusable_total
+    AuditReport {
+        node_count: nodes.len()
+        focusable_count: focusable_count
+        focused_key: focused_key
+        issues: issues
+    }
+}
+
+/// Useful for tooling: count issues of one kind in a report.
+pub fn issue_count(report: AuditReport, kind: IssueKind) -> u64 {
+    let count: u64 = 0
+    for issue in report.issues {
+        if issue.kind == kind {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Orders focusable nodes by their declared visual top-left position (row-major fallback).
+pub fn visual_focus_order(nodes: [AuditNode]) -> Vec<str> {
+    let pairs = Vec.new<(f64, f64, u64, str)>()
+    for index in 0..nodes.len() {
+        let node = nodes[index]
+        if node.focusable && !node.disabled && !node.inert && !node.hidden && node.visible_rect.w > 0.0 && node.visible_rect.h > 0.0 {
+            pairs.push((node.rect.y, node.rect.x, index, node.key.clone()))
+        }
+    }
+    pairs.sort_by { a, b =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else if a.2 < b.2 { .Less } else if a.2 > b.2 { .Greater } else { .Equal }
+    }
+    let ordered = Vec.with_capacity<str>(pairs.len())
+    for pair in pairs {
+        ordered.push(pair.3.clone())
+    }
+    ordered
+}

@@ -1,0 +1,275 @@
+namespace anvil.quality
+
+// Benchmark statistics, pass/fail budgets and evidence serialization for the quality lane.
+
+pub struct Stats {
+    pub count: u64
+    pub min: f64
+    pub max: f64
+    pub mean: f64
+    pub p50: f64
+    pub p95: f64
+}
+
+/// Sort a copy of the samples ascending using an explicit total order over finite numbers.
+pub fn sorted_samples(samples: [f64]) -> Vec<f64> {
+    let ordered = Vec.with_capacity<f64>(samples.len())
+    for sample in samples {
+        ordered.push(sample)
+    }
+    ordered.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    ordered
+}
+
+/// Nearest-rank percentile over an already ascending slice. Empty input yields 0.0.
+pub fn percentile_sorted(ordered: [f64], percent: f64) -> f64 {
+    if ordered.len() == 0 {
+        return 0.0
+    }
+    let clamped = if percent < 0.0 { 0.0 } else if percent > 100.0 { 100.0 } else { percent }
+    if clamped == 0.0 {
+        return ordered[0]
+    }
+    let scaled = clamped / 100.0 * ordered.len().to_f64()
+    let truncated = scaled.to_u64()
+    let rank = if scaled > truncated.to_f64() { truncated + 1 } else { truncated }
+    let index = if rank <= 1 {
+        0
+    } else if rank > ordered.len() {
+        ordered.len() - 1
+    } else {
+        rank - 1
+    }
+    ordered[index]
+}
+
+/// p50 uses the statistical median (mean of the middle pair for even counts); p95 is nearest rank.
+pub fn summarize(samples: [f64]) -> Stats {
+    let count = samples.len()
+    if count == 0 {
+        return Stats { count: 0, min: 0.0, max: 0.0, mean: 0.0, p50: 0.0, p95: 0.0 }
+    }
+    let ordered = sorted_samples(samples)
+    let sum = 0.0
+    for sample in ordered {
+        sum += sample
+    }
+    let middle = count / 2
+    let p50 = if count % 2 == 0 {
+        (ordered[middle - 1] + ordered[middle]) * 0.5
+    } else {
+        ordered[middle]
+    }
+    Stats {
+        count: count
+        min: ordered[0]
+        max: ordered[count - 1]
+        mean: sum / count.to_f64()
+        p50: p50
+        p95: percentile_sorted(ordered, 95.0)
+    }
+}
+
+/// Parse a whitespace-separated float list (tests and report tooling).
+pub fn parse_samples(text: str) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    for token in text.split(" ") {
+        let trimmed = token.trim()
+        if !trimmed.is_empty() {
+            let value = std.num.parse_f64(trimmed) ?? 0.0
+            out.push(value)
+        }
+    }
+    out
+}
+
+/// Required zero-tolerance and latency budgets from the Linux/Windows quality acceptance card.
+pub struct Budget {
+    pub max_idle_frames: u64 = 0
+    pub max_draft_transcript_rebuilds: u64 = 0
+    pub max_draft_row_rebuilds: u64 = 0
+    pub max_dropped_stream_chars: u64 = 0
+    pub max_active_requests: u64 = 0
+    pub max_overflow_warnings: u64 = 0
+    pub max_duplicate_keys: u64 = 0
+    pub max_unlabeled_focusable: u64 = 0
+    pub max_hidden_focus_targets: u64 = 0
+    pub max_focus_restore_failures: u64 = 0
+    pub max_unhandled_effects: u64 = 0
+    pub max_unresolved_crashes: u64 = 0
+    pub max_idle_background_children: u64 = 0
+    pub max_frame_p95_ms: f64 = 16.67
+    pub max_input_p95_ms: f64 = 50.0
+}
+
+pub fn zero_tolerance_budget() -> Budget {
+    Budget {}
+}
+
+/// Counter snapshot collected from an integrated deterministic scene or live run.
+pub struct Measurements {
+    pub idle_frames: u64 = 0
+    pub draft_transcript_rebuilds: u64 = 0
+    pub draft_row_rebuilds: u64 = 0
+    pub dropped_stream_chars: u64 = 0
+    pub active_requests: u64 = 0
+    pub overflow_warnings: u64 = 0
+    pub duplicate_keys: u64 = 0
+    pub unlabeled_focusable: u64 = 0
+    pub hidden_focus_targets: u64 = 0
+    pub focus_restore_failures: u64 = 0
+    pub unhandled_effects: u64 = 0
+    pub unresolved_crashes: u64 = 0
+    pub idle_background_children: u64 = 0
+    pub frame_samples_ms: Vec<f64> = []
+    pub input_samples_ms: Vec<f64> = []
+}
+
+/// Result of checking measurements against a budget. `failures` explains every violation.
+pub struct BudgetEvaluation {
+    pub passed: bool
+    pub failures: Vec<str>
+    pub frame_stats: Stats
+    pub input_stats: Stats
+}
+
+priv fn check_max(mut failures: Vec<str>, label: str, actual: u64, limit: u64) {
+    if actual > limit {
+        failures.push("$label exceeded budget: $actual > $limit")
+    }
+}
+
+pub fn evaluate_budget(m: Measurements, budget: Budget) -> BudgetEvaluation {
+    let failures = Vec.new<str>()
+    check_max(mut failures, "idle_frames", m.idle_frames, budget.max_idle_frames)
+    check_max(mut failures, "draft_transcript_rebuilds", m.draft_transcript_rebuilds, budget.max_draft_transcript_rebuilds)
+    check_max(mut failures, "draft_row_rebuilds", m.draft_row_rebuilds, budget.max_draft_row_rebuilds)
+    check_max(mut failures, "dropped_stream_chars", m.dropped_stream_chars, budget.max_dropped_stream_chars)
+    check_max(mut failures, "active_requests", m.active_requests, budget.max_active_requests)
+    check_max(mut failures, "overflow_warnings", m.overflow_warnings, budget.max_overflow_warnings)
+    check_max(mut failures, "duplicate_keys", m.duplicate_keys, budget.max_duplicate_keys)
+    check_max(mut failures, "unlabeled_focusable", m.unlabeled_focusable, budget.max_unlabeled_focusable)
+    check_max(mut failures, "hidden_focus_targets", m.hidden_focus_targets, budget.max_hidden_focus_targets)
+    check_max(mut failures, "focus_restore_failures", m.focus_restore_failures, budget.max_focus_restore_failures)
+    check_max(mut failures, "unhandled_effects", m.unhandled_effects, budget.max_unhandled_effects)
+    check_max(mut failures, "unresolved_crashes", m.unresolved_crashes, budget.max_unresolved_crashes)
+    check_max(mut failures, "idle_background_children", m.idle_background_children, budget.max_idle_background_children)
+    let frame_stats = summarize(m.frame_samples_ms)
+    let input_stats = summarize(m.input_samples_ms)
+    if frame_stats.count > 0 && frame_stats.p95 > budget.max_frame_p95_ms {
+        failures.push("frame p95 exceeded budget: ${frame_stats.p95} > ${budget.max_frame_p95_ms}")
+    }
+    if input_stats.count > 0 && input_stats.p95 > budget.max_input_p95_ms {
+        failures.push("input p95 exceeded budget: ${input_stats.p95} > ${budget.max_input_p95_ms}")
+    }
+    BudgetEvaluation {
+        passed: failures.is_empty()
+        failures: failures
+        frame_stats: frame_stats
+        input_stats: input_stats
+    }
+}
+
+/// Environment and run metadata recorded with every evidence report.
+pub struct ReportHeader {
+    pub title: str
+    pub run_id: str
+    pub commit: str
+    pub generated_at: str = ""
+    pub os: str = ""
+    pub cpu: str = ""
+    pub gpu: str = ""
+    pub dpi: str = ""
+    pub compiler: str = ""
+    pub fixture_revision: str = ""
+    pub notes: str = ""
+}
+
+/// One measured benchmark row. `status` is "pass", "fail", "blocked" or "unmeasured".
+pub struct MeasurementRecord {
+    pub case_id: str
+    pub metric: str
+    pub unit: str
+    pub value: f64
+    pub samples: Vec<f64>
+    pub status: str
+}
+
+pub fn measurement_json(record: MeasurementRecord) -> str {
+    let out = "{\"caseId\":${json_quote(record.case_id)},\"metric\":${json_quote(record.metric)},\"unit\":${json_quote(record.unit)},\"value\":${record.value},\"samples\":["
+    for i in 0..record.samples.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let sample = record.samples[i]
+        out.push("$sample")
+    }
+    out.push("],\"status\":${json_quote(record.status)}}")
+    out
+}
+
+priv fn optional_value(value: str) -> str {
+    if value.is_empty() {
+        "null"
+    } else {
+        json_quote(value)
+    }
+}
+
+/// Complete machine-readable evidence report. Null fields mean not measured/unavailable.
+pub fn render_report_json(header: ReportHeader, records: Vec<MeasurementRecord>) -> str {
+    let out = "{\n"
+    out.push("  \"title\": ${json_quote(header.title)},\n")
+    out.push("  \"runId\": ${json_quote(header.run_id)},\n")
+    out.push("  \"commit\": ${json_quote(header.commit)},\n")
+    out.push("  \"generatedAt\": ${optional_value(header.generated_at)},\n")
+    out.push("  \"environment\": {\n")
+    out.push("    \"os\": ${optional_value(header.os)},\n")
+    out.push("    \"cpu\": ${optional_value(header.cpu)},\n")
+    out.push("    \"gpu\": ${optional_value(header.gpu)},\n")
+    out.push("    \"dpi\": ${optional_value(header.dpi)},\n")
+    out.push("    \"compiler\": ${optional_value(header.compiler)}\n")
+    out.push("  },\n")
+    out.push("  \"fixtureRevision\": ${optional_value(header.fixture_revision)},\n")
+    out.push("  \"notes\": ${json_quote(header.notes)},\n")
+    out.push("  \"measurements\": [\n")
+    for i in 0..records.len() {
+        if i > 0 {
+            out.push(",\n")
+        }
+        out.push("    ")
+        out.push(measurement_json(records[i]))
+    }
+    out.push("\n  ]\n}\n")
+    out
+}
+
+/// Human-readable markdown table row with samples rendered compactly.
+pub fn report_row_markdown(record: MeasurementRecord) -> str {
+    let stats = summarize(record.samples)
+    "| ${record.case_id} | ${record.metric} | ${record.unit} | ${record.value} | ${stats.count} | ${stats.p50} | ${stats.p95} | ${record.status} |"
+}
+
+/// Render a small markdown evidence table. Unmeasured cases retain their explicit status.
+pub fn render_report_markdown(header: ReportHeader, records: Vec<MeasurementRecord>) -> str {
+    let out = "# ${header.title}\n\n"
+    out.push("- Run: ${header.run_id}\n")
+    out.push("- Commit: ${header.commit}\n")
+    out.push("- Fixture revision: ${header.fixture_revision}\n")
+    out.push("- OS: ${header.os}\n")
+    out.push("- CPU: ${header.cpu}\n")
+    out.push("- GPU: ${header.gpu}\n")
+    out.push("- DPI: ${header.dpi}\n")
+    out.push("- Compiler: ${header.compiler}\n")
+    if !header.notes.is_empty() {
+        out.push("- Notes: ${header.notes}\n")
+    }
+    out.push("\n| Case | Metric | Unit | Value | Samples | p50 | p95 | Status |\n")
+    out.push("| --- | --- | --- | --- | --- | --- | --- | --- |\n")
+    for record in records {
+        out.push("${report_row_markdown(record)}\n")
+    }
+    out
+}

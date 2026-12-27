@@ -1,0 +1,71 @@
+namespace anvil.tests.quality
+
+test "RGBA visual comparator detects identical, tolerant and changed pixels with bounds" {
+    let base: [u8; 16] = [0, 0, 0, 255, 10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255]
+    let exact = anvil.quality.compare_rgba(2, 2, base, base, anvil.quality.DiffPolicy {})?
+    assert exact.passed
+    assert exact.total_pixels == 4
+    assert exact.changed_pixels == 0
+    assert exact.max_channel_delta == 0
+    assert exact.mean_abs_delta == 0.0
+    assert exact.changed_ratio == 0.0
+    assert !exact.has_bounds
+
+    let close = anvil.quality.compare_rgba(2, 2, base, [0, 1, 2, 255, 10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255], anvil.quality.DiffPolicy { channel_tolerance: 4, max_changed_ratio: 0.0 })?
+    assert close.passed
+    assert close.changed_pixels == 0
+    assert close.max_channel_delta == 2
+
+    let changed = anvil.quality.compare_rgba(2, 2, base, [0, 0, 0, 255, 10, 10, 10, 255, 20, 20, 20, 255, 80, 30, 30, 255], anvil.quality.DiffPolicy {})?
+    assert !changed.passed
+    assert changed.changed_pixels == 1
+    assert changed.changed_ratio == 0.25
+    assert changed.max_channel_delta == 50
+    assert changed.has_bounds
+    assert changed.min_x == 1
+    assert changed.min_y == 1
+    assert changed.max_x == 1
+    assert changed.max_y == 1
+    let summary = anvil.quality.visual_diff_summary("case_exact", changed)
+    assert summary.contains("case_exact status=fail changed=1/4")
+    assert summary.contains("max_delta=50")
+    assert summary.contains("bbox=1,1,1,1")
+
+    let threshold = anvil.quality.DiffPolicy { channel_tolerance: 0, max_changed_ratio: 0.25 }
+    let allowed = anvil.quality.compare_rgba(2, 2, base, [0, 0, 0, 255, 10, 10, 10, 255, 20, 20, 20, 255, 80, 30, 30, 255], threshold)?
+    assert allowed.passed
+    assert allowed.changed_pixels == 1
+
+    let multi = anvil.quality.compare_rgba(2, 2, base, [255, 0, 0, 0, 10, 10, 10, 255, 20, 20, 20, 255, 30, 30, 30, 255], anvil.quality.DiffPolicy {})?
+    assert multi.changed_pixels == 1
+    assert multi.max_channel_delta == 255
+    assert multi.min_x == 0 && multi.min_y == 0 && multi.max_x == 0 && multi.max_y == 0
+}
+
+test "RGBA visual comparator fails closed on invalid dimensions and buffer lengths" {
+    let base: [u8; 16] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let empty = try {
+        let _ = anvil.quality.compare_rgba(0, 2, base, base, anvil.quality.DiffPolicy {})?
+        false
+    } catch {
+        _ => true
+    }
+    assert empty
+    let short = try {
+        let _ = anvil.quality.compare_rgba(2, 2, base[..12], base, anvil.quality.DiffPolicy {})?
+        false
+    } catch {
+        _ => true
+    }
+    assert short
+    let extra = try {
+        let _ = anvil.quality.compare_rgba(1, 1, base, base[..12], anvil.quality.DiffPolicy {})?
+        false
+    } catch {
+        _ => true
+    }
+    assert extra
+    assert anvil.quality.rgba_digest(base) == anvil.quality.rgba_digest(base)
+    let altered: [u8; 16] = [0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 1, 0, 0, 255]
+    assert anvil.quality.rgba_digest(base) != anvil.quality.rgba_digest(altered)
+}

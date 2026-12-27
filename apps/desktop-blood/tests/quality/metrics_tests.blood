@@ -1,0 +1,170 @@
+namespace anvil.tests.quality
+
+test "benchmark statistics summarize odd, even, unsorted and empty samples" {
+    let empty = anvil.quality.summarize([])
+    assert empty.count == 0
+    assert empty.min == 0.0
+
+    let single = anvil.quality.summarize([12.5])
+    assert single.count == 1
+    assert single.min == 12.5
+    assert single.max == 12.5
+    assert single.mean == 12.5
+    assert single.p50 == 12.5
+    assert single.p95 == 12.5
+
+    let odd = anvil.quality.summarize([30.0, 10.0, 20.0])
+    assert odd.count == 3
+    assert odd.min == 10.0
+    assert odd.max == 30.0
+    assert odd.mean == 20.0
+    assert odd.p50 == 20.0
+    assert odd.p95 == 30.0
+
+    let even = anvil.quality.summarize([4.0, 1.0, 3.0, 2.0])
+    assert even.count == 4
+    assert even.mean == 2.5
+    assert even.p50 == 2.5
+    assert even.p95 == 4.0
+
+    let hundred = Vec.new<f64>()
+    let upper: u64 = 100
+    for value in 1..=upper {
+        hundred.push(value.to_f64())
+    }
+    let stats = anvil.quality.summarize(hundred)
+    assert stats.min == 1.0
+    assert stats.max == 100.0
+    assert stats.p50 == 50.5
+    assert stats.p95 == 95.0
+    assert stats.mean == 50.5
+
+    let ordered = anvil.quality.sorted_samples([9.0, 1.0, 5.0])
+    assert ordered[0] == 1.0
+    assert ordered[1] == 5.0
+    assert ordered[2] == 9.0
+    assert anvil.quality.percentile_sorted(ordered, 0.0) == 1.0
+    assert anvil.quality.percentile_sorted(ordered, 100.0) == 9.0
+    assert anvil.quality.percentile_sorted([], 95.0) == 0.0
+
+    let parsed = anvil.quality.parse_samples("4.5  2 8.25  ")
+    assert parsed.len() == 3
+    assert anvil.quality.parse_samples("").len() == 0
+}
+
+test "quality budget accepts clean measurements and lists every violation" {
+    let clean = anvil.quality.evaluate_budget(anvil.quality.Measurements {}, anvil.quality.zero_tolerance_budget())
+    assert clean.passed
+    assert clean.failures.len() == 0
+    assert clean.frame_stats.count == 0
+    assert clean.input_stats.count == 0
+
+    let passing = anvil.quality.evaluate_budget(anvil.quality.Measurements {
+        frame_samples_ms: [4.0, 8.0, 12.0, 15.0, 16.0],
+        input_samples_ms: [3.0, 4.0, 5.0, 6.0, 7.0]
+    }, anvil.quality.zero_tolerance_budget())
+    assert passing.passed
+    assert passing.frame_stats.p95 == 16.0
+    assert passing.frame_stats.p50 == 12.0
+    assert passing.input_stats.p95 == 7.0
+
+    let frame_over = anvil.quality.evaluate_budget(anvil.quality.Measurements {
+        frame_samples_ms: [4.0, 8.0, 12.0, 15.0, 17.0]
+    }, anvil.quality.zero_tolerance_budget())
+    assert !frame_over.passed
+    assert frame_over.failures.len() == 1
+    assert frame_over.failures[0].contains("frame p95")
+
+    let input_over = anvil.quality.evaluate_budget(anvil.quality.Measurements {
+        input_samples_ms: [10.0, 20.0, 30.0, 40.0, 55.0]
+    }, anvil.quality.zero_tolerance_budget())
+    assert !input_over.passed
+    assert input_over.failures[0].contains("input p95")
+
+    let noisy = anvil.quality.Measurements {
+        idle_frames: 1
+        draft_transcript_rebuilds: 1
+        draft_row_rebuilds: 2
+        dropped_stream_chars: 3
+        active_requests: 1
+        overflow_warnings: 1
+        duplicate_keys: 1
+        unlabeled_focusable: 1
+        hidden_focus_targets: 1
+        focus_restore_failures: 1
+        unhandled_effects: 1
+        unresolved_crashes: 1
+        idle_background_children: 1
+    }
+    let failed = anvil.quality.evaluate_budget(noisy, anvil.quality.zero_tolerance_budget())
+    assert !failed.passed
+    assert failed.failures.len() == 13
+    assert failed.failures[0].contains("idle_frames")
+    assert failed.failures[12].contains("idle_background_children")
+
+    // A relaxed explicit budget passes a previously failing frame sample.
+    let relaxed = anvil.quality.Budget { max_frame_p95_ms: 25.0 }
+    let accepted = anvil.quality.evaluate_budget(anvil.quality.Measurements {
+        frame_samples_ms: [10.0, 20.0, 20.0, 20.0, 20.0]
+    }, relaxed)
+    assert accepted.passed
+}
+
+test "quality evidence reports serialize headers, measurements and explicit unmeasured status" {
+    let header = anvil.quality.ReportHeader {
+        title: "Quality benchmark"
+        run_id: "run-1"
+        commit: "499ee8e"
+        generated_at: "2026-12-27T00:00:00Z"
+        os: "Windows 11"
+        cpu: "Test CPU"
+        gpu: ""
+        dpi: "96"
+        compiler: "Blood 0.0.25"
+        fixture_revision: "quality-2026-12-27-r1"
+        notes: "synthetic \"quoted\" note"
+    }
+    let records = Vec.new<anvil.quality.MeasurementRecord>()
+    records.push(anvil.quality.MeasurementRecord {
+        case_id: "startup_long_chat_light"
+        metric: "first_handle_ms"
+        unit: "ms"
+        value: 233.5
+        samples: [210.0, 233.5, 260.0]
+        status: "pass"
+    })
+    records.push(anvil.quality.MeasurementRecord {
+        case_id: "live_screen_reader"
+        metric: "narrator_review"
+        unit: "manual"
+        value: 0.0
+        samples: []
+        status: "unmeasured"
+    })
+    let json = anvil.quality.render_report_json(header, records)
+    assert json.contains("\"title\": \"Quality benchmark\"")
+    assert json.contains("\"runId\": \"run-1\"")
+    assert json.contains("\"commit\": \"499ee8e\"")
+    assert json.contains("\"os\": \"Windows 11\"")
+    assert json.contains("\"gpu\": null")
+    assert json.contains("\"fixtureRevision\": \"quality-2026-12-27-r1\"")
+    assert json.contains("synthetic \\\"quoted\\\" note")
+    assert json.contains("\"caseId\":\"startup_long_chat_light\"")
+    assert json.contains("\"samples\":[")
+    assert json.contains("233.5")
+    assert json.contains("\"status\":\"unmeasured\"")
+
+    let markdown = anvil.quality.render_report_markdown(header, records.clone())
+    assert markdown.contains("# Quality benchmark")
+    assert markdown.contains("| startup_long_chat_light | first_handle_ms | ms | 233.5 | 3 |")
+    assert markdown.contains("| pass |")
+    assert markdown.contains("| live_screen_reader | narrator_review | manual |")
+    assert markdown.contains("| unmeasured |")
+    assert markdown.contains("GPU: \n")
+
+    let quoted = anvil.quality.json_quote("tab\tnewline\nslash\\quote\"")
+    assert quoted == "\"tab\\tnewline\\nslash\\\\quote\\\"\""
+    assert anvil.quality.group_digits(1000) == "1,000"
+    assert anvil.quality.group_digits(999) == "999"
+    assert anvil.quality.group_digits(1234567) == "1,234,567"
+}

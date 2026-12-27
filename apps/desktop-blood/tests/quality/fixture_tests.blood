@@ -1,0 +1,226 @@
+namespace anvil.tests.quality
+
+priv fn mini_fixture_text() -> str {
+    let text = ""
+    text.push("version=2\n")
+    text.push("revision=quality-mini-r1\n")
+    text.push("thread_id=thread-mini\n")
+    text.push("title=Mini quality fixture\n")
+    text.push("turn_count=2\n")
+    text.push("model_id=opencode-go/deepseek-v4.1-flash\n")
+    text.push("variant_count=1\n")
+    text.push("variant.0.prompt=Prompt for turn {n}.\n")
+    text.push("variant.0.answer=Answer {n} with [1] and `code`.\n")
+    text.push("variant.0.sources=1\n")
+    text.push("variant.0.memory_citations=0\n")
+    text.push("variant.0.artifact_mime=\n")
+    text.push("variant.0.artifact_title=\n")
+    text.push("variant.0.artifact=\n")
+    text.push("tail_turn_id=turn-mini-live\n")
+    text.push("tail_item_id=item-mini-live\n")
+    text.push("tail_prompt=Stream the mini tail.\n")
+    text.push("tail_initial=Initial tail text.\n")
+    text.push("burst_count=2\n")
+    text.push("burst_chunk=Chunk {n}.\n")
+    text
+}
+
+priv fn parse_rejects(text: str) -> bool {
+    try {
+        let _ = anvil.quality.parse_fixture(text)?
+        false
+    } catch {
+        _ => true
+    }
+}
+
+test "quality long chat fixture parses deterministically with all 12 mixed variants" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/quality/long_chat_1000.txt")?
+        let fixture = anvil.quality.parse_fixture(raw)?
+        assert fixture.version == 2
+        assert fixture.revision == "quality-2026-12-27-r1"
+        assert fixture.turn_count == 1000
+        assert fixture.variants.len() == 12
+        assert fixture.declared_variant_count == 12
+        assert fixture.thread_id == "thread-quality-long"
+        assert fixture.title == "Long conversation quality fixture (1,000 mixed turns)"
+        assert fixture.model_id == "opencode-go/deepseek-v4.1-flash"
+        assert fixture.tail_turn_id == "turn-quality-live"
+        assert fixture.tail_item_id == "item-quality-live"
+        assert fixture.burst_count == 120
+        assert fixture.burst_chunk == "Segment {n} keeps its exact order and text after the burst."
+        assert anvil.quality.validate_fixture(fixture).len() == 0
+
+        let second = anvil.quality.parse_fixture(raw)?
+        assert anvil.quality.fixture_digest(fixture) == anvil.quality.fixture_digest(second)
+        assert anvil.quality.content_digest(fixture)? == anvil.quality.content_digest(second)?
+        assert anvil.quality.fixture_manifest(fixture)? == anvil.quality.fixture_manifest(second)?
+        assert anvil.quality.fnv1a64("") == 14695981039346656037u64
+        assert anvil.quality.hex_u64(0) == "0000000000000000"
+        assert anvil.quality.hex_u64(255) == "00000000000000ff"
+        assert anvil.quality.hex_u64(14695981039346656037u64) == "cbf29ce484222325"
+    }
+}
+
+test "quality fixture covers mixed content, sources, memory citations and artifacts" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/quality/long_chat_1000.txt")?
+        let fixture = anvil.quality.parse_fixture(raw)?
+        let coverage = anvil.quality.variant_coverage(fixture)
+        assert coverage.len() == 12
+        assert coverage[0] == 84
+        assert coverage[3] == 84
+        assert coverage[4] == 83
+        assert coverage[11] == 83
+        let sum: u64 = 0
+        for count in coverage {
+            assert count >= 83
+            sum += count
+        }
+        assert sum == 1000
+
+        let mix = anvil.quality.fixture_mix(fixture)
+        assert mix.total == 1000
+        assert mix.with_sources == 83
+        assert mix.with_memory_citations == 83
+        assert mix.with_artifacts == 83
+        assert mix.total_sources == 83
+        assert mix.total_memory_citations == 83
+        assert mix.rich_answer_turns >= 400
+        assert mix.rich_answer_turns < 1000
+
+        let first = anvil.quality.turn_at(fixture, 1)?
+        assert first.ordinal == 1
+        assert first.id == "turn-thread-quality-long-1"
+        assert first.parent_id is .None
+        assert first.variant_index == 0
+        assert first.prompt == "Explain why a long conversation timeline should only mount visible turns (1)."
+        assert first.answer.contains("Turn 1 uses plain prose")
+        assert first.answer.contains("\nA second short paragraph")
+        assert first.artifact_mime is .None
+
+        let sixth = anvil.quality.turn_at(fixture, 6)?
+        assert sixth.variant_index == 5
+        assert sixth.sources == 1
+        assert sixth.answer.contains("[1]")
+        assert sixth.answer.contains("Turn 6 cites")
+
+        let code_turn = anvil.quality.turn_at(fixture, 9)?
+        assert code_turn.variant_index == 8
+        assert code_turn.answer.contains(r"$E = mc^2$")
+        assert code_turn.answer.contains("```math")
+
+        let diagram = anvil.quality.turn_at(fixture, 10)?
+        assert diagram.variant_index == 9
+        assert diagram.answer.contains("graph TD")
+        assert diagram.answer.contains("Prompt 10")
+
+        let artifact = anvil.quality.turn_at(fixture, 11)?
+        assert artifact.variant_index == 10
+        assert artifact.artifact_mime is .Some("text/html")
+        assert artifact.artifact_title is .Some("Checklist 11")
+        assert artifact.artifact is .Some("<div class=\"checklist\"><p>Turn 11</p><button type=\"button\">Continue</button></div>")
+
+        let multilingual = anvil.quality.turn_at(fixture, 12)?
+        assert multilingual.variant_index == 11
+        assert multilingual.memory_citations == 1
+        assert multilingual.answer.contains("مرحبا 世界")
+        assert multilingual.answer.contains("🚀")
+        assert multilingual.answer.contains("combined") == false
+        assert multilingual.answer.len() > 180
+
+        let last = anvil.quality.turn_at(fixture, 1000)?
+        assert last.id == "turn-thread-quality-long-1000"
+        assert last.parent_id is .Some("turn-thread-quality-long-999")
+        assert last.variant_index == 3
+        assert last.answer.contains("fn turn_1000")
+        assert last.prompt == "Show a small code block for turn 1000."
+    }
+}
+
+test "quality fixture streaming tail is lossless across ordered burst chunks" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/quality/long_chat_1000.txt")?
+        let fixture = anvil.quality.parse_fixture(raw)?
+        let deltas = anvil.quality.burst_deltas(fixture)
+        assert deltas.len() == 120
+        assert deltas[0] == " Segment 1 keeps its exact order and text after the burst."
+        let expected = anvil.quality.expected_tail_after_burst(fixture)
+        assert expected.starts_with(fixture.tail_initial)
+        assert expected.ends_with("Segment 120 keeps its exact order and text after the burst.")
+        let total_delta: u64 = 0
+        for delta in deltas {
+            assert delta.starts_with(" ")
+            total_delta += delta.len()
+        }
+        assert expected.len() == fixture.tail_initial.len() + total_delta
+        assert expected.len() > 7000
+
+        let sse = anvil.quality.tail_events_sse(fixture, fixture.tail_initial)
+        assert sse.contains("\"type\":\"turn/started\"")
+        assert sse.contains("\"type\":\"item/agentMessage/delta\"")
+        assert sse.contains("\"delta\":\"The streaming tail is already visible while the rest of the answer keeps arriving.\"")
+        assert sse.contains("\"status\":\"completed\"")
+        assert sse.contains("thread-quality-long")
+        let escaped = anvil.quality.json_quote("quote \" and \\ slash\nline")
+        assert escaped == "\"quote \\\" and \\\\ slash\\nline\""
+    }
+}
+
+test "quality fixture rejects malformed, missing, invalid and out of range inputs" {
+    let valid = mini_fixture_text()
+    let mini = anvil.quality.parse_fixture(valid)?
+    assert mini.turn_count == 2
+    assert anvil.quality.validate_fixture(mini).len() == 0
+    let one = anvil.quality.turn_at(mini, 1)?
+    assert one.sources == 1
+    let two = anvil.quality.turn_at(mini, 2)?
+    assert two.parent_id is .Some("turn-thread-mini-1")
+
+    assert parse_rejects(valid.replace("version=2", "version=3"))
+    assert parse_rejects(valid.replace("variant_count=1", "variant_count=2"))
+    assert parse_rejects(valid.replace("turn_count=2", "turn_count=0"))
+    assert parse_rejects(valid.replace("turn_count=2", "turn_count=many"))
+    assert parse_rejects(valid.replace("variant.0.prompt=Prompt for turn {n}.\n", ""))
+    assert parse_rejects(valid.replace("burst_count=2", "burst_count=0"))
+    assert parse_rejects(valid.replace("burst_chunk=Chunk {n}.", "burst_chunk=Chunk."))
+    assert parse_rejects(valid.replace("variant.0.answer=Answer {n} with [1] and `code`.", "variant.0.answer="))
+    assert parse_rejects(valid.replace("variant.0.artifact_mime=", "variant.0.artifact_mime=text/html"))
+    assert parse_rejects(valid.replace("tail_turn_id=turn-mini-live", "tail_turn_id=item-mini-live"))
+
+    let out_of_range_low = try {
+        let _ = anvil.quality.turn_at(mini, 0)?
+        false
+    } catch {
+        _ => true
+    }
+    assert out_of_range_low
+    let out_of_range_high = try {
+        let _ = anvil.quality.turn_at(mini, 3)?
+        false
+    } catch {
+        _ => true
+    }
+    assert out_of_range_high
+
+    // validate_fixture independently reports each invariant defect.
+    let broken = anvil.quality.LongChatFixture {
+        version: 2
+        revision: ""
+        declared_variant_count: 0
+        thread_id: ""
+        title: ""
+        turn_count: 0
+        model_id: ""
+        variants: []
+        tail_turn_id: ""
+        tail_item_id: ""
+        tail_prompt: ""
+        tail_initial: ""
+        burst_count: 0
+        burst_chunk: "chunk"
+    }
+    let issues = anvil.quality.validate_fixture(broken)
+    assert issues.len() >= 8
+}
