@@ -1,8 +1,11 @@
-# Optional isolated test snapshot. No Git operations or linked checkouts.
+# Mandatory isolated worker snapshot. No Git operations or linked checkouts.
 # Example: ./scripts/blood/lane.ps1 transport -Dependencies schema
 param(
     [Parameter(Mandatory)][string]$Lane,
-    [string[]]$Dependencies = @()
+    [string[]]$Dependencies = @(),
+    [ValidateSet('check','test')][string]$Verb = 'test',
+    [string[]]$Filters = @(),
+    [switch]$PlanOnly
 )
 $ErrorActionPreference = 'Stop'
 & "$PSScriptRoot/preflight.ps1"
@@ -32,19 +35,43 @@ function Copy-BloodInput([string]$Relative) {
 foreach ($part in 'package.blood','package.lock','src/contracts',"tests/$Lane","fixtures/$Lane") {
     Copy-BloodInput $part
 }
-foreach ($name in @($Lane) + $Dependencies) {
-    if ($name -eq 'lead') { Copy-BloodInput 'src/kernel' }
-    else { Copy-BloodInput "src/$name" }
+# Follow actual namespace references, including transitive implementation
+# references. Integration prerequisites with no source reference stay out.
+$seen = @{}
+function Add-BloodModule([string]$Name) {
+    if ($seen.ContainsKey($Name)) { return }
+    $seen[$Name] = $true
+    $dir = if ($Name -eq 'lead') { 'kernel' } else { $Name }
+    Copy-BloodInput "src/$dir"
+    Copy-BloodInput "fixtures/$Name"
+    $dirs = @("$app/src/$dir")
+    if ($Name -eq $Lane) { $dirs += "$app/tests/$Lane" }
+    foreach ($folder in $dirs) {
+        if (!(Test-Path -LiteralPath $folder)) { continue }
+        foreach ($file in Get-ChildItem -LiteralPath $folder -Recurse -Filter *.blood) {
+            $code = [IO.File]::ReadAllText($file.FullName) -replace '(?m)//.*$', ''
+            foreach ($ref in [regex]::Matches($code,'\banvil\.([a-z]+)\b')) {
+                $dep = $ref.Groups[1].Value
+                if ($dep -cin $allowed) { Add-BloodModule $dep }
+            }
+        }
+    }
 }
-if ($Lane -ne 'lead') {
-    # Test compilation needs a valid package entry without the integrated kernel.
-    Copy-BloodInput 'src/kernel/main.blood'
+foreach ($name in @($Lane) + $Dependencies) { Add-BloodModule $name }
+if (!$seen.ContainsKey('lead')) {
+    "namespace anvil.main`npub fn main() -> u8 { 0 }" | Set-Content -Encoding ascii "$app/test_entry.blood"
 }
+if ($Verb -eq 'test' -and !$Filters.Count) { $Filters = @("tests/$Lane") }
+Write-Output "Isolation $Lane [$($seen.Keys -join ',')] $Verb $Filters"
+if ($PlanOnly) { return }
+
 $fixtures = 'apps/desktop/crates/anvil-client/tests/fixtures'
 $dest = Join-Path $base $fixtures
 [IO.Directory]::CreateDirectory((Split-Path -Parent $dest)) | Out-Null
 Copy-Item -LiteralPath $fixtures -Destination $dest -Recurse
-Write-Output "Isolated test snapshot $app"
+$record = Join-Path $base 'verification.txt'
+"$Lane $Verb $Filters modules=$($seen.Keys -join ',') queued" | Set-Content -Encoding ascii $record
+Write-Output "Isolated $Verb snapshot $app"
 $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1'
 & $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
 $env:Path = "$PWD\target\blood-check\bin;$PWD\target\blood-check\llvm\bin;$env:Path"
@@ -56,8 +83,10 @@ try {
     if (!$held) { throw 'Build slot timeout' }
     Push-Location $app
     try {
-        & blood test "tests/$Lane"
+        "started $(Get-Date -Format o)" | Add-Content $record
+        & blood $Verb @Filters
         $result = $LASTEXITCODE
+        "exit=$result $(Get-Date -Format o)" | Add-Content $record
     } finally { Pop-Location }
 } finally {
     if ($held) { $mutex.ReleaseMutex() }

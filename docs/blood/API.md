@@ -419,3 +419,14 @@ The script copies selected inputs and reference fixtures under a fresh ignored
 target/blood-check/runs/lane-* directory and uses the same build mutex.
 Supply all transitive dependencies. Results are provisional. The full
 verify.ps1 gate remains mandatory. No production declarations changed.
+
+## Revision 2.2 mandatory worker isolation
+
+Supersedes optional isolation above. Follow WORKER.md for worker commands.
+Only the lead runs verify.ps1 or run.ps1 check --integrated and
+run.ps1 test --integrated. Bare check and test fail closed. Checks take a
+lane selector, tests retain their original path and filter arguments.
+Dependencies follow transitive anvil namespace references in source and
+tests. Explicit -Dependencies remains available for indirect references.
+The same build mutex protects native compilation. New snapshots log queue,
+start and exit under target/blood-check/runs/lane-*/verification.txt.

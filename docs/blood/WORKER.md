@@ -24,3 +24,13 @@ full checks and linking. Continue writing while awaiting access.
 Report by ID with completed requirements, changed files, public interfaces,
 registration calls, commands, test counts/results, failures, dependencies,
 evidence and limitations. Never claim completion without evidence.
+
+## Mandatory isolation from revision 2.2
+
+Use ./scripts/blood/run.ps1 check src/L and ./scripts/blood/run.ps1 test tests/L
+or a single tests/L/file.blood. Replace L with your own lane. No bare check,
+test, direct Blood, linking, --integrated or verify.ps1 for workers. The wrapper
+snapshots your source and tests, referenced modules and fixtures under target.
+Report the Isolation line and results. Missing dynamic dependencies can be
+included with ./scripts/blood/lane.ps1 L -Dependencies schema,transport.
+Preserve in-flight invocations. Use isolation on every subsequent invocation.

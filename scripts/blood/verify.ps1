@@ -10,11 +10,11 @@ Set-Location $root
 & ./scripts/blood/preflight.ps1
 if ($LASTEXITCODE -ne 0) { Write-Error 'preflight failed'; exit 1 }
 Write-Output "== blood check =="
-& ./scripts/blood/run.ps1 check
+& ./scripts/blood/run.ps1 check --integrated
 $check = $LASTEXITCODE
 Write-Output "check exit: $check"
 Write-Output "== blood test =="
-& ./scripts/blood/run.ps1 test
+& ./scripts/blood/run.ps1 test --integrated
 $test = $LASTEXITCODE
 Write-Output "test exit: $test"
 $build = 0

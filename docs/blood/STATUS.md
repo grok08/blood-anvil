@@ -119,3 +119,32 @@ routing tests passed. Worker results remain unreviewed. No production row passed
 Optional isolated verification added. ./scripts/blood/lane.ps1 lead executed
 eight tests with eight passes and zero cached. The source tree remains shared.
 Schema and transport test probes observed. Other receipts remain unconfirmed.
+
+## Revision 2.2 isolation rollout
+
+All 18 workers received non-interrupting steering. All 18 snapshot plans
+resolved. Transport includes schema. Other plans currently require only
+their own module and shared contracts. Snapshot observed means a non-preview
+build input exists, including queued work. It does not prove execution or pass.
+Earlier invocations retain their original behavior.
+
+| Lane | Notification | Snapshot plan | Non-preview snapshot |
+|---|---|---|---|
+| host | steered | resolved | observed |
+| schema | steered | resolved | observed |
+| transport | steered | resolved | unconfirmed |
+| runtime | steered | resolved | observed |
+| shell | steered | resolved | observed |
+| composer | steered | resolved | observed |
+| chat | steered | resolved | observed |
+| rich | steered | resolved | unconfirmed |
+| answers | steered | resolved | observed |
+| history | steered | resolved | observed |
+| memory | steered | resolved | observed |
+| files | steered | resolved | observed |
+| artifacts | steered | resolved | observed |
+| services | steered | resolved | observed |
+| preferences | steered | resolved | unconfirmed |
+| compare | steered | resolved | unconfirmed |
+| quality | steered | resolved | unconfirmed |
+| release | steered | resolved | observed |

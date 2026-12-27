@@ -3,7 +3,7 @@
 # and MSVC CRT, and runs Blood from apps/desktop-blood with the pinned tools.
 #
 # Usage (from the repository root):
-#   ./scripts/blood/run.ps1 check
+#   ./scripts/blood/run.ps1 check src/host
 #   ./scripts/blood/run.ps1 test tests/host
 #   ./scripts/blood/run.ps1 build -o "..\..\target\blood-check\anvil-blood.exe"
 #   ./scripts/blood/run.ps1 pkg lock --offline
@@ -14,6 +14,20 @@ if ($args.Count -lt 1) { Write-Error 'usage: run.ps1 <check|test|build|run|lint|
 $Verb = [string]$args[0]
 $Rest = @()
 if ($args.Count -gt 1) { $Rest = @($args[1..($args.Count - 1)]) }
+if ($Verb -in 'test','check') {
+    if ($Rest.Count -and $Rest[0] -eq '--integrated') {
+        $Rest = @($Rest | Select-Object -Skip 1)
+    } else {
+        $paths = @($Rest | Where-Object { $_ -match '^(?:\.[\\/])?(tests|src)[\\/]' })
+        if ($paths.Count -ne 1 -or $paths[0] -match '\.\.' -or $paths[0] -notmatch '^(?:\.[\\/])?(tests|src)[\\/]([a-z]+)(?:[\\/]|$)') {
+            throw 'Worker command requires tests/<lane> or src/<lane>. Only lead may use --integrated.'
+        }
+        $lane = $Matches[2]
+        if ($Verb -eq 'check') { $Rest = @($Rest | Where-Object { $_ -ne $paths[0] }) }
+        & "$PSScriptRoot/lane.ps1" -Lane $lane -Verb $Verb -Filters $Rest
+        exit $LASTEXITCODE
+    }
+}
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1'
 if (-not (Test-Path -LiteralPath $vs)) { Write-Error "Visual Studio developer shell not found: $vs"; exit 70 }
