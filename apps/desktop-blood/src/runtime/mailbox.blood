@@ -1,0 +1,145 @@
+namespace anvil.runtime
+
+// Bounded command queue, backend inbox and worker-pool bridge state.
+// All queues are owned by the UI/runtime state (or by the worker adapter
+// through explicit pop/take calls); no lock is held during transport I/O.
+
+pub const COMMAND_QUEUE_CAPACITY: u64 = 64
+pub const MAX_INBOX_MESSAGES: u64 = 1024
+pub const WORKER_CONCURRENCY: u64 = 8
+pub const MAX_MESSAGES_PER_POLL: u64 = 64
+
+pub struct Mailbox {
+    queue: std.VecDeque<anvil.contracts.BackendMsg>
+    capacity: u64
+    closed: bool = false
+}
+
+pub fn Mailbox.new(capacity: u64) -> Mailbox {
+    Mailbox { queue: std.VecDeque.new<anvil.contracts.BackendMsg>(), capacity: capacity }
+}
+
+pub fn Mailbox.capacity(m: Mailbox) -> u64 { m.capacity }
+pub fn Mailbox.len(m: Mailbox) -> u64 { m.queue.len() }
+pub fn Mailbox.is_empty(m: Mailbox) -> bool { m.queue.is_empty() }
+pub fn Mailbox.is_closed(m: Mailbox) -> bool { m.closed }
+pub fn Mailbox.is_full(m: Mailbox) -> bool { m.queue.len() >= m.capacity }
+pub fn Mailbox.remaining(m: Mailbox) -> u64 { m.capacity.saturating_sub(m.queue.len()) }
+pub fn Mailbox.is_disconnected(m: Mailbox) -> bool { m.closed && m.queue.is_empty() }
+
+pub fn Mailbox.try_push(mut m: Mailbox, message: anvil.contracts.BackendMsg) -> bool {
+    if m.closed || m.queue.len() >= m.capacity { return false }
+    m.queue.push_back(message.clone())
+    true
+}
+
+pub fn Mailbox.pop(mut m: Mailbox) -> Option<anvil.contracts.BackendMsg> {
+    m.queue.pop_front()
+}
+
+pub fn Mailbox.drain(mut m: Mailbox, limit: u64) -> Vec<anvil.contracts.BackendMsg> {
+    let out = Vec.new<anvil.contracts.BackendMsg>()
+    let count = 0
+    while count < limit {
+        match m.queue.pop_front() {
+            .Some(message) => out.push(message)
+            .None => break
+        }
+        count += 1
+    }
+    out
+}
+
+pub fn Mailbox.close(mut m: Mailbox) {
+    m.closed = true
+}
+
+pub struct CommandQueue {
+    queue: std.VecDeque<anvil.contracts.Command>
+    capacity: u64
+    closed: bool = false
+}
+
+pub fn CommandQueue.new(capacity: u64) -> CommandQueue {
+    CommandQueue { queue: std.VecDeque.new<anvil.contracts.Command>(), capacity: capacity }
+}
+
+pub fn CommandQueue.capacity(q: CommandQueue) -> u64 { q.capacity }
+pub fn CommandQueue.len(q: CommandQueue) -> u64 { q.queue.len() }
+pub fn CommandQueue.is_empty(q: CommandQueue) -> bool { q.queue.is_empty() }
+pub fn CommandQueue.is_closed(q: CommandQueue) -> bool { q.closed }
+pub fn CommandQueue.remaining(q: CommandQueue) -> u64 { q.capacity.saturating_sub(q.queue.len()) }
+
+pub fn CommandQueue.try_push(mut q: CommandQueue, command: anvil.contracts.Command) -> bool {
+    if q.closed || q.queue.len() >= q.capacity { return false }
+    q.queue.push_back(command.clone())
+    true
+}
+
+pub fn CommandQueue.pop(mut q: CommandQueue) -> Option<anvil.contracts.Command> {
+    q.queue.pop_front()
+}
+
+pub fn CommandQueue.close(mut q: CommandQueue) {
+    q.closed = true
+}
+
+pub fn CommandQueue.clear(mut q: CommandQueue) -> u64 {
+    let removed = q.queue.len()
+    q.queue.clear()
+    removed
+}
+
+pub struct WorkerPool {
+    pub queue: CommandQueue
+    pub concurrency: u64
+    pub active: u64 = 0
+    pub shutdown: bool = false
+}
+
+pub fn WorkerPool.new() -> WorkerPool {
+    WorkerPool { queue: CommandQueue.new(COMMAND_QUEUE_CAPACITY), concurrency: WORKER_CONCURRENCY }
+}
+
+pub fn WorkerPool.with_limits(queue_capacity: u64, concurrency: u64) -> WorkerPool {
+    WorkerPool { queue: CommandQueue.new(queue_capacity), concurrency: concurrency }
+}
+
+pub fn WorkerPool.is_shutdown(p: WorkerPool) -> bool { p.shutdown }
+pub fn WorkerPool.queued(p: WorkerPool) -> u64 { p.queue.len() }
+pub fn WorkerPool.active(p: WorkerPool) -> u64 { p.active }
+pub fn WorkerPool.available(p: WorkerPool) -> u64 {
+    if p.shutdown { return 0 }
+    p.concurrency.saturating_sub(p.active)
+}
+
+pub fn WorkerPool.try_submit(mut p: WorkerPool, command: anvil.contracts.Command) -> bool {
+    if p.shutdown { return false }
+    p.queue.try_push(command)
+}
+
+pub fn WorkerPool.take_next(mut p: WorkerPool) -> Option<anvil.contracts.Command> {
+    if p.shutdown || p.active >= p.concurrency { return .None }
+    match p.queue.pop() {
+        .Some(command) => {
+            p.active += 1
+            .Some(command)
+        }
+        .None => Option.None
+    }
+}
+
+pub fn WorkerPool.finish_one(mut p: WorkerPool) -> bool {
+    if p.active == 0 { return false }
+    p.active -= 1
+    true
+}
+
+pub fn WorkerPool.shutdown(mut p: WorkerPool) -> u64 {
+    if p.shutdown { return 0 }
+    p.shutdown = true
+    let dropped = p.queue.clear()
+    p.queue.close()
+    p.active = 0
+    dropped
+}

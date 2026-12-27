@@ -1,0 +1,421 @@
+namespace anvil.runtime
+
+// Application runtime state: connection generation, selected scope, pending
+// requests, live per-thread turn state, bounded inbox/queue and poll.
+
+pub struct StreamRecord {
+    pub thread_id: str
+    pub seq: u64
+    pub event: anvil.contracts.TurnEvent
+}
+
+pub struct AppState {
+    pub runtime: RuntimeState
+    pub turn_state: TurnState
+    pub selected_thread_id: Option<str> = .None
+    pub scope: anvil.contracts.Scope
+    pub health: Option<anvil.contracts.Health> = .None
+    pub catalog: Option<anvil.contracts.ModelCatalog> = .None
+    pub last_fault: Option<anvil.contracts.Fault> = .None
+    pub last_reply_owner: Option<anvil.contracts.Feature> = .None
+    pub last_reply_request_id: Option<u64> = .None
+    pub last_reply_tag: str = ""
+    pub last_stream: Option<StreamRecord> = .None
+    pub running_thread_ids: Set<str> = Set.new()
+    pub awaiting_approval_thread_ids: Set<str> = Set.new()
+    pub now_secs: f64 = 0.0
+    pub continuation_due: Option<f64> = .None
+}
+
+pub fn AppState.new() -> AppState {
+    AppState {
+        runtime: RuntimeState.new()
+        turn_state: TurnState.new()
+        scope: anvil.contracts.Scope { server: "", generation: 0 }
+    }
+}
+
+pub fn AppState.with_runtime(runtime: RuntimeState) -> AppState {
+    AppState {
+        runtime: runtime.clone()
+        turn_state: TurnState.new()
+        scope: anvil.contracts.Scope { server: "", generation: 0 }
+    }
+}
+
+pub fn AppState.set_now(mut s: AppState, now_secs: f64) {
+    s.now_secs = now_secs
+}
+
+pub fn AppState.connect(mut s: AppState, url: str) -> u64 fails { anvil.contracts.Fault } {
+    let generation = RuntimeState.connect(mut s.runtime, url)?
+    let origin = match s.runtime.server_url {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+    let _retired = s.turn_state.retire_all_live()
+    s.selected_thread_id = .None
+    s.scope = anvil.contracts.Scope { server: origin, generation: generation }
+    s.health = .None
+    s.catalog = .None
+    s.last_fault = .None
+    s.last_reply_owner = .None
+    s.last_reply_request_id = .None
+    s.last_reply_tag = ""
+    s.last_stream = .None
+    s.running_thread_ids.clear()
+    s.awaiting_approval_thread_ids.clear()
+    s.continuation_due = .None
+    generation
+}
+
+pub fn AppState.select_thread(mut s: AppState, thread_id: Option<str>) -> bool {
+    if opt_str_equal(s.selected_thread_id, thread_id) { return false }
+    s.selected_thread_id = match thread_id {
+        .Some(value) => Option.Some(value.clone())
+        .None => Option.None
+    }
+    s.scope.thread_id = match thread_id {
+        .Some(value) => Option.Some(value.clone())
+        .None => Option.None
+    }
+    true
+}
+
+pub fn AppState.issue(mut s: AppState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, thread_id: Option<str>, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    RuntimeState.issue(mut s.runtime, owner, op, thread_id, entity)?
+}
+
+pub fn AppState.issue_scoped(mut s: AppState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, scope: anvil.contracts.Scope, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    RuntimeState.issue_scoped(mut s.runtime, owner, op, scope, entity)?
+}
+
+pub fn AppState.submit(mut s: AppState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, thread_id: Option<str>, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    RuntimeState.submit(mut s.runtime, owner, op, thread_id, entity)?
+}
+
+pub fn AppState.submit_scoped(mut s: AppState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, scope: anvil.contracts.Scope, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    RuntimeState.submit_scoped(mut s.runtime, owner, op, scope, entity)?
+}
+
+pub fn AppState.inject_backend(mut s: AppState, message: anvil.contracts.BackendMsg) -> bool {
+    RuntimeState.inject_backend(mut s.runtime, message)
+}
+
+pub fn AppState.schedule_at(mut s: AppState, due_at: f64, work: ScheduledWork) -> u64 {
+    RuntimeState.schedule_at(mut s.runtime, due_at, work)
+}
+
+pub fn AppState.has_pending_approvals(s: AppState, thread_id: str) -> bool {
+    TurnState.has_pending_approvals(s.turn_state, thread_id)
+}
+
+fn app_sync_turn_flags(mut s: AppState) {
+    s.running_thread_ids.clear()
+    s.awaiting_approval_thread_ids.clear()
+    let ids = s.turn_state.turns.keys()
+    for i in 0..ids.len() {
+        let thread_id = ids[i].clone()
+        let running = false
+        let awaiting = false
+        match s.turn_state.turns.get_view(thread_id.clone()) {
+            .Some(live) => {
+                running = live.status == .Running && !live.final_status_applied
+                awaiting = live.has_pending_approvals()
+            }
+            .None => {}
+        }
+        if running {
+            let _inserted = s.running_thread_ids.insert(thread_id.clone())
+        }
+        if awaiting {
+            let _inserted = s.awaiting_approval_thread_ids.insert(thread_id.clone())
+        }
+    }
+}
+
+priv fn app_retire_thread_streams(mut s: AppState, thread_id: str, keep_request_id: u64) {
+    let ids = s.runtime.active_requests.keys()
+    for i in 0..ids.len() {
+        let id = ids[i].clone()
+        if id != keep_request_id {
+            let retire = false
+            match s.runtime.active_requests.get_view(id) {
+                .Some(pending) => {
+                    let same_thread = false
+                    match pending.thread_id {
+                        .Some(tid) => same_thread = tid == thread_id
+                        .None => {}
+                    }
+                    if (pending.kind == .StreamStart || pending.kind == .StreamSteer) && same_thread {
+                        retire = true
+                    }
+                }
+                .None => {}
+            }
+            if retire {
+                let _cancelled = RuntimeState.cancel_stream(mut s.runtime, id)
+                let _retired = RuntimeState.retire_request(mut s.runtime, id)
+            }
+        }
+    }
+}
+
+pub fn AppState.apply(mut s: AppState, message: anvil.contracts.BackendMsg) -> bool {
+    let now = s.now_secs
+    AppState.apply_at(mut s, message, now)
+}
+
+pub fn AppState.apply_at(mut s: AppState, message: anvil.contracts.BackendMsg, now_secs: f64) -> bool {
+    let current_generation = s.runtime.generation
+    if message.key.scope.generation != current_generation { return false }
+    let request_id = message.key.request_id
+    let message_owner = message.owner
+    if !s.runtime.is_request_active(request_id) {
+        match message.reply {
+            .Closed { .. } => {
+                let _stale = s.runtime.stream_registry.remove(request_id)
+            }
+            _ => {}
+        }
+        return false
+    }
+    if !RuntimeState.message_matches(s.runtime, request_id, message) { return false }
+    let pending = match RuntimeState.pending_request(s.runtime, request_id) {
+        .Some(value) => value
+        .None => return false
+    }
+
+    match message.reply {
+        .Accepted(start_seq) => {
+            if pending.accepted { return false }
+            if pending.kind != .StreamStart && pending.kind != .StreamSteer { return false }
+            let thread_id = match opt_str_clone(pending.thread_id) {
+                .Some(value) => value
+                .None => return false
+            }
+            let base = if start_seq > 0 { start_seq } else { pending.start_seq }
+            if base == 0 { return false }
+            app_retire_thread_streams(mut s, thread_id.clone(), request_id)
+            let last = RuntimeState.stream_sequence(s.runtime, thread_id.clone())
+            let next_mark = base.saturating_sub(1)
+            let install = match last {
+                .Some(value) => next_mark > value
+                .None => true
+            }
+            if install {
+                RuntimeState.record_stream_sequence(mut s.runtime, thread_id.clone(), next_mark)
+            }
+            let is_start = pending.kind == .StreamStart
+            let prompt = pending.prompt.clone()
+            let model_id = pending.model_id.clone()
+            let updated = PendingRequest {
+                accepted: true
+                start_seq: base
+                ..pending
+            }
+            s.runtime.active_requests.insert(request_id, updated)
+            if is_start {
+                let _accepted = s.turn_state.accept_turn(thread_id.clone(), prompt, model_id)
+            } else {
+                let _accepted = s.turn_state.accept_steer(thread_id.clone(), prompt, model_id, base)
+            }
+            RuntimeState.record_applied(mut s.runtime)
+            s.last_reply_owner = .Some(message_owner)
+            s.last_reply_request_id = .Some(request_id)
+            s.last_reply_tag = "accepted"
+            app_sync_turn_flags(mut s)
+            true
+        }
+        .Packet { seq, event } => {
+            if !pending.accepted { return false }
+            if pending.kind != .StreamStart && pending.kind != .StreamSteer { return false }
+            if seq == 0 { return false }
+            let thread_id = match opt_str_clone(pending.thread_id) {
+                .Some(value) => value
+                .None => return false
+            }
+            match RuntimeState.stream_sequence(s.runtime, thread_id.clone()) {
+                .Some(last) => {
+                    if seq <= last { return false }
+                }
+                .None => {}
+            }
+            let event_turn = turn_event_turn_id(event)
+            match pending.turn_id {
+                .Some(bound) => {
+                    match event_turn {
+                        .Some(candidate) => {
+                            if candidate != bound { return false }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+            if !s.turn_state.apply_event(thread_id.clone(), seq, event, now_secs) { return false }
+            RuntimeState.record_stream_sequence(mut s.runtime, thread_id.clone(), seq)
+            RuntimeState.record_applied(mut s.runtime)
+            if pending.turn_id.is_none() {
+                match event_turn {
+                    .Some(turn_id) => {
+                        let updated = PendingRequest { turn_id: .Some(turn_id), ..pending }
+                        s.runtime.active_requests.insert(request_id, updated)
+                    }
+                    .None => {}
+                }
+            }
+            s.last_reply_owner = .Some(message_owner)
+            s.last_reply_request_id = .Some(request_id)
+            s.last_reply_tag = "packet"
+            s.last_stream = .Some(StreamRecord { thread_id: thread_id, seq: seq, event: event.clone() })
+            app_sync_turn_flags(mut s)
+            true
+        }
+        .Closed { seq, error } => {
+            if !pending.accepted { return false }
+            if pending.kind != .StreamStart && pending.kind != .StreamSteer { return false }
+            let thread_id = match opt_str_clone(pending.thread_id) {
+                .Some(value) => value
+                .None => return false
+            }
+            let _retired = RuntimeState.retire_request(mut s.runtime, request_id)
+            RuntimeState.record_applied(mut s.runtime)
+            let failed_stream = false
+            match error {
+                .Some(fault) => {
+                    let message = fault.message.clone()
+                    failed_stream = s.turn_state.fail_stream(thread_id.clone(), message)
+                }
+                .None => {
+                    let completed = false
+                    match s.turn_state.turn(thread_id.clone()) {
+                        .Some(live) => completed = live.completion_received() || live.final_status_applied
+                        .None => {}
+                    }
+                    if !completed {
+                        failed_stream = s.turn_state.fail_stream(thread_id.clone(), "event stream ended without a matching `turn/completed` event.")
+                    }
+                }
+            }
+            let _sequence = seq
+            let _failed = failed_stream
+            s.last_reply_owner = .Some(message_owner)
+            s.last_reply_request_id = .Some(request_id)
+            s.last_reply_tag = "closed"
+            app_sync_turn_flags(mut s)
+            true
+        }
+        .Failed(fault) => {
+            let _retired = RuntimeState.retire_request(mut s.runtime, request_id)
+            RuntimeState.record_applied(mut s.runtime)
+            s.last_fault = .Some(fault.clone())
+            s.last_reply_owner = .Some(message_owner)
+            s.last_reply_request_id = .Some(request_id)
+            s.last_reply_tag = "failed"
+            app_sync_turn_flags(mut s)
+            true
+        }
+        .Health(health) => {
+            let _retired = RuntimeState.retire_request(mut s.runtime, request_id)
+            RuntimeState.record_applied(mut s.runtime)
+            s.health = .Some(health.clone())
+            s.last_reply_owner = .Some(message_owner)
+            s.last_reply_request_id = .Some(request_id)
+            s.last_reply_tag = "health"
+            true
+        }
+        .Models(catalog) => {
+            let _retired = RuntimeState.retire_request(mut s.runtime, request_id)
+            RuntimeState.record_applied(mut s.runtime)
+            s.catalog = .Some(catalog.clone())
+            s.last_reply_owner = .Some(message_owner)
+            s.last_reply_request_id = .Some(request_id)
+            s.last_reply_tag = "models"
+            true
+        }
+        _ => {
+            let _retired = RuntimeState.retire_request(mut s.runtime, request_id)
+            RuntimeState.record_applied(mut s.runtime)
+            s.last_reply_owner = .Some(message_owner)
+            s.last_reply_request_id = .Some(request_id)
+            s.last_reply_tag = "reply"
+            true
+        }
+    }
+}
+
+pub fn AppState.poll(mut s: AppState, now_secs: f64) -> bool {
+    s.now_secs = now_secs
+    s.continuation_due = .None
+    let changed = false
+
+    let count = 0u64
+    while count < MAX_MESSAGES_PER_POLL {
+        match RuntimeState.pop_inbox(mut s.runtime) {
+            .Some(message) => {
+                if AppState.apply_at(mut s, message, now_secs) {
+                    changed = true
+                }
+            }
+            .None => break
+        }
+        count += 1
+    }
+    if !s.runtime.inbox.is_empty() {
+        s.continuation_due = .Some(now_secs)
+    }
+
+    let more_due = true
+    while more_due {
+        match RuntimeState.take_due(mut s.runtime, now_secs) {
+            .Some(work) => {
+                match work {
+                    .Apply(message) => {
+                        if AppState.apply_at(mut s, message, now_secs) {
+                            changed = true
+                        }
+                    }
+                    .Submit(command) => {
+                        if command.key.scope.generation == s.runtime.generation {
+                            if !RuntimeState.try_submit(mut s.runtime, command.clone()) {
+                                s.last_fault = .Some(anvil.contracts.Fault { kind: .Runtime, message: "worker command queue is full" })
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            }
+            .None => more_due = false
+        }
+    }
+
+    if s.turn_state.step(now_secs) {
+        changed = true
+        app_sync_turn_flags(mut s)
+    }
+    changed
+}
+
+pub fn AppState.next_deadline(s: AppState) -> Option<f64> {
+    let best: Option<f64> = .None
+    let runtime_deadline = RuntimeState.next_deadline(s.runtime)
+    let turn_deadline = TurnState.next_deadline(s.turn_state)
+    let candidates = [runtime_deadline, turn_deadline, s.continuation_due]
+    for i in 0..candidates.len() {
+        match candidates[i] {
+            .Some(due) => {
+                if due.is_finite() {
+                    match best {
+                        .Some(current) => {
+                            if due < current { best = .Some(due) }
+                        }
+                        .None => best = .Some(due)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    best
+}

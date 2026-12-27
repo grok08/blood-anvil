@@ -1,0 +1,133 @@
+namespace anvil.tests.runtime
+
+priv fn startup_result(args: [str], env_server: Option<str>, saved: Option<str>) -> Result<anvil.runtime.StartupConfig, anvil.contracts.Fault> {
+    try { anvil.runtime.resolve_startup(args, env_server, saved)? }
+}
+
+priv fn startup_ok(args: [str], env_server: Option<str>, saved: Option<str>) -> anvil.runtime.StartupConfig {
+    match startup_result(args, env_server, saved) {
+        .Ok(config) => config
+        .Err(_) => {
+            assert false
+            anvil.runtime.StartupConfig { server_url: "", host_args: [], deterministic: false }
+        }
+    }
+}
+
+priv fn startup_message(args: [str], env_server: Option<str>, saved: Option<str>) -> str {
+    match startup_result(args, env_server, saved) {
+        .Ok(_) => ""
+        .Err(fault) => fault.message.clone()
+    }
+}
+
+priv fn startup_should_reject(args: [str], env_server: Option<str>, saved: Option<str>) -> bool {
+    match startup_result(args, env_server, saved) {
+        .Ok(_) => false
+        .Err(_) => true
+    }
+}
+
+test "startup precedence preserves host flags and canonical slashes" {
+    let args = ["--server", "http://127.0.0.1:4010/", "--scene", "empty", "--snap", "empty.png", "--tree", "empty.json", "--settle", "--at", "2", "--realtime", "--help"]
+    let config = startup_ok(args, .Some("http://127.0.0.1:4020"), .Some("http://127.0.0.1:4030"))
+    assert config.server_url == "http://127.0.0.1:4010"
+    assert config.deterministic
+    assert config.host_args.len() == 11
+    assert config.host_args[0] == "--scene"
+    assert config.host_args[1] == "empty"
+    assert config.host_args[10] == "--help"
+
+    let equals = startup_ok(["--server=http://127.0.0.1:4011", "--scene=empty"], .Some("http://127.0.0.1:4020"), .None)
+    assert equals.server_url == "http://127.0.0.1:4011"
+    assert equals.host_args.len() == 1
+    assert equals.host_args[0] == "--scene=empty"
+    assert equals.deterministic
+
+    assert startup_should_reject(["--settle"], .Some("http://localhost:4020//"), .Some("http://127.0.0.1:4030"))
+}
+
+test "startup environment and saved preference precedence" {
+    let env_config = startup_ok(["--settle"], .Some("http://localhost:4020/"), .Some("http://127.0.0.1:4030"))
+    assert env_config.server_url == "http://localhost:4020"
+    assert !env_config.deterministic
+    let pref_config = startup_ok([], .None, .Some("http://[::1]:4030/"))
+    assert pref_config.server_url == "http://[::1]:4030"
+    let default_config = startup_ok([], .None, .None)
+    assert default_config.server_url == "http://127.0.0.1:3001"
+    let scene_default = startup_ok(["--scene", "theme-dark"], .None, .None)
+    assert scene_default.server_url == "http://127.0.0.1:3001"
+    assert scene_default.deterministic
+}
+
+test "startup rejects malformed endpoints without echoing input" {
+    let rejected = [
+        "https://127.0.0.1:3001",
+        "http://10.0.0.5:3001",
+        "http://example.test:3001",
+        "http://user:secret@127.0.0.1:3001",
+        "http://127.0.0.1:3001/api",
+        "http://127.0.0.1:3001/?token=secret",
+        "http://127.0.0.1:3001/#frag",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1",
+        "http://localhost:abc",
+        "ftp://127.0.0.1:3001",
+        "",
+    ]
+    for i in 0..rejected.len() {
+        let endpoint: str = rejected[i].clone()
+        let message = startup_message(["--server", endpoint], .None, .None)
+        assert message.contains("invalid server endpoint")
+        assert !message.contains("secret")
+        assert !message.contains("example.test")
+        assert !message.contains("token")
+    }
+    let env_message = startup_message([], .Some("http://user:secret@127.0.0.1:3001"), .None)
+    assert env_message.contains("invalid server endpoint")
+    assert !env_message.contains("secret")
+    let saved_message = startup_message([], .None, .Some("https://127.0.0.1:3001"))
+    assert saved_message.contains("invalid server endpoint")
+}
+
+test "startup server flags reject duplicates and missing or empty values" {
+    let missing = startup_message(["--server"], .None, .None)
+    assert missing.contains("`--server` requires a value")
+    let missing_scene = startup_message(["--server", "--scene", "empty"], .None, .None)
+    assert missing_scene.contains("`--server` requires a value")
+    let empty_flag = startup_message(["--server="], .None, .None)
+    assert empty_flag.contains("value must not be empty")
+    let empty_value = startup_message(["--server", ""], .None, .None)
+    assert empty_value.contains("value must not be empty")
+    let duplicate = startup_message(["--server=http://127.0.0.1:3001", "--server", "http://127.0.0.1:3002"], .None, .None)
+    assert duplicate.contains("only be specified once")
+    let duplicate_reverse = startup_message(["--server", "http://127.0.0.1:3001", "--server=http://127.0.0.1:3002"], .None, .None)
+    assert duplicate_reverse.contains("only be specified once")
+    let parsed = match try { anvil.runtime.parse_server_args(["--server", "http://127.0.0.1:3001", "--tree", "tree.json"])? } {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            anvil.runtime.ParsedArgs {}
+        }
+    }
+    assert parsed.server == .Some("http://127.0.0.1:3001")
+    assert parsed.host_args.len() == 2
+    assert parsed.host_args[0] == "--tree"
+    let origin = match try { anvil.runtime.validate_server_origin("http://127.0.0.1:3001/")? } {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+    assert origin == "http://127.0.0.1:3001"
+    let selected = match try { anvil.runtime.select_server_url(.None, .None, .None)? } {
+        .Ok(value) => value
+        .Err(_) => {
+            assert false
+            ""
+        }
+    }
+    assert selected == "http://127.0.0.1:3001"
+}

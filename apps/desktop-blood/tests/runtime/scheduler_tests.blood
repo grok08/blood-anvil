@@ -1,0 +1,272 @@
+namespace anvil.tests.runtime
+
+priv fn prose_text(updates: Vec<anvil.runtime.SchedulerUpdate>) -> str {
+    let out: str = ""
+    for i in 0..updates.len() {
+        match updates[i] {
+            .Prose { delta, .. } => out.push(delta.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn tool_text(updates: Vec<anvil.runtime.SchedulerUpdate>) -> str {
+    let out: str = ""
+    for i in 0..updates.len() {
+        match updates[i] {
+            .Tool { delta, .. } => out.push(delta.clone())
+            _ => {}
+        }
+    }
+    out
+}
+
+test "clock is injected and advances deterministically" {
+    let clock = anvil.runtime.FakeClock.new(1.5)
+    assert clock.now() == 1.5
+    clock.advance(0.25)
+    assert clock.now() == 1.75
+    clock.set(0.0)
+    assert clock.now() == 0.0
+}
+
+test "reasoning is immediate and prose paces at 22 chars per frame" {
+    let s = anvil.runtime.StreamScheduler.new()
+    let reasoning = s.push_reasoning("r1", 0, "Evaluating SQLite WAL")
+    assert reasoning.len() == 1
+    match reasoning[0] {
+        .Reasoning { item_id, summary_index, delta } => {
+            assert item_id == "r1"
+            assert summary_index == 0
+            assert delta == "Evaluating SQLite WAL"
+        }
+        _ => assert false
+    }
+    assert s.push_reasoning("r1", 1, "").len() == 0
+    assert s.next_deadline().is_none()
+
+    let text = "a".repeat(66)
+    let head = s.push_prose("m1", text, 0.0)
+    assert head.len() == 0
+    let deadline = s.next_deadline() ?? 0.0
+    assert (deadline - 0.01667).abs() < 1e-9
+    let first = s.step(0.01667)
+    assert prose_text(first) == "a".repeat(22)
+    assert s.buffered_prose_chars() == 44
+    let second = s.step(0.03334)
+    assert prose_text(second) == "a".repeat(22)
+    let third = s.step(0.05001)
+    assert prose_text(third) == "a".repeat(22)
+    assert s.buffered_prose_chars() == 0
+    assert s.next_deadline().is_none()
+}
+
+test "elapsed frame scaling tracks time and caps at six frames" {
+    let s = anvil.runtime.StreamScheduler.new()
+    let pushed = s.push_prose("m1", "x".repeat(400), 0.0)
+    assert pushed.len() == 0
+    let first = s.step(0.01667 * 3.0)
+    assert prose_text(first).len() == 66
+    assert s.buffered_prose_chars() == 400 - 66
+    let second = s.step(0.01667 * 13.0)
+    assert prose_text(second).len() == 132
+    assert s.buffered_prose_chars() == 400 - 66 - 132
+    assert s.next_deadline().is_some()
+}
+
+test "prose buffer is bounded to 20000 UTF-16 units and releases excess immediately" {
+    let s = anvil.runtime.StreamScheduler.new()
+    let payload = "x".repeat(21_500)
+    let released = s.push_prose("m1", payload, 0.0)
+    assert prose_text(released).len() == 1_500
+    assert s.buffered_prose_chars() == 20_000
+    assert s.next_deadline().is_some()
+    assert prose_text(s.flush_all()).len() == 20_000
+    assert s.buffered_prose_chars() == 0
+    assert s.next_deadline().is_none()
+}
+
+test "tool only batches flush at the 50 ms deadline" {
+    let s = anvil.runtime.StreamScheduler.new()
+    assert s.push_tool_output("t1", "line 1\n", 0.0).len() == 0
+    assert s.push_tool_output("t1", "line 2\n", 0.0).len() == 0
+    assert s.push_tool_output("t2", "done", 0.0).len() == 0
+    assert s.push_tool_output("t1", "", 0.0).len() == 0
+    let deadline = s.next_deadline() ?? 0.0
+    assert (deadline - 0.050).abs() < 1e-9
+    assert s.step(0.049).len() == 0
+    let flushed = s.step(0.0500001)
+    assert flushed.len() == 2
+    match flushed[0] {
+        .Tool { item_id, delta } => {
+            assert item_id == "t1"
+            assert delta == "line 1\nline 2\n"
+        }
+        _ => assert false
+    }
+    match flushed[1] {
+        .Tool { item_id, delta } => {
+            assert item_id == "t2"
+            assert delta == "done"
+        }
+        _ => assert false
+    }
+    assert s.next_deadline().is_none()
+    assert s.step(1.0).len() == 0
+}
+
+test "tool output flushes independently of pending prose" {
+    let s = anvil.runtime.StreamScheduler.new()
+    assert s.push_prose("m1", "p".repeat(100), 0.0).len() == 0
+    assert s.push_tool_output("t1", "ready\n", 0.0).len() == 0
+    let frame1 = s.step(0.01667)
+    assert prose_text(frame1).len() == 22
+    assert tool_text(frame1).len() == 0
+    let frame2 = s.step(0.03334)
+    assert prose_text(frame2).len() == 22
+    assert tool_text(frame2).len() == 0
+    let tool = s.step(0.050)
+    assert tool_text(tool) == "ready\n"
+    assert prose_text(tool).len() == 0
+    assert s.buffered_prose_chars() == 56
+    let deadline = s.next_deadline() ?? 0.0
+    assert deadline > 0.050
+}
+
+test "unicode boundaries and UTF-16 budget keep emoji intact" {
+    let options = anvil.runtime.SchedulerOptions { chars_per_frame: 1, ..anvil.runtime.SchedulerOptions.default() }
+    let s = anvil.runtime.StreamScheduler.with_options(options)
+    let text = "a😀bc🚀d"
+    assert s.push_prose("m1", text, 0.0).len() == 0
+    assert s.buffered_prose_chars() == 8
+    let expected = ["a", "😀", "b", "c", "🚀", "d"]
+    let expected_units: [u64; 6] = [7, 5, 4, 3, 1, 0]
+    for i in 0..expected.len() {
+        let updates = s.step(0.01667 * (i.to_f64() + 1.0))
+        let emitted = prose_text(updates)
+        assert emitted == expected[i]
+        assert s.buffered_prose_chars() == expected_units[i]
+    }
+    assert s.next_deadline().is_none()
+
+    let bounded_options = anvil.runtime.SchedulerOptions { max_prose_buffer_chars: 1, ..anvil.runtime.SchedulerOptions.default() }
+    let bounded = anvil.runtime.StreamScheduler.with_options(bounded_options)
+    let immediate = bounded.push_prose("m1", "😀", 0.0)
+    assert prose_text(immediate) == "😀"
+    assert bounded.buffered_prose_chars() == 0
+    assert bounded.next_deadline().is_none()
+
+    let straddle_options = anvil.runtime.SchedulerOptions { max_prose_buffer_chars: 5, ..anvil.runtime.SchedulerOptions.default() }
+    let straddle = anvil.runtime.StreamScheduler.with_options(straddle_options)
+    assert prose_text(straddle.push_prose("m1", "a😀bc", 0.0)).len() == 0
+    assert straddle.buffered_prose_chars() == 5
+    assert prose_text(straddle.push_prose("m1", "d", 0.0)) == "a"
+    assert straddle.buffered_prose_chars() == 5
+    let flushed = prose_text(straddle.flush_all())
+    assert flushed == "😀bcd"
+}
+
+test "replacement discard drops only the replaced item pending prose" {
+    let s = anvil.runtime.StreamScheduler.new()
+    let draft = "provisional answer that will be replaced"
+    let other = "other item text"
+    let _p1 = s.push_prose("draft", draft, 0.0)
+    let _p2 = s.push_prose("other", other, 0.0)
+    assert s.buffered_prose_chars() == 55
+    assert s.discard_prose("draft")
+    assert s.buffered_prose_chars() == 15
+    assert !s.discard_prose("missing")
+    assert prose_text(s.flush_all()) == other
+    let _p3 = s.push_prose("draft", "corrected answer", 0.0)
+    assert prose_text(s.step(0.01667)) == "corrected answer"
+    let empty = anvil.runtime.StreamScheduler.new()
+    let _p4 = empty.push_prose("draft", "provisional text", 0.0)
+    assert empty.next_deadline().is_some()
+    assert empty.discard_prose("draft")
+    assert empty.buffered_prose_chars() == 0
+    assert empty.next_deadline().is_none()
+    assert prose_text(empty.step(1.0)) == ""
+}
+
+test "hidden flush releases pending output and resolves completion barrier once" {
+    let s = anvil.runtime.StreamScheduler.new()
+    let _p = s.push_prose("m1", "pending prose", 0.0)
+    let _t = s.push_tool_output("t1", "pending tool\n", 0.0)
+    let drained = s.drain_before(0.0)
+    assert tool_text(drained) == "pending tool\n"
+    assert prose_text(drained) == ""
+    assert !s.take_completion_ready()
+    let hidden = s.set_hidden(true)
+    assert prose_text(hidden) == "pending prose"
+    assert s.buffered_prose_chars() == 0
+    assert s.take_completion_ready()
+    assert !s.take_completion_ready()
+    assert s.next_deadline().is_none()
+    assert s.is_hidden()
+    assert prose_text(s.push_prose("m2", " new prose", 0.0)) == " new prose"
+    assert tool_text(s.push_tool_output("t2", "new tool", 0.0)) == "new tool"
+    assert s.push_reasoning("r1", 0, "new reasoning").len() == 1
+    assert s.next_deadline().is_none()
+    assert s.step(1.0).len() == 0
+    assert s.set_hidden(false).len() == 0
+    assert !s.is_hidden()
+}
+
+test "completion barrier flushes within eight frames and applies once" {
+    let s = anvil.runtime.StreamScheduler.new()
+    let payload = "z".repeat(4_000)
+    let _p = s.push_prose("m1", payload, 0.0)
+    let drained = s.drain_before(0.0)
+    assert drained.len() == 0
+    assert !s.take_completion_ready()
+    let emitted = ""
+    for frame in 1..=7 {
+        let updates = s.step(0.01667 * frame.to_f64())
+        emitted.push(prose_text(updates))
+        assert !s.take_completion_ready()
+    }
+    assert emitted.len() < payload.len()
+    let final_updates = s.step(0.01667 * 8.0)
+    emitted.push(prose_text(final_updates))
+    assert s.take_completion_ready()
+    assert !s.take_completion_ready()
+    assert emitted == payload
+    assert s.buffered_prose_chars() == 0
+    assert s.next_deadline().is_none()
+
+    let empty = anvil.runtime.StreamScheduler.new()
+    let immediate = empty.drain_before(0.0)
+    assert immediate.len() == 0
+    assert empty.take_completion_ready()
+    assert !empty.take_completion_ready()
+    assert empty.next_deadline().is_none()
+}
+
+test "empty and drained queues have no idle deadline" {
+    let s = anvil.runtime.StreamScheduler.new()
+    assert s.next_deadline().is_none()
+    assert s.step(0.0).len() == 0
+    let _r = s.push_reasoning("r1", 0, "thinking")
+    assert s.next_deadline().is_none()
+    assert s.step(0.0).len() == 0
+    let _p = s.push_prose("m1", "short", 0.0)
+    let deadline = s.next_deadline() ?? -1.0
+    assert deadline > 0.0
+    let updates = s.step(deadline)
+    assert prose_text(updates) == "short"
+    assert s.buffered_prose_chars() == 0
+    assert s.next_deadline().is_none()
+    assert prose_text(s.step(10.0)) == ""
+    let _t = s.push_tool_output("t1", "out", 11.0)
+    let tool_deadline = s.next_deadline() ?? -1.0
+    assert (tool_deadline - 11.05).abs() < 1e-9
+    assert tool_text(s.step(tool_deadline)) == "out"
+    assert s.next_deadline().is_none()
+    assert s.step(12.0).len() == 0
+    let _p2 = s.push_prose("m2", "pending", 12.0)
+    assert s.next_deadline().is_some()
+    let _f = s.flush_all()
+    assert s.next_deadline().is_none()
+    assert s.step(13.0).len() == 0
+}

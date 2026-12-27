@@ -1,0 +1,830 @@
+namespace anvil.runtime
+
+// Live per-thread turn reducer. Stream pacing is delegated to one
+// StreamScheduler per live thread; visible text changes only through
+// scheduled updates or atomic replacements.
+
+pub struct LiveItem {
+    pub id: str
+    pub role: Option<anvil.contracts.ItemDisplayRole> = .None
+    pub kind: Option<anvil.contracts.TurnItemKind> = .None
+    pub started: bool = false
+    pub completed: bool = false
+    pub text: str = ""
+    pub summaries: Map<u64, str>
+    pub tool_output: str = ""
+}
+
+pub fn LiveItem.summary(i: LiveItem, summary_index: u64) -> Option<str> {
+    i.summaries.get_cloned(summary_index)
+}
+
+pub struct LiveArtifact {
+    pub id: str
+    pub item_id: str
+    pub mime_type: str
+    pub title: str
+    pub content: str = ""
+    pub complete: bool = false
+}
+
+pub fn LiveArtifact.preview(a: LiveArtifact) -> Option<str> {
+    if a.complete { .Some(a.content.clone()) } else { .None }
+}
+
+pub struct PendingApproval {
+    pub approval_id: str
+    pub item_id: str
+    pub server: str
+    pub tool_name: str
+    pub args_preview: str
+    pub reason: str
+}
+
+pub struct PendingCompletion {
+    pub status: anvil.contracts.TurnCompletionStatus
+    pub usage: Option<anvil.contracts.TokenUsage> = .None
+    pub error: Option<anvil.contracts.TurnError> = .None
+}
+
+pub struct PendingTurn {
+    pub thread_id: str
+    pub prompt: str
+    pub model_id: str
+}
+
+pub struct LiveTurn {
+    pub thread_id: str
+    pub turn_id: str
+    pub user_text: str = ""
+    pub requested_model_id: Option<str> = .None
+    pub stream_seq: u64 = 0
+    pub client_message_id: Option<str> = .None
+    pub resolved_model_id: Option<str> = .None
+    pub escalated_from_model_id: Option<str> = .None
+    pub route: Option<anvil.contracts.RouteDecision> = .None
+    pub stage: Option<anvil.contracts.TurnStage> = .Some(.Routing)
+    pub stage_detail: Option<str> = .None
+    pub status: anvil.contracts.TurnStatus = .Running
+    pub usage: Option<anvil.contracts.TokenUsage> = .None
+    pub error: Option<anvil.contracts.TurnError> = .None
+    pub items: Vec<LiveItem> = []
+    pub item_index: Map<str, u64> = Map.new()
+    pub sources: Map<u32, anvil.contracts.SourceRecord> = Map.new()
+    pub memory_citations: Vec<anvil.contracts.MemoryCitation> = []
+    pub attempts: Vec<anvil.contracts.AttemptRecord> = []
+    pub followups: Vec<str> = []
+    pub artifacts: Vec<LiveArtifact> = []
+    pub artifact_index: Map<str, u64> = Map.new()
+    pub pending_approvals: Vec<PendingApproval> = []
+    pub approval_index: Map<str, u64> = Map.new()
+    pub resolving_approvals: Vec<str> = []
+    pub final_status_applied: bool = false
+    pub stream_failed: bool = false
+    pub pending_completion: Option<PendingCompletion> = .None
+}
+
+priv fn new_live_turn(thread_id: str, turn_id: str, stream_seq: u64) -> LiveTurn {
+    LiveTurn {
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        stream_seq: stream_seq
+        items: []
+        item_index: Map.new()
+        sources: Map.new()
+        memory_citations: []
+        attempts: []
+        followups: []
+        artifacts: []
+        artifact_index: Map.new()
+        pending_approvals: []
+        approval_index: Map.new()
+        resolving_approvals: []
+    }
+}
+
+pub fn LiveTurn.item(t: LiveTurn, item_id: str) -> Option<view LiveItem> {
+    match t.item_index.lookup(item_id) {
+        .Some(index) => t.items.get_view(index)
+        .None => Option.None
+    }
+}
+
+pub fn LiveTurn.artifact(t: LiveTurn, artifact_id: str) -> Option<view LiveArtifact> {
+    match t.artifact_index.lookup(artifact_id) {
+        .Some(index) => t.artifacts.get_view(index)
+        .None => Option.None
+    }
+}
+
+pub fn LiveTurn.source(t: LiveTurn, source_id: u32) -> Option<view anvil.contracts.SourceRecord> {
+    t.sources.get_view(source_id)
+}
+
+pub fn LiveTurn.pending_approval(t: LiveTurn, approval_id: str) -> Option<view PendingApproval> {
+    match t.approval_index.lookup(approval_id) {
+        .Some(index) => t.pending_approvals.get_view(index)
+        .None => Option.None
+    }
+}
+
+pub fn LiveTurn.has_pending_approval(t: LiveTurn, approval_id: str) -> bool {
+    t.approval_index.contains(approval_id)
+}
+
+pub fn LiveTurn.has_pending_approvals(t: LiveTurn) -> bool {
+    !t.pending_approvals.is_empty()
+}
+
+pub fn LiveTurn.completion_received(t: LiveTurn) -> bool {
+    t.pending_completion.is_some() || t.final_status_applied
+}
+
+pub fn LiveTurn.is_approval_resolving(t: LiveTurn, approval_id: str) -> bool {
+    t.resolving_approvals.contains(approval_id)
+}
+
+pub fn LiveTurn.begin_approval_resolution(mut t: LiveTurn, approval_id: str) -> bool {
+    if t.final_status_applied || !t.approval_index.contains(approval_id) || t.resolving_approvals.contains(approval_id) {
+        return false
+    }
+    t.resolving_approvals.push(approval_id.clone())
+    true
+}
+
+pub fn LiveTurn.complete_approval_resolution(mut t: LiveTurn, approval_id: str) -> bool {
+    let changed = false
+    let kept = Vec.new<str>()
+    for i in 0..t.resolving_approvals.len() {
+        if t.resolving_approvals[i] == approval_id {
+            changed = true
+        } else {
+            kept.push(t.resolving_approvals[i].clone())
+        }
+    }
+    t.resolving_approvals = kept
+    if remove_pending_approval(mut t, approval_id) {
+        changed = true
+    }
+    changed
+}
+
+pub fn LiveTurn.cancel_approval_resolution(mut t: LiveTurn, approval_id: str) -> bool {
+    let kept = Vec.new<str>()
+    let removed = false
+    for i in 0..t.resolving_approvals.len() {
+        if t.resolving_approvals[i] == approval_id {
+            removed = true
+        } else {
+            kept.push(t.resolving_approvals[i].clone())
+        }
+    }
+    t.resolving_approvals = kept
+    removed
+}
+
+priv fn remove_pending_approval(mut t: LiveTurn, approval_id: str) -> bool {
+    if !t.approval_index.contains(approval_id) { return false }
+    let kept = Vec.new<PendingApproval>()
+    for i in 0..t.pending_approvals.len() {
+        if t.pending_approvals[i].approval_id != approval_id {
+            kept.push(PendingApproval {
+                approval_id: t.pending_approvals[i].approval_id.clone()
+                item_id: t.pending_approvals[i].item_id.clone()
+                server: t.pending_approvals[i].server.clone()
+                tool_name: t.pending_approvals[i].tool_name.clone()
+                args_preview: t.pending_approvals[i].args_preview.clone()
+                reason: t.pending_approvals[i].reason.clone()
+            })
+        }
+    }
+    t.pending_approvals = kept
+    t.approval_index.clear()
+    for i in 0..t.pending_approvals.len() {
+        t.approval_index.insert(t.pending_approvals[i].approval_id.clone(), i)
+    }
+    true
+}
+
+priv fn ensure_item(mut t: LiveTurn, item_id: str) -> u64 {
+    match t.item_index.lookup(item_id) {
+        .Some(index) => index
+        .None => {
+            let index = t.items.len()
+            t.items.push(LiveItem {
+                id: item_id.clone()
+                summaries: Map.new()
+            })
+            t.item_index.insert(item_id.clone(), index)
+            index
+        }
+    }
+}
+
+priv fn ensure_artifact(mut t: LiveTurn, artifact_id: str, item_id: str, mime_type: str, title: str) -> u64 {
+    match t.artifact_index.lookup(artifact_id) {
+        .Some(index) => index
+        .None => {
+            let index = t.artifacts.len()
+            t.artifacts.push(LiveArtifact {
+                id: artifact_id.clone()
+                item_id: item_id.clone()
+                mime_type: mime_type.clone()
+                title: title.clone()
+            })
+            t.artifact_index.insert(artifact_id.clone(), index)
+            index
+        }
+    }
+}
+
+priv fn apply_final(mut t: LiveTurn, move pending: PendingCompletion) -> bool {
+    if t.final_status_applied { return false }
+    t.status = match pending.status {
+        .Completed => .Completed
+        .Interrupted => .Interrupted
+        .Failed => .Failed
+    }
+    t.usage = pending.usage
+    t.error = pending.error
+    t.final_status_applied = true
+    t.pending_approvals.clear()
+    t.approval_index.clear()
+    t.resolving_approvals.clear()
+    true
+}
+
+priv fn apply_updates(mut t: LiveTurn, move updates: Vec<SchedulerUpdate>) -> bool {
+    let changed = false
+    for update in move updates {
+        match update {
+            .Prose { item_id, delta } => {
+                if !delta.is_empty() {
+                    let index = ensure_item(mut t, item_id)
+                    t.items[index].text.push(delta)
+                    changed = true
+                }
+            }
+            .Reasoning { item_id, summary_index, delta } => {
+                if !delta.is_empty() {
+                    let index = ensure_item(mut t, item_id)
+                    let previous: str = match t.items[index].summaries.remove(summary_index) {
+                        .Some(text) => text
+                        .None => ""
+                    }
+                    previous.push(delta)
+                    t.items[index].summaries.insert(summary_index, previous)
+                    changed = true
+                }
+            }
+            .Tool { item_id, delta } => {
+                if !delta.is_empty() {
+                    let index = ensure_item(mut t, item_id)
+                    t.items[index].tool_output.push(delta)
+                    changed = true
+                }
+            }
+        }
+    }
+    changed
+}
+
+priv fn event_identity(event: anvil.contracts.TurnEvent) -> Option<(str, str)> {
+    match event {
+        .TurnStarted { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .TurnStage { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .ItemStarted { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .AgentMessageDelta { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .AgentMessageReplace { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .ReasoningSummaryDelta { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .ToolOutputDelta { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .ArtifactDelta { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .ItemCompleted { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .SourceRegistered { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .MemoryApplied { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .AttemptRecorded { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .Followups { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .ApprovalRequired { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .ApprovalResolved { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .TurnCompleted { thread_id, turn_id, .. } => Option.Some((thread_id.clone(), turn_id.clone()))
+        .Unknown { .. } => Option.None
+    }
+}
+
+pub fn turn_event_thread_id(event: anvil.contracts.TurnEvent) -> Option<str> {
+    match event_identity(event) {
+        .Some(ids) => Option.Some(ids.0)
+        .None => Option.None
+    }
+}
+
+pub fn turn_event_turn_id(event: anvil.contracts.TurnEvent) -> Option<str> {
+    match event_identity(event) {
+        .Some(ids) => Option.Some(ids.1)
+        .None => Option.None
+    }
+}
+
+pub struct TurnState {
+    pub turns: Map<str, LiveTurn> = Map.new()
+    pub pending_turns: Map<str, PendingTurn> = Map.new()
+    pub schedulers: Map<str, StreamScheduler> = Map.new()
+    pub last_sequences: Map<str, u64> = Map.new()
+    pub hidden: bool = false
+}
+
+pub fn TurnState.new() -> TurnState {
+    TurnState {}
+}
+
+pub fn TurnState.is_hidden(s: TurnState) -> bool {
+    s.hidden
+}
+
+pub fn TurnState.turn(s: TurnState, thread_id: str) -> Option<view LiveTurn> {
+    s.turns.get_view(thread_id)
+}
+
+pub fn TurnState.pending_turn(s: TurnState, thread_id: str) -> Option<view PendingTurn> {
+    s.pending_turns.get_view(thread_id)
+}
+
+pub fn TurnState.pending_turn_count(s: TurnState) -> u64 {
+    s.pending_turns.len()
+}
+
+pub fn TurnState.turn_count(s: TurnState) -> u64 {
+    s.turns.len()
+}
+
+pub fn TurnState.last_sequence(s: TurnState, thread_id: str) -> Option<u64> {
+    s.last_sequences.get_cloned(thread_id)
+}
+
+pub fn TurnState.has_pending_approvals(s: TurnState, thread_id: str) -> bool {
+    match s.turns.get_view(thread_id) {
+        .Some(live) => live.has_pending_approvals()
+        .None => false
+    }
+}
+
+pub fn TurnState.begin_approval_resolution(mut s: TurnState, thread_id: str, approval_id: str) -> bool {
+    let live_opt = s.turns.remove(thread_id)
+    match live_opt {
+        .Some(live) => {
+            let updated = live
+            let ok = updated.begin_approval_resolution(approval_id)
+            s.turns.insert(thread_id.clone(), updated)
+            ok
+        }
+        .None => false
+    }
+}
+
+pub fn TurnState.complete_approval_resolution(mut s: TurnState, thread_id: str, approval_id: str) -> bool {
+    let live_opt = s.turns.remove(thread_id)
+    match live_opt {
+        .Some(live) => {
+            let updated = live
+            let ok = updated.complete_approval_resolution(approval_id)
+            s.turns.insert(thread_id.clone(), updated)
+            ok
+        }
+        .None => false
+    }
+}
+
+pub fn TurnState.cancel_approval_resolutions(mut s: TurnState) -> bool {
+    let ids = s.turns.keys()
+    let changed = false
+    for i in 0..ids.len() {
+        let thread_id = ids[i].clone()
+        let live_opt = s.turns.remove(thread_id)
+        match live_opt {
+            .Some(live) => {
+                let updated = live
+                let resolving = updated.resolving_approvals.clone()
+                for j in 0..resolving.len() {
+                    if updated.cancel_approval_resolution(resolving[j].clone()) {
+                        changed = true
+                    }
+                }
+                s.turns.insert(thread_id, updated)
+            }
+            .None => {}
+        }
+    }
+    changed
+}
+
+pub fn TurnState.accept_turn(mut s: TurnState, thread_id: str, prompt: str, model_id: str) -> bool {
+    s.pending_turns.insert(thread_id.clone(), PendingTurn {
+        thread_id: thread_id.clone()
+        prompt: prompt.clone()
+        model_id: model_id.clone()
+    })
+    true
+}
+
+pub fn TurnState.accept_steer(mut s: TurnState, thread_id: str, prompt: str, model_id: str, start_seq: u64) -> bool {
+    s.last_sequences.insert(thread_id.clone(), start_seq.saturating_sub(1))
+    match s.schedulers.remove(thread_id) {
+        .Some(scheduler) => {
+            let old = scheduler
+            old.dispose()
+        }
+        .None => {}
+    }
+    let _removed = s.turns.remove(thread_id)
+    s.pending_turns.insert(thread_id.clone(), PendingTurn {
+        thread_id: thread_id.clone()
+        prompt: prompt.clone()
+        model_id: model_id.clone()
+    })
+    true
+}
+
+pub fn TurnState.cancel_pending(mut s: TurnState, thread_id: str) -> bool {
+    match s.pending_turns.remove(thread_id) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn TurnState.remove_turn(mut s: TurnState, thread_id: str) -> bool {
+    let removed = match s.turns.remove(thread_id) {
+        .Some(_) => true
+        .None => false
+    }
+    match s.schedulers.remove(thread_id) {
+        .Some(scheduler) => {
+            let old = scheduler
+            old.dispose()
+        }
+        .None => {}
+    }
+    removed
+}
+
+pub fn TurnState.retire_all_live(mut s: TurnState) -> bool {
+    let changed = !s.turns.is_empty() || !s.pending_turns.is_empty()
+    let ids = s.schedulers.keys()
+    for i in 0..ids.len() {
+        match s.schedulers.remove(ids[i].clone()) {
+            .Some(scheduler) => {
+                let old = scheduler
+                old.dispose()
+            }
+            .None => {}
+        }
+    }
+    s.turns.clear()
+    s.pending_turns.clear()
+    changed
+}
+
+pub fn TurnState.apply_event(mut s: TurnState, thread_id: str, seq: u64, event: anvil.contracts.TurnEvent, now_secs: f64) -> bool {
+    match s.last_sequences.get_cloned(thread_id) {
+        .Some(last) => {
+            if seq <= last { return false }
+        }
+        .None => {}
+    }
+    s.last_sequences.insert(thread_id.clone(), seq)
+    let identity = match event_identity(event) {
+        .Some(ids) => ids
+        .None => return false
+    }
+    let event_thread = identity.0
+    let event_turn = identity.1
+    if event_thread != thread_id { return false }
+
+    let create_new = false
+    match s.turns.get_view(thread_id) {
+        .None => create_new = true
+        .Some(live) => {
+            if live.turn_id != event_turn {
+                if live.final_status_applied {
+                    create_new = true
+                } else {
+                    return false
+                }
+            }
+        }
+    }
+    if create_new {
+        match s.schedulers.remove(thread_id) {
+            .Some(scheduler) => {
+                let old = scheduler
+                old.dispose()
+            }
+            .None => {}
+        }
+        let _old_turn = s.turns.remove(thread_id)
+        let fresh = new_live_turn(thread_id, event_turn, seq)
+        match s.pending_turns.remove(thread_id) {
+            .Some(pending) => {
+                fresh.user_text = pending.prompt
+                fresh.requested_model_id = .Some(pending.model_id)
+            }
+            .None => {}
+        }
+        s.turns.insert(thread_id.clone(), fresh)
+        let scheduler = StreamScheduler.new()
+        if s.hidden {
+            let _ignored = scheduler.set_hidden(true)
+        }
+        s.schedulers.insert(thread_id.clone(), scheduler)
+    }
+
+    match s.turns.get_view(thread_id) {
+        .Some(live) => {
+            if live.completion_received() { return false }
+        }
+        .None => return false
+    }
+
+    let live = match s.turns.remove(thread_id) {
+        .Some(value) => value
+        .None => return false
+    }
+    let scheduler = match s.schedulers.remove(thread_id) {
+        .Some(value) => value
+        .None => {
+            s.turns.insert(thread_id.clone(), live)
+            return false
+        }
+    }
+    live.stream_seq = seq
+    let changed = apply_live_event(mut live, mut scheduler, event, now_secs)
+    s.schedulers.insert(thread_id.clone(), scheduler)
+    s.turns.insert(thread_id.clone(), live)
+    changed
+}
+
+priv fn apply_live_event(mut live: LiveTurn, mut scheduler: StreamScheduler, event: anvil.contracts.TurnEvent, now_secs: f64) -> bool {
+    match event {
+        .TurnStarted { client_message_id, resolved_model_id, escalated_from_model_id, route, .. } => {
+            live.client_message_id = .Some(client_message_id.clone())
+            live.route = .Some(route.clone())
+            live.resolved_model_id = resolved_model_id.clone()
+            live.escalated_from_model_id = escalated_from_model_id.clone()
+            true
+        }
+        .TurnStage { stage, detail, .. } => {
+            live.stage = .Some(stage)
+            live.stage_detail = detail.clone()
+            true
+        }
+        .ItemStarted { item_id, role, item_kind, .. } => {
+            let index = ensure_item(mut live, item_id.clone())
+            live.items[index].role = .Some(role)
+            live.items[index].kind = .Some(item_kind)
+            live.items[index].started = true
+            true
+        }
+        .AgentMessageDelta { item_id, delta, .. } => {
+            let _index = ensure_item(mut live, item_id.clone())
+            let updates = scheduler.push_prose(item_id.clone(), delta.clone(), now_secs)
+            apply_updates(mut live, move updates)
+            true
+        }
+        .AgentMessageReplace { item_id, text, .. } => {
+            let index = ensure_item(mut live, item_id.clone())
+            let _discarded = scheduler.discard_prose(item_id.clone())
+            live.items[index].text = text.clone()
+            true
+        }
+        .ReasoningSummaryDelta { item_id, summary_index, delta, .. } => {
+            let _index = ensure_item(mut live, item_id.clone())
+            let updates = scheduler.push_reasoning(item_id.clone(), summary_index, delta.clone())
+            let _changed = apply_updates(mut live, move updates)
+            true
+        }
+        .ToolOutputDelta { item_id, delta, .. } => {
+            let _index = ensure_item(mut live, item_id.clone())
+            let updates = scheduler.push_tool_output(item_id.clone(), delta.clone(), now_secs)
+            let _changed = apply_updates(mut live, move updates)
+            true
+        }
+        .ArtifactDelta { item_id, artifact_id, mime_type, title, delta, .. } => {
+            let _item = ensure_item(mut live, item_id.clone())
+            let index = ensure_artifact(mut live, artifact_id.clone(), item_id.clone(), mime_type.clone(), title.clone())
+            live.artifacts[index].content.push(delta)
+            true
+        }
+        .ItemCompleted { item_id, .. } => {
+            let index = ensure_item(mut live, item_id.clone())
+            live.items[index].completed = true
+            for i in 0..live.artifacts.len() {
+                if live.artifacts[i].item_id == item_id {
+                    live.artifacts[i].complete = true
+                }
+            }
+            true
+        }
+        .SourceRegistered { source, .. } => {
+            if !live.sources.contains(source.id) {
+                live.sources.insert(source.id, source.clone())
+            }
+            true
+        }
+        .MemoryApplied { citations, .. } => {
+            live.memory_citations = citations.clone()
+            true
+        }
+        .AttemptRecorded { attempt, .. } => {
+            live.attempts.push(attempt.clone())
+            true
+        }
+        .Followups { suggestions, .. } => {
+            live.followups = suggestions.clone()
+            true
+        }
+        .ApprovalRequired { item_id, approval_id, server, tool_name, args_preview, reason, .. } => {
+            let _index = ensure_item(mut live, item_id.clone())
+            if !live.approval_index.contains(approval_id) {
+                let index = live.pending_approvals.len()
+                live.pending_approvals.push(PendingApproval {
+                    approval_id: approval_id.clone()
+                    item_id: item_id.clone()
+                    server: server.clone()
+                    tool_name: tool_name.clone()
+                    args_preview: args_preview.clone()
+                    reason: reason.clone()
+                })
+                live.approval_index.insert(approval_id.clone(), index)
+            }
+            true
+        }
+        .ApprovalResolved { item_id, approval_id, .. } => {
+            let _index = ensure_item(mut live, item_id.clone())
+            let _removed = live.complete_approval_resolution(approval_id.clone())
+            true
+        }
+        .TurnCompleted { status, usage, error, .. } => {
+            live.pending_completion = .Some(PendingCompletion {
+                status: status
+                usage: usage.clone()
+                error: error.clone()
+            })
+            let updates = scheduler.drain_before(now_secs)
+            let _updated = apply_updates(mut live, move updates)
+            if scheduler.take_completion_ready() {
+                let pending = std.mem.replace(mut live.pending_completion, Option.None)
+                match pending {
+                    .Some(value) => {
+                        let _applied = apply_final(mut live, move value)
+                    }
+                    .None => {}
+                }
+            }
+            true
+        }
+        .Unknown { .. } => false
+    }
+}
+
+pub fn TurnState.step(mut s: TurnState, now_secs: f64) -> bool {
+    let changed = false
+    let ids = s.schedulers.keys()
+    for i in 0..ids.len() {
+        let thread_id = ids[i].clone()
+        let scheduler_opt = s.schedulers.remove(thread_id)
+        match scheduler_opt {
+            .Some(scheduler) => {
+                let local_scheduler = scheduler
+                let updates = local_scheduler.step(now_secs)
+                let ready = local_scheduler.take_completion_ready()
+                s.schedulers.insert(thread_id.clone(), local_scheduler)
+                let live_opt = s.turns.remove(thread_id)
+                match live_opt {
+                    .Some(live) => {
+                        let local_live = live
+                        if apply_updates(mut local_live, move updates) {
+                            changed = true
+                        }
+                        if ready {
+                            let pending = std.mem.replace(mut local_live.pending_completion, Option.None)
+                            match pending {
+                                .Some(value) => {
+                                    if apply_final(mut local_live, move value) {
+                                        changed = true
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        s.turns.insert(thread_id, local_live)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    changed
+}
+
+pub fn TurnState.set_hidden(mut s: TurnState, hidden: bool) -> bool {
+    if s.hidden == hidden { return false }
+    s.hidden = hidden
+    let changed = false
+    let ids = s.schedulers.keys()
+    for i in 0..ids.len() {
+        let thread_id = ids[i].clone()
+        let scheduler_opt = s.schedulers.remove(thread_id)
+        match scheduler_opt {
+            .Some(scheduler) => {
+                let local_scheduler = scheduler
+                let updates = local_scheduler.set_hidden(hidden)
+                let ready = local_scheduler.take_completion_ready()
+                s.schedulers.insert(thread_id.clone(), local_scheduler)
+                let live_opt = s.turns.remove(thread_id)
+                match live_opt {
+                    .Some(live) => {
+                        let local_live = live
+                        if apply_updates(mut local_live, move updates) {
+                            changed = true
+                        }
+                        if ready {
+                            let pending = std.mem.replace(mut local_live.pending_completion, Option.None)
+                            match pending {
+                                .Some(value) => {
+                                    if apply_final(mut local_live, move value) {
+                                        changed = true
+                                    }
+                                }
+                                .None => {}
+                            }
+                        }
+                        s.turns.insert(thread_id, local_live)
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    changed
+}
+
+pub fn TurnState.next_deadline(s: TurnState) -> Option<f64> {
+    let best: Option<f64> = .None
+    let values = s.schedulers.values_view()
+    for i in 0..values.len() {
+        match values[i].next_deadline() {
+            .Some(deadline) => {
+                if deadline.is_finite() {
+                    match best {
+                        .Some(current) => {
+                            if deadline < current { best = .Some(deadline) }
+                        }
+                        .None => best = .Some(deadline)
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    best
+}
+
+pub fn TurnState.fail_stream(mut s: TurnState, thread_id: str, message: str) -> bool {
+    let removed_pending = match s.pending_turns.remove(thread_id) {
+        .Some(_) => true
+        .None => false
+    }
+    let should_fail = false
+    match s.turns.get_view(thread_id) {
+        .Some(live) => should_fail = !live.final_status_applied && !live.completion_received()
+        .None => {}
+    }
+    if !should_fail { return removed_pending }
+
+    let flushed_updates = Vec.new<SchedulerUpdate>()
+    match s.schedulers.remove(thread_id) {
+        .Some(scheduler) => {
+            let local = scheduler
+            flushed_updates = local.flush_all()
+            local.dispose()
+        }
+        .None => {}
+    }
+    let live_opt = s.turns.remove(thread_id)
+    let live = match live_opt {
+        .Some(value) => value
+        .None => return removed_pending
+    }
+    let local_live = live
+    let _updated = apply_updates(mut local_live, move flushed_updates)
+    local_live.stream_failed = true
+    let failure = PendingCompletion {
+        status: .Failed
+        usage: .None
+        error: .Some(anvil.contracts.TurnError { code: "stream_error", message: message.clone(), retryable: true })
+    }
+    let applied = apply_final(mut local_live, move failure)
+    s.turns.insert(thread_id.clone(), local_live)
+    applied || removed_pending
+}

@@ -1,0 +1,573 @@
+namespace anvil.tests.runtime
+
+test "fixture driven turn script replays through the reducer" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("fixtures/runtime/turn_script.txt")?
+        let clock = anvil.runtime.FakeClock.new(0.0)
+        let turns = anvil.runtime.TurnState.new()
+        let seq = 0u64
+        for line_text in raw.lines() {
+            let line = line_text.trim()
+            if !line.is_empty() {
+                let parts = std.text.split(line, "|")
+                let kind = parts[0]
+                seq += 1
+                if kind == "start" {
+                    assert turns.apply_event(parts[1], seq, rt_started(parts[1], parts[2]), clock.now())
+                } else if kind == "item" {
+                    assert turns.apply_event(parts[1], seq, rt_item_started(parts[1], parts[2], parts[3], .Bubble, .AgentMessage), clock.now())
+                } else if kind == "delta" {
+                    assert turns.apply_event(parts[1], seq, rt_delta(parts[1], parts[2], parts[3], parts[4]), clock.now())
+                } else if kind == "replace" {
+                    assert turns.apply_event(parts[1], seq, rt_replace(parts[1], parts[2], parts[3], parts[4]), clock.now())
+                } else if kind == "complete" {
+                    assert turns.apply_event(parts[1], seq, rt_completed(parts[1], parts[2], .Completed, .None, .None), clock.now())
+                } else {
+                    assert false
+                }
+            }
+        }
+        let frames = rt_drain(mut clock, mut turns, "thr_fixture")
+        assert frames <= 8
+        assert rt_status(turns, "thr_fixture") == .Completed
+        assert rt_text(turns, "thr_fixture", "itm_fixture_answer") == "Corrected final"
+    }
+}
+
+test "connect validates increments generation and retires prior work" {
+    let state = anvil.runtime.AppState.new()
+    assert state.runtime.generation() == 0
+    let rejected = [
+        "https://127.0.0.1:3001",
+        "http://10.0.0.5:3001",
+        "http://example.test:3001",
+        "http://user:secret@127.0.0.1:3001",
+        "http://127.0.0.1:3001/api",
+        "http://127.0.0.1:3001/?token=secret",
+        "http://127.0.0.1:3001/#frag",
+        "",
+    ]
+    for i in 0..rejected.len() {
+        let result = try { state.connect(rejected[i])? }
+        match result {
+            .Ok(_) => assert false
+            .Err(fault) => {
+                assert fault.kind == .InvalidRequest
+                assert !fault.message.contains("secret")
+                assert !fault.message.contains("example.test")
+            }
+        }
+        assert state.runtime.generation() == 0
+        assert state.runtime.server_url().is_none()
+    }
+    assert (state.connect("http://127.0.0.1:3001/") ?? 0) == 1
+    assert state.runtime.generation() == 1
+    assert state.runtime.server_url() == .Some("http://127.0.0.1:3001")
+    assert state.scope.server == "http://127.0.0.1:3001"
+    assert state.scope.generation == 1
+    let cmd = state.issue(.Shell, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert state.runtime.active_request_count() == 1
+    assert state.runtime.stream_sequence("thread-a") == .None
+    state.runtime.record_stream_sequence("thread-a", 5)
+    assert state.inject_backend(rt_health_reply(cmd, "first"))
+    assert state.poll(0.0)
+    assert rt_health_version(state) == "first"
+    let start = state.issue(.Chat, .Start(rt_start_request("Hello")), .Some("thread-a"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert state.runtime.active_request_count() == 1
+    assert state.runtime.stream_registration_count() == 1
+    let _old = state.runtime.cancel_stream(start.key.request_id)
+    assert (state.connect("http://localhost:3002/") ?? 0) == 2
+    assert state.runtime.active_request_count() == 0
+    assert state.runtime.stream_registration_count() == 0
+    assert state.runtime.stream_sequence("thread-a") == .Some(5)
+    assert state.runtime.server_url() == .Some("http://localhost:3002")
+    assert state.health.is_none()
+    assert state.selected_thread_id.is_none()
+    // invalid reconnect leaves generation and server unchanged
+    let invalid = try { state.connect("https://127.0.0.1:3001")? }
+    match invalid {
+        .Ok(_) => assert false
+        .Err(_) => {}
+    }
+    assert state.runtime.generation() == 2
+    assert state.runtime.server_url() == .Some("http://localhost:3002")
+}
+
+test "issue allocates request ids and start steer metadata" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let health = state.issue(.Shell, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert health.key.request_id == 1
+    assert health.key.scope.generation == 1
+    assert health.key.scope.server == "http://127.0.0.1:3001"
+    assert health.key.scope.thread_id.is_none()
+    assert health.key.operation == "health"
+    assert health.key.entity == "health"
+    assert health.owner == .Shell
+
+    let start = state.issue(.Chat, .Start(rt_start_request("Hello")), .Some("thread-1"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert start.key.request_id == 2
+    assert start.key.scope.thread_id == .Some("thread-1")
+    assert start.key.operation == "start"
+    let start_pending = state.runtime.pending_request(2) ?? anvil.runtime.PendingRequest { request_id: 0, generation: 0, owner: .Runtime, kind: .Request, operation: "", entity: "", server: "" }
+    assert start_pending.kind == .StreamStart
+    assert start_pending.start_seq == 1
+    assert start_pending.prompt == "Hello"
+    assert start_pending.model_id == "auto"
+    assert !start_pending.accepted
+    assert state.runtime.stream_registration_count() == 1
+    assert !state.runtime.is_stream_cancelled(2)
+
+    let steer_request = anvil.contracts.SteerTurnRequest {
+        expected_turn_id: "trn-1".clone()
+        input: "Again".clone()
+        model_id: .Some(.Provider("model-2".clone()))
+    }
+    let steer = state.issue(.Chat, .Steer(steer_request), .Some("thread-1"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert steer.key.request_id == 3
+    assert steer.key.operation == "steer"
+    let steer_pending = state.runtime.pending_request(3) ?? anvil.runtime.PendingRequest { request_id: 0, generation: 0, owner: .Runtime, kind: .Request, operation: "", entity: "", server: "" }
+    assert steer_pending.kind == .StreamSteer
+    assert steer_pending.start_seq == 0x1_0000_0001u64
+    assert steer_pending.prompt == "Again"
+    assert steer_pending.model_id == "model-2"
+    assert state.runtime.stream_registration_count() == 2
+
+    let scope = anvil.contracts.Scope { server: "old", generation: 0, project_id: .Some("proj-1"), thread_id: .Some("thread-2"), private: true }
+    let scoped = state.issue_scoped(.Memory, .Projects, scope, "projects") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert scoped.key.request_id == 4
+    assert scoped.key.scope.generation == 1
+    assert scoped.key.scope.server == "http://127.0.0.1:3001"
+    assert scoped.key.scope.project_id == .Some("proj-1")
+    assert scoped.key.scope.thread_id == .Some("thread-2")
+    assert scoped.key.scope.private
+    assert scoped.key.operation == "projects"
+}
+
+test "worker queue is bounded to 64 and runs 8 concurrent commands" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let first = state.submit(.Shell, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert first.key.request_id == 1
+    for i in 1..64 {
+        let _cmd = state.submit(.Shell, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    }
+    assert state.runtime.workers.queued() == 64
+    assert state.runtime.active_request_count() == 64
+    let overflow = try { state.submit(.Shell, .Health, .None, "health")? }
+    match overflow {
+        .Ok(_) => assert false
+        .Err(fault) => {
+            assert fault.kind == .Runtime
+            assert fault.message.contains("queue is full")
+        }
+    }
+    assert state.runtime.active_request_count() == 64
+    assert state.runtime.workers.queued() == 64
+
+    for i in 0..8 {
+        assert state.runtime.workers.take_next() is .Some(_)
+    }
+    assert state.runtime.workers.active() == 8
+    assert state.runtime.workers.queued() == 56
+    assert state.runtime.workers.take_next() is .None
+    assert state.runtime.workers.available() == 0
+    assert state.runtime.workers.finish_one()
+    assert state.runtime.workers.available() == 1
+    assert state.runtime.workers.take_next() is .Some(_)
+    assert state.runtime.workers.active() == 8
+    assert state.runtime.workers.queued() == 55
+    assert state.runtime.workers.finish_one()
+    let _dropped = state.runtime.shutdown()
+    assert state.runtime.worker_shutdown()
+    assert !state.runtime.is_worker_open()
+    assert state.runtime.workers.queued() == 0
+    assert state.runtime.workers.active() == 0
+    assert state.runtime.active_request_count() == 0
+}
+
+test "mailbox bounds 1024 messages and poll drains at most 64 per call" {
+    let probe = anvil.runtime.Mailbox.new(4)
+    let key = anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 1, operation: "", entity: "" }
+    let msg = rt_msg(key.clone(), .Runtime, .Flag(true))
+    assert probe.try_push(msg)
+    assert probe.try_push(msg)
+    assert probe.try_push(msg)
+    assert probe.try_push(msg)
+    assert !probe.try_push(msg)
+    assert probe.len() == 4
+    assert probe.is_full()
+    assert probe.drain(2).len() == 2
+    assert probe.len() == 2
+    assert probe.pop() is .Some(_)
+    assert probe.len() == 1
+    probe.close()
+    assert probe.is_closed()
+    assert !probe.try_push(msg)
+    assert probe.pop() is .Some(_)
+    assert probe.is_disconnected()
+    assert probe.pop() is .None
+
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let commands = Vec.new<anvil.contracts.Command>()
+    for i in 0..70 {
+        let cmd = state.issue(.Runtime, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+        commands.push(cmd)
+    }
+    for i in 0..70 {
+        let version: str = ""
+        version.push("v")
+        version.push_u64(i)
+        assert state.inject_backend(rt_health_reply(commands[i], version))
+    }
+    assert state.runtime.inbox_len() == 70
+    assert state.poll(0.0)
+    assert state.runtime.applied_messages() == 64
+    assert state.runtime.active_request_count() == 6
+    assert rt_health_version(state) == "v63"
+    assert state.next_deadline() == .Some(0.0)
+    assert state.poll(0.0)
+    assert state.runtime.applied_messages() == 70
+    assert state.runtime.active_request_count() == 0
+    assert rt_health_version(state) == "v69"
+    assert state.next_deadline().is_none()
+
+    // Default runtime inbox capacity is 1024.
+    let capacity_probe = anvil.runtime.AppState.new()
+    assert capacity_probe.runtime.inbox_capacity() == 1024
+    let reserve_key = anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 99, operation: "", entity: "" }
+    for i in 0..1024 {
+        assert capacity_probe.inject_backend(rt_msg(reserve_key.clone(), .Runtime, .Flag(true)))
+    }
+    assert capacity_probe.runtime.inbox_len() == 1024
+    assert !capacity_probe.inject_backend(rt_msg(reserve_key.clone(), .Runtime, .Flag(true)))
+}
+
+test "stale generations requests owners and keys are rejected before mutation" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let cmd = state.issue(.Runtime, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let first = rt_health_reply(cmd, "first")
+    assert state.apply(first.clone())
+    assert rt_health_version(state) == "first"
+    let applied = state.runtime.applied_messages()
+    assert !state.apply(first)
+    assert state.runtime.applied_messages() == applied
+
+    let live = state.issue(.Runtime, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let unknown_key = anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 1 }, request_id: live.key.request_id + 1000, operation: "health", entity: "health" }
+    let unknown = rt_msg(unknown_key, .Runtime, .Health(anvil.contracts.Health { ok: true, version: "unknown".clone() }))
+    assert !state.apply(unknown)
+    assert rt_health_version(state) == "first"
+    assert state.runtime.is_request_active(live.key.request_id)
+
+    // owner mismatch rejected without retiring the live request
+    let wrong_owner = rt_msg(live.key.clone(), .Shell, .Health(anvil.contracts.Health { ok: true, version: "wrong-owner".clone() }))
+    assert !state.apply(wrong_owner)
+    assert state.runtime.is_request_active(live.key.request_id)
+    // operation mismatch rejected
+    let mut_bad_key = live.key.clone()
+    mut_bad_key.operation = "models".clone()
+    assert !state.apply(rt_msg(mut_bad_key, .Runtime, .Health(anvil.contracts.Health { ok: true, version: "wrong-op".clone() })))
+    assert state.runtime.is_request_active(live.key.request_id)
+    // entity mismatch rejected
+    let bad_entity_key = live.key.clone()
+    bad_entity_key.entity = "other".clone()
+    assert !state.apply(rt_msg(bad_entity_key, .Runtime, .Health(anvil.contracts.Health { ok: true, version: "wrong-entity".clone() })))
+    assert state.runtime.is_request_active(live.key.request_id)
+
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 2
+    assert state.runtime.active_request_count() == 0
+    let next = state.issue(.Runtime, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let stale_gen_key = next.key.clone()
+    stale_gen_key.scope.generation = 1
+    let stale_reply = rt_msg(stale_gen_key, .Runtime, .Health(anvil.contracts.Health { ok: true, version: "stale".clone() }))
+    assert !state.apply(stale_reply)
+    assert state.health.is_none()
+    assert state.runtime.is_request_active(next.key.request_id)
+    assert state.inject_backend(stale_reply)
+    assert !state.poll(0.0)
+    let current = rt_health_reply(next, "second")
+    assert state.apply(current)
+    assert rt_health_version(state) == "second"
+}
+
+test "accepted precedes packets and stale stream sequences are rejected" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let start = state.issue(.Chat, .Start(rt_start_request("Hello")), .Some("thread-a"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let request_id = start.key.request_id
+    // Packet and Closed before Accepted are rejected.
+    assert !state.apply(rt_reply(start, .Packet { seq: 1, event: rt_started("thread-a", "trn-a") }))
+    assert !state.apply(rt_reply(start, .Closed { seq: 0, error: .None }))
+    assert state.runtime.is_request_active(request_id)
+    assert state.runtime.stream_registration_count() == 1
+    assert state.turn_state.turn("thread-a").is_none()
+
+    assert state.apply(rt_reply(start, .Accepted(0)))
+    assert state.runtime.is_request_active(request_id)
+    assert state.runtime.stream_sequence("thread-a") == .Some(0)
+    assert state.runtime.stream_registration_count() == 1
+    assert state.turn_state.pending_turn("thread-a") is .Some(_)
+    assert !state.apply(rt_reply(start, .Accepted(0)))
+    assert !state.apply(rt_reply(start, .Packet { seq: 0, event: rt_started("thread-a", "trn-a") }))
+
+    assert state.apply(rt_reply(start, .Packet { seq: 1, event: rt_started("thread-a", "trn-a") }))
+    assert state.runtime.stream_sequence("thread-a") == .Some(1)
+    assert state.last_stream is .Some(_)
+    match state.last_stream {
+        .Some(packet) => {
+            assert packet.thread_id == "thread-a"
+            assert packet.seq == 1
+        }
+        .None => assert false
+    }
+    assert state.apply(rt_reply(start, .Packet { seq: 2, event: rt_item_started("thread-a", "trn-a", "itm-a", .Bubble, .AgentMessage) }))
+    assert state.apply(rt_reply(start, .Packet { seq: 3, event: rt_delta("thread-a", "trn-a", "itm-a", "Hello") }))
+    for stale_seq in [0u64, 1, 2, 3] {
+        assert !state.apply(rt_reply(start, .Packet { seq: stale_seq, event: rt_delta("thread-a", "trn-a", "itm-a", "stale") }))
+        assert state.runtime.stream_sequence("thread-a") == .Some(3)
+    }
+    // Stale packet through inbox makes poll return false without mutation.
+    assert state.inject_backend(rt_reply(start, .Packet { seq: 2, event: rt_delta("thread-a", "trn-a", "itm-a", "stale-inbox") }))
+    assert !state.poll(0.0)
+    assert state.runtime.stream_sequence("thread-a") == .Some(3)
+    assert state.apply(rt_reply(start, .Packet { seq: 4, event: rt_completed("thread-a", "trn-a", .Completed, .None, .None) }))
+    assert rt_status(state.turn_state, "thread-a") == .Running
+    assert rt_completion_received(state.turn_state, "thread-a")
+    assert state.poll(0.01667)
+    assert rt_status(state.turn_state, "thread-a") == .Completed
+    assert state.apply(rt_reply(start, .Closed { seq: 4, error: .None }))
+    assert !state.runtime.is_request_active(request_id)
+    assert state.runtime.stream_registration_count() == 0
+    // Retired reader close and packets are ignored.
+    assert !state.apply(rt_reply(start, .Closed { seq: 4, error: .None }))
+    assert !state.apply(rt_reply(start, .Packet { seq: 5, event: rt_delta("thread-a", "trn-a", "itm-a", " late") }))
+
+    // Reconnect keeps stream sequence watermarks and assigns the next start sequence.
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 2
+    assert state.runtime.stream_sequence("thread-a") == .Some(4)
+    let next_start = state.issue(.Chat, .Start(rt_start_request("Again")), .Some("thread-a"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let pending = state.runtime.pending_request(next_start.key.request_id) ?? anvil.runtime.PendingRequest { request_id: 0, generation: 0, owner: .Runtime, kind: .Request, operation: "", entity: "", server: "" }
+    assert pending.start_seq == 5
+    assert state.apply(rt_reply(next_start, .Accepted(0)))
+    assert !state.apply(rt_reply(next_start, .Packet { seq: 4, event: rt_started("thread-a", "trn-2") }))
+    assert state.apply(rt_reply(next_start, .Packet { seq: 5, event: rt_started("thread-a", "trn-2") }))
+}
+
+test "steer acceptance replaces the old reader only after acceptance" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let start = state.issue(.Chat, .Start(rt_start_request("Hello")), .Some("thread-a"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert state.apply(rt_reply(start, .Accepted(0)))
+    assert state.apply(rt_reply(start, .Packet { seq: 1, event: rt_started("thread-a", "trn-a") }))
+    assert state.apply(rt_reply(start, .Packet { seq: 2, event: rt_item_started("thread-a", "trn-a", "itm-a", .Bubble, .AgentMessage) }))
+    assert state.apply(rt_reply(start, .Packet { seq: 3, event: rt_delta("thread-a", "trn-a", "itm-a", "old text") }))
+
+    let steer = state.issue(.Chat, .Steer(rt_steer_request("Steer", "trn-a")), .Some("thread-a"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    // Before steer acceptance the original reader remains usable.
+    assert state.runtime.is_request_active(start.key.request_id)
+    assert state.apply(rt_reply(start, .Packet { seq: 4, event: rt_delta("thread-a", "trn-a", "itm-a", " more") }))
+    assert state.runtime.stream_sequence("thread-a") == .Some(4)
+
+    // A rejected steer keeps the original reader and its sequence.
+    let rejected = state.issue(.Chat, .Steer(rt_steer_request("Steer2", "trn-a")), .Some("thread-a"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let conflict = anvil.contracts.Fault { kind: .Http, message: "conflict", http_status: .Some(409) }
+    assert state.apply(rt_reply(rejected, .Failed(conflict)))
+    assert !state.runtime.is_request_active(rejected.key.request_id)
+    assert state.runtime.is_request_active(start.key.request_id)
+    assert state.runtime.is_request_active(steer.key.request_id)
+    assert state.apply(rt_reply(start, .Packet { seq: 5, event: rt_delta("thread-a", "trn-a", "itm-a", " tail") }))
+    assert state.runtime.stream_sequence("thread-a") == .Some(5)
+
+    // Accepting the steer atomically retires the old reader and installs an epoch base.
+    assert state.apply(rt_reply(steer, .Accepted(0)))
+    let base = 0x1_0000_0001u64
+    assert state.runtime.stream_sequence("thread-a") == .Some(base - 1)
+    assert !state.runtime.is_request_active(start.key.request_id)
+    assert state.runtime.is_request_active(steer.key.request_id)
+    assert state.runtime.stream_registration_count() == 1
+    assert state.turn_state.pending_turn("thread-a") is .Some(_)
+    assert state.turn_state.turn("thread-a").is_none()
+    // Old reader callbacks are ignored after acceptance.
+    assert !state.apply(rt_reply(start, .Packet { seq: 6, event: rt_delta("thread-a", "trn-a", "itm-a", " stale") }))
+    assert !state.apply(rt_reply(start, .Closed { seq: 5, error: .None }))
+    assert state.runtime.stream_sequence("thread-a") == .Some(base - 1)
+    // New reader packets use the new epoch.
+    assert !state.apply(rt_reply(steer, .Packet { seq: 6, event: rt_started("thread-a", "trn-b") }))
+    assert state.apply(rt_reply(steer, .Packet { seq: base, event: rt_started("thread-a", "trn-b") }))
+    assert state.runtime.stream_sequence("thread-a") == .Some(base)
+    assert rt_seq(state.turn_state, "thread-a") == base
+}
+
+test "delayed scheduled work runs only when due and in order" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let first = state.issue(.Runtime, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let second = state.issue(.Runtime, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let _id1 = state.schedule_at(10.0, anvil.runtime.ScheduledWork.Apply(rt_health_reply(second, "due-10")))
+    let _id2 = state.schedule_at(5.0, anvil.runtime.ScheduledWork.Apply(rt_health_reply(first, "due-5")))
+    assert state.runtime.scheduled_count() == 2
+    assert state.next_deadline() == .Some(5.0)
+    assert !state.poll(4.0)
+    assert state.health.is_none()
+    assert state.next_deadline() == .Some(5.0)
+    assert state.poll(5.0)
+    assert rt_health_version(state) == "due-5"
+    assert state.runtime.scheduled_count() == 1
+    assert state.next_deadline() == .Some(10.0)
+    assert state.poll(10.0)
+    assert rt_health_version(state) == "due-10"
+    assert state.runtime.scheduled_count() == 0
+    assert state.next_deadline().is_none()
+    assert !state.poll(11.0)
+
+    let queued = state.issue(.Shell, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let _id3 = state.schedule_at(20.0, anvil.runtime.ScheduledWork.Submit(queued))
+    assert state.runtime.workers.queued() == 0
+    assert !state.poll(19.0)
+    assert state.runtime.workers.queued() == 0
+    assert !state.poll(20.0)
+    assert state.runtime.workers.queued() == 1
+}
+
+test "idle poll returns false schedules nothing and closed inbox stays inert" {
+    let state = anvil.runtime.AppState.new()
+    assert !state.poll(0.0)
+    assert state.next_deadline().is_none()
+    assert !state.poll(1.0)
+    assert state.next_deadline().is_none()
+    let cmd = state.issue(.Runtime, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let reply = rt_health_reply(cmd, "queued")
+    assert state.inject_backend(reply.clone())
+    state.runtime.close_inbox_sender()
+    assert !state.inject_backend(reply)
+    assert state.poll(0.0)
+    assert rt_health_version(state) == "queued"
+    assert !state.poll(0.0)
+    assert !state.poll(0.0)
+    assert state.runtime.applied_messages() == 1
+    assert state.next_deadline().is_none()
+
+    let fresh = anvil.runtime.AppState.new()
+    fresh.runtime.close_inbox_sender()
+    assert !fresh.inject_backend(rt_msg(anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 1, operation: "", entity: "" }, .Runtime, .Flag(true)))
+    assert !fresh.poll(0.0)
+    assert !fresh.poll(0.0)
+    assert fresh.runtime.applied_messages() == 0
+    assert fresh.next_deadline().is_none()
+}
+
+test "cancellation registry and worker shutdown release streams" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let stream_cmd = state.issue(.Chat, .Start(rt_start_request("Hello")), .Some("thread-a"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let request_id = stream_cmd.key.request_id
+    assert state.runtime.stream_registration_count() == 1
+    assert !state.runtime.is_stream_cancelled(request_id)
+    assert state.runtime.cancel_stream(request_id)
+    assert state.runtime.is_stream_cancelled(request_id)
+    assert !state.runtime.cancel_stream(request_id + 100)
+    assert state.apply(rt_reply(stream_cmd, .Accepted(0)))
+    assert state.runtime.is_stream_cancelled(request_id)
+    // Stale close for a cancelled/retired request removes its token without mutating turns.
+    assert state.runtime.cancel_request(request_id)
+    assert !state.runtime.is_request_active(request_id)
+    assert !state.apply(rt_reply(stream_cmd, .Closed { seq: 0, error: .None }))
+    assert state.runtime.stream_registration_count() == 0
+    assert state.turn_state.turn("thread-a").is_none()
+
+    let queued = state.submit(.Shell, .Health, .None, "health") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    let stream2 = state.issue(.Chat, .Start(rt_start_request("Second")), .Some("thread-b"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert state.runtime.workers.queued() == 1
+    assert state.runtime.stream_registration_count() == 1
+    let _dropped = state.runtime.shutdown()
+    assert state.runtime.worker_shutdown()
+    assert state.runtime.workers.queued() == 0
+    assert state.runtime.active_request_count() == 0
+    assert state.runtime.stream_registration_count() == 0
+    assert !state.runtime.is_request_active(queued.key.request_id)
+    assert !state.runtime.is_request_active(stream2.key.request_id)
+}
+
+test "hidden thread approvals are tracked and cleared on completion" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    assert state.select_thread(.Some("thread-visible"))
+    let start = state.issue(.Chat, .Start(rt_start_request("Approval")), .Some("thr_approval"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert state.apply(rt_reply(start, .Accepted(0)))
+    let events = Vec.new<anvil.contracts.TurnEvent>()
+    events.push(rt_started("thr_approval", "trn_approval"))
+    events.push(rt_item_started("thr_approval", "trn_approval", "itm_tool", .Work, .ToolCall))
+    events.push(rt_approval_required("thr_approval", "trn_approval", "itm_tool", "apr_first", "filesystem", "write_file"))
+    events.push(rt_approval_required("thr_approval", "trn_approval", "itm_tool", "apr_first", "other", "duplicate"))
+    events.push(rt_approval_required("thr_approval", "trn_approval", "itm_tool", "apr_second", "shell", "run"))
+    for i in 0..events.len() {
+        assert state.inject_backend(rt_reply(start, .Packet { seq: i + 1, event: events[i].clone() }))
+    }
+    assert state.inject_backend(rt_reply(start, .Packet { seq: 6, event: rt_approval_resolved("thr_approval", "trn_approval", "itm_tool", "apr_first", .Approve) }))
+    assert state.poll(0.0)
+    assert state.selected_thread_id == .Some("thread-visible")
+    assert state.running_thread_ids.contains("thr_approval")
+    assert state.awaiting_approval_thread_ids.contains("thr_approval")
+    let ids = rt_pending_approv_ids(state.turn_state, "thr_approval")
+    assert ids.len() == 1 && ids[0] == "apr_second"
+    assert state.has_pending_approvals("thr_approval")
+
+    assert state.inject_backend(rt_reply(start, .Packet { seq: 7, event: rt_completed("thr_approval", "trn_approval", .Completed, .None, .None) }))
+    assert state.poll(0.0)
+    assert rt_status(state.turn_state, "thr_approval") == .Completed
+    assert !state.running_thread_ids.contains("thr_approval")
+    assert !state.awaiting_approval_thread_ids.contains("thr_approval")
+    assert !state.has_pending_approvals("thr_approval")
+    assert state.selected_thread_id == .Some("thread-visible")
+    assert state.next_deadline().is_none()
+}
+
+test "stream closed errors fail unfinished turns and natural close keeps completion" {
+    let state = anvil.runtime.AppState.new()
+    assert (state.connect("http://127.0.0.1:3001") ?? 0) == 1
+    let start = state.issue(.Chat, .Start(rt_start_request("Hello")), .Some("thread-err"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert state.apply(rt_reply(start, .Accepted(0)))
+    assert state.apply(rt_reply(start, .Packet { seq: 1, event: rt_started("thread-err", "trn-err") }))
+    assert state.apply(rt_reply(start, .Packet { seq: 2, event: rt_item_started("thread-err", "trn-err", "itm-err", .Bubble, .AgentMessage) }))
+    assert state.apply(rt_reply(start, .Packet { seq: 3, event: rt_delta("thread-err", "trn-err", "itm-err", "struggling") }))
+    let transport_fault = anvil.contracts.Fault { kind: .Transport, message: "connection reset", http_status: .None }
+    assert state.apply(rt_reply(start, .Closed { seq: 3, error: .Some(transport_fault) }))
+    assert rt_status(state.turn_state, "thread-err") == .Failed
+    assert rt_text(state.turn_state, "thread-err", "itm-err") == "struggling"
+    match state.turn_state.turn("thread-err") {
+        .Some(live) => match live.error {
+            .Some(error) => assert error.message == "connection reset"
+            .None => assert false
+        }
+        .None => assert false
+    }
+    assert !state.runtime.is_request_active(start.key.request_id)
+
+    let no_terminal = state.issue(.Chat, .Start(rt_start_request("Second")), .Some("thread-eof"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert state.apply(rt_reply(no_terminal, .Accepted(0)))
+    assert state.apply(rt_reply(no_terminal, .Packet { seq: 1, event: rt_started("thread-eof", "trn-eof") }))
+    assert state.apply(rt_reply(no_terminal, .Closed { seq: 1, error: .None }))
+    assert rt_status(state.turn_state, "thread-eof") == .Failed
+    match state.turn_state.turn("thread-eof") {
+        .Some(live) => match live.error {
+            .Some(error) => {
+                assert error.code == "stream_error"
+                assert error.message.contains("turn/completed")
+            }
+            .None => assert false
+        }
+        .None => assert false
+    }
+
+    let natural = state.issue(.Chat, .Start(rt_start_request("Third")), .Some("thread-natural"), "turn") ?? anvil.contracts.Command { key: anvil.contracts.RequestKey { scope: anvil.contracts.Scope { server: "", generation: 0 }, request_id: 0, operation: "", entity: "" }, owner: .Shell, op: .Health }
+    assert state.apply(rt_reply(natural, .Accepted(0)))
+    assert state.apply(rt_reply(natural, .Packet { seq: 1, event: rt_started("thread-natural", "trn-natural") }))
+    assert state.apply(rt_reply(natural, .Packet { seq: 2, event: rt_completed("thread-natural", "trn-natural", .Completed, .None, .None) }))
+    assert state.apply(rt_reply(natural, .Closed { seq: 2, error: .None }))
+    assert rt_status(state.turn_state, "thread-natural") == .Completed
+    assert !state.runtime.is_request_active(natural.key.request_id)
+    assert state.next_deadline().is_none()
+}

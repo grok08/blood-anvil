@@ -1,0 +1,338 @@
+namespace anvil.tests.runtime
+
+// Synthetic event builders and read-only helpers for runtime tests.
+
+pub fn rt_route() -> anvil.contracts.RouteDecision {
+    anvil.contracts.RouteDecision {
+        task_type: .DeepResearch
+        effort: .Deep
+        answer_shape: .StructuredGuide
+        needs_web_search: true
+        search_queries: ["anvil live state", "rune turn events"]
+        needs_code_sandbox: false
+        memory_depth: .FullCurated
+        candidate_skill_names: ["research-brief"]
+        should_clarify: false
+    }
+}
+
+pub fn rt_usage(total: u64) -> anvil.contracts.TokenUsage {
+    anvil.contracts.TokenUsage {
+        input_tokens: 120
+        output_tokens: 340
+        reasoning_tokens: .Some(40)
+        cached_input_tokens: .Some(10)
+        total_tokens: total
+        cost_usd: .Some(0.0125)
+    }
+}
+
+pub fn rt_started(thread: str, turn: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.TurnStarted {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        client_message_id: "msg-1"
+        resolved_model_id: .Some("opencode-go/deepseek-v4.1-flash")
+        escalated_from_model_id: .Some("opencode-go/glm-5.3")
+        route: rt_route()
+    }
+}
+
+pub fn rt_stage(thread: str, turn: str, stage: anvil.contracts.TurnStage, detail: Option<str>) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.TurnStage {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        stage: stage
+        detail: match detail {
+            .Some(value) => Option.Some(value.clone())
+            .None => Option.None
+        }
+    }
+}
+
+pub fn rt_item_started(thread: str, turn: str, item: str, role: anvil.contracts.ItemDisplayRole, kind: anvil.contracts.TurnItemKind) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ItemStarted {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        role: role
+        item_kind: kind
+    }
+}
+
+pub fn rt_delta(thread: str, turn: str, item: str, delta: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.AgentMessageDelta {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        delta: delta.clone()
+    }
+}
+
+pub fn rt_replace(thread: str, turn: str, item: str, text: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.AgentMessageReplace {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        text: text.clone()
+    }
+}
+
+pub fn rt_reasoning(thread: str, turn: str, item: str, index: u64, delta: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ReasoningSummaryDelta {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        summary_index: index
+        delta: delta.clone()
+    }
+}
+
+pub fn rt_tool_delta(thread: str, turn: str, item: str, delta: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ToolOutputDelta {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        delta: delta.clone()
+    }
+}
+
+pub fn rt_artifact_delta(thread: str, turn: str, item: str, artifact: str, mime: str, title: str, delta: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ArtifactDelta {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        artifact_id: artifact.clone()
+        mime_type: mime.clone()
+        title: title.clone()
+        delta: delta.clone()
+    }
+}
+
+pub fn rt_item_completed(thread: str, turn: str, item: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ItemCompleted { thread_id: thread.clone(), turn_id: turn.clone(), item_id: item.clone() }
+}
+
+pub fn rt_source(thread: str, turn: str, id: u32, title: str, kind: anvil.contracts.SourceKind) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.SourceRegistered {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        source: anvil.contracts.SourceRecord {
+            id: id
+            url: "https://example.com/source"
+            title: title.clone()
+            domain: "example.com"
+            published_at: .None
+            snippet: "A short snippet."
+            extracted_chars: 120
+            kind: kind
+        }
+    }
+}
+
+pub fn rt_memory(thread: str, turn: str) -> anvil.contracts.TurnEvent {
+    let citations = Vec.new<anvil.contracts.MemoryCitation>()
+    citations.push(anvil.contracts.MemoryCitation {
+        memory_id: "fact_01"
+        bucket: .SavedMemory
+        summary: "Prefers concise answers."
+        confidence: 0.92
+    })
+    anvil.contracts.TurnEvent.MemoryApplied { thread_id: thread.clone(), turn_id: turn.clone(), citations: citations }
+}
+
+pub fn rt_attempt(thread: str, turn: str, subsystem: anvil.contracts.AttemptSubsystem, target: str, outcome: anvil.contracts.AttemptOutcome) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.AttemptRecorded {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        attempt: anvil.contracts.AttemptRecord {
+            subsystem: subsystem
+            target: target.clone()
+            outcome: outcome
+            reason: .None
+            duration_ms: 12.25
+        }
+    }
+}
+
+pub fn rt_followups(thread: str, turn: str, suggestions: Vec<str>) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.Followups { thread_id: thread.clone(), turn_id: turn.clone(), suggestions: suggestions.clone() }
+}
+
+pub fn rt_approval_required(thread: str, turn: str, item: str, approval: str, server: str, tool: str) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ApprovalRequired {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        approval_id: approval.clone()
+        server: server.clone()
+        tool_name: tool.clone()
+        args_preview: "{\"path\":\"notes.md\"}"
+        reason: "Writes outside the workspace"
+    }
+}
+
+pub fn rt_approval_resolved(thread: str, turn: str, item: str, approval: str, decision: anvil.contracts.ToolApprovalDecision) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.ApprovalResolved {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        item_id: item.clone()
+        approval_id: approval.clone()
+        decision: decision
+    }
+}
+
+pub fn rt_completed(thread: str, turn: str, status: anvil.contracts.TurnCompletionStatus, usage: Option<anvil.contracts.TokenUsage>, error: Option<anvil.contracts.TurnError>) -> anvil.contracts.TurnEvent {
+    anvil.contracts.TurnEvent.TurnCompleted {
+        thread_id: thread.clone()
+        turn_id: turn.clone()
+        status: status
+        usage: usage.clone()
+        error: error.clone()
+    }
+}
+
+pub fn rt_text(turns: anvil.runtime.TurnState, thread_id: str, item_id: str) -> str {
+    match turns.turn(thread_id) {
+        .Some(live) => match live.item(item_id) {
+            .Some(item) => item.text.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+pub fn rt_tool(turns: anvil.runtime.TurnState, thread_id: str, item_id: str) -> str {
+    match turns.turn(thread_id) {
+        .Some(live) => match live.item(item_id) {
+            .Some(item) => item.tool_output.clone()
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+pub fn rt_summary(turns: anvil.runtime.TurnState, thread_id: str, item_id: str, index: u64) -> str {
+    match turns.turn(thread_id) {
+        .Some(live) => match live.item(item_id) {
+            .Some(item) => item.summary(index) ?? ""
+            .None => ""
+        }
+        .None => ""
+    }
+}
+
+pub fn rt_final_applied(turns: anvil.runtime.TurnState, thread_id: str) -> bool {
+    match turns.turn(thread_id) {
+        .Some(live) => live.final_status_applied
+        .None => false
+    }
+}
+
+pub fn rt_completion_received(turns: anvil.runtime.TurnState, thread_id: str) -> bool {
+    match turns.turn(thread_id) {
+        .Some(live) => live.completion_received()
+        .None => false
+    }
+}
+
+pub fn rt_seq(turns: anvil.runtime.TurnState, thread_id: str) -> u64 {
+    match turns.turn(thread_id) {
+        .Some(live) => live.stream_seq
+        .None => 0
+    }
+}
+
+pub fn rt_status(turns: anvil.runtime.TurnState, thread_id: str) -> anvil.contracts.TurnStatus {
+    match turns.turn(thread_id) {
+        .Some(live) => live.status
+        .None => .Failed
+    }
+}
+
+pub fn rt_has_turn(turns: anvil.runtime.TurnState, thread_id: str) -> bool {
+    turns.turn(thread_id).is_some()
+}
+
+pub fn rt_item_count(turns: anvil.runtime.TurnState, thread_id: str) -> u64 {
+    match turns.turn(thread_id) {
+        .Some(live) => live.items.len()
+        .None => 0
+    }
+}
+
+pub fn rt_pending_prompt(turns: anvil.runtime.TurnState, thread_id: str) -> str {
+    match turns.pending_turn(thread_id) {
+        .Some(pending) => pending.prompt.clone()
+        .None => ""
+    }
+}
+
+pub fn rt_pending_approv_ids(turns: anvil.runtime.TurnState, thread_id: str) -> Vec<str> {
+    let ids = Vec.new<str>()
+    match turns.turn(thread_id) {
+        .Some(live) => {
+            for i in 0..live.pending_approvals.len() {
+                ids.push(live.pending_approvals[i].approval_id.clone())
+            }
+        }
+        .None => {}
+    }
+    ids
+}
+
+pub fn rt_drain(mut clock: anvil.runtime.FakeClock, mut turns: anvil.runtime.TurnState, thread_id: str) -> u64 {
+    let frames = 0u64
+    while !rt_final_applied(turns, thread_id) {
+        frames += 1
+        assert frames <= 12
+        clock.advance(0.01667)
+        let _changed = turns.step(clock.now())
+    }
+    frames
+}
+
+pub fn rt_reply(command: anvil.contracts.Command, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg { key: command.key.clone(), owner: command.owner, reply: reply.clone() }
+}
+
+pub fn rt_health_reply(command: anvil.contracts.Command, version: str) -> anvil.contracts.BackendMsg {
+    rt_reply(command, .Health(anvil.contracts.Health { ok: true, version: version.clone() }))
+}
+
+pub fn rt_msg(key: anvil.contracts.RequestKey, owner: anvil.contracts.Feature, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg { key: key.clone(), owner: owner, reply: reply.clone() }
+}
+
+pub fn rt_health_version(state: anvil.runtime.AppState) -> str {
+    match state.health {
+        .Some(health) => health.version.clone()
+        .None => ""
+    }
+}
+
+pub fn rt_idle_usage() -> anvil.contracts.TokenUsage {
+    anvil.contracts.TokenUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0 }
+}
+
+pub fn rt_live_usage(turns: anvil.runtime.TurnState, thread_id: str) -> anvil.contracts.TokenUsage {
+    match turns.turn(thread_id) {
+        .Some(live) => match live.usage {
+            .Some(value) => value
+            .None => rt_idle_usage()
+        }
+        .None => rt_idle_usage()
+    }
+}
+
+pub fn rt_start_request(input: str) -> anvil.contracts.StartTurnRequest {
+    anvil.contracts.StartTurnRequest { input: input.clone() }
+}
+
+pub fn rt_steer_request(input: str, expected_turn: str) -> anvil.contracts.SteerTurnRequest {
+    anvil.contracts.SteerTurnRequest {
+        expected_turn_id: expected_turn.clone()
+        input: input.clone()
+    }
+}
+

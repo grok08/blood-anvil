@@ -1,0 +1,457 @@
+namespace anvil.runtime
+
+// Stream output pacing scheduler ported from apps/web/src/stream/scheduler.ts.
+// All time is injected as monotonic seconds; no clock service or callback
+// storage is required. Callers apply the returned ordered emissions.
+
+pub const DEFAULT_MAX_PROSE_BUFFER_CHARS: u64 = 20_000
+pub const DEFAULT_CHARS_PER_FRAME: u64 = 22
+pub const DEFAULT_FRAME_DURATION_SECS: f64 = 0.01667
+pub const DEFAULT_TOOL_BATCH_SECS: f64 = 0.050
+pub const DEFAULT_MAX_DRAIN_FRAMES: u64 = 8
+
+priv const MIN_ELAPSED_FRAMES: f64 = 0.5
+priv const MAX_ELAPSED_FRAMES: f64 = 6.0
+priv const TIME_EPSILON: f64 = 1e-9
+
+pub struct SchedulerOptions {
+    pub max_prose_buffer_chars: u64 = 20_000
+    pub chars_per_frame: u64 = 22
+    pub frame_duration_secs: f64 = 0.01667
+    pub tool_batch_secs: f64 = 0.050
+    pub max_drain_frames: u64 = 8
+}
+
+pub fn SchedulerOptions.default() -> SchedulerOptions {
+    SchedulerOptions {}
+}
+
+pub enum SchedulerUpdate {
+    Prose { item_id: str, delta: str }
+    Reasoning { item_id: str, summary_index: u64, delta: str }
+    Tool { item_id: str, delta: str }
+}
+
+priv struct ProseEntry {
+    item_id: str
+    text: str
+}
+
+priv struct ToolEntry {
+    item_id: str
+    text: str
+}
+
+pub struct StreamScheduler {
+    options: SchedulerOptions = SchedulerOptions {}
+    hidden: bool = false
+    prose_queue: std.VecDeque<ProseEntry> = std.VecDeque.new<ProseEntry>()
+    prose_buffered_chars: u64 = 0
+    last_frame_at: Option<f64> = .None
+    frame_deadline: Option<f64> = .None
+    tool_buffers: Vec<ToolEntry> = []
+    tool_deadline: Option<f64> = .None
+    draining: bool = false
+    drain_frames_remaining: u64 = 0
+    drain_pending: bool = false
+    completion_ready: bool = false
+}
+
+priv fn utf16_units(text: str) -> u64 {
+    let units = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 0x80 {
+            units += 1
+            i += 1
+        } else if b < 0xE0 {
+            units += 1
+            i += 2
+        } else if b < 0xF0 {
+            units += 1
+            i += 3
+        } else {
+            units += 2
+            i += 4
+        }
+    }
+    units
+}
+
+/// Returns (byte prefix length, UTF-16 units) without splitting a Unicode scalar.
+/// If the first scalar exceeds max_units, that whole scalar is returned.
+priv fn utf16_prefix(text: str, max_units: u64) -> (u64, u64) {
+    if max_units == 0 {
+        return (0, 0)
+    }
+    let units = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        let width: u64 = if b >= 0xF0 { 2 } else { 1 }
+        let nbytes: u64 = if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+        if units > 0 && units + width > max_units {
+            return (at, units)
+        }
+        if units == 0 && width > max_units {
+            return (at + nbytes, width)
+        }
+        units += width
+        at += nbytes
+        if units >= max_units {
+            return (at, units)
+        }
+    }
+    (text.len(), units)
+}
+
+fn f64_min(a: f64, b: f64) -> f64 {
+    if a <= b { a } else { b }
+}
+
+fn f64_max(a: f64, b: f64) -> f64 {
+    if a >= b { a } else { b }
+}
+
+pub fn StreamScheduler.new() -> StreamScheduler {
+    StreamScheduler {}
+}
+
+pub fn StreamScheduler.with_options(options: SchedulerOptions) -> StreamScheduler {
+    StreamScheduler { options: options.clone() }
+}
+
+pub fn StreamScheduler.buffered_prose_chars(s: StreamScheduler) -> u64 {
+    s.prose_buffered_chars
+}
+
+pub fn StreamScheduler.is_hidden(s: StreamScheduler) -> bool {
+    s.hidden
+}
+
+pub fn StreamScheduler.is_draining(s: StreamScheduler) -> bool {
+    s.draining
+}
+
+pub fn StreamScheduler.is_completion_ready(s: StreamScheduler) -> bool {
+    s.completion_ready
+}
+
+/// Returns the completion barrier once; later calls observe false.
+pub fn StreamScheduler.take_completion_ready(mut s: StreamScheduler) -> bool {
+    if s.completion_ready {
+        s.completion_ready = false
+        return true
+    }
+    false
+}
+
+pub fn StreamScheduler.push_reasoning(mut s: StreamScheduler, item_id: str, summary_index: u64, delta: str) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    if delta.is_empty() { return out }
+    out.push(SchedulerUpdate.Reasoning { item_id: item_id.clone(), summary_index: summary_index, delta: delta.clone() })
+    out
+}
+
+pub fn StreamScheduler.push_tool_output(mut s: StreamScheduler, item_id: str, delta: str, now_secs: f64) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    if delta.is_empty() { return out }
+    if s.hidden {
+        out.push(SchedulerUpdate.Tool { item_id: item_id.clone(), delta: delta.clone() })
+        return out
+    }
+    let found = false
+    let i = 0
+    while i < s.tool_buffers.len() {
+        if s.tool_buffers[i].item_id == item_id {
+            s.tool_buffers[i].text.push(delta)
+            found = true
+            break
+        }
+        i += 1
+    }
+    if !found {
+        s.tool_buffers.push(ToolEntry { item_id: item_id.clone(), text: delta.clone() })
+    }
+    if s.tool_deadline.is_none() {
+        s.tool_deadline = .Some(now_secs + s.options.tool_batch_secs)
+    }
+    out
+}
+
+pub fn StreamScheduler.push_prose(mut s: StreamScheduler, item_id: str, delta: str, now_secs: f64) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    if delta.is_empty() { return out }
+    if s.hidden {
+        let flushed = StreamScheduler.flush_all(mut s)
+        flushed.push(SchedulerUpdate.Prose { item_id: item_id.clone(), delta: delta.clone() })
+        return flushed
+    }
+    let same_last = false
+    match s.prose_queue.back() {
+        .Some(last_entry) => same_last = last_entry.item_id == item_id
+        .None => {}
+    }
+    if same_last {
+        if s.prose_queue.pop_back() is .Some(entry) {
+            entry.text.push(delta)
+            s.prose_queue.push_back(entry)
+        }
+    } else {
+        s.prose_queue.push_back(ProseEntry { item_id: item_id.clone(), text: delta.clone() })
+    }
+    s.prose_buffered_chars += utf16_units(delta)
+
+    if s.prose_buffered_chars > s.options.max_prose_buffer_chars {
+        let excess = s.prose_buffered_chars - s.options.max_prose_buffer_chars
+        let released = StreamScheduler.release_prose_chars(mut s, excess)
+        out.append_move(move released)
+    }
+    if s.prose_buffered_chars > 0 {
+        StreamScheduler.schedule_frame(mut s, now_secs)
+    }
+    out
+}
+
+pub fn StreamScheduler.set_hidden(mut s: StreamScheduler, hidden: bool) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    if s.hidden == hidden { return out }
+    s.hidden = hidden
+    if hidden {
+        let flushed = StreamScheduler.flush_all(mut s)
+        StreamScheduler.resolve_drain(mut s)
+        return flushed
+    }
+    out
+}
+
+/// Starts the completion drain barrier. Pending tool output flushes immediately
+/// and independently of prose; completion is reported through take_completion_ready.
+pub fn StreamScheduler.drain_before(mut s: StreamScheduler, now_secs: f64) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    let tool_out = StreamScheduler.flush_tool_outputs(mut s)
+    out.append_move(move tool_out)
+    if s.prose_buffered_chars == 0 || s.hidden {
+        let flushed = StreamScheduler.flush_all(mut s)
+        out.append_move(move flushed)
+        s.drain_pending = true
+        StreamScheduler.resolve_drain(mut s)
+        return out
+    }
+    s.drain_pending = true
+    if !s.draining {
+        s.draining = true
+        s.drain_frames_remaining = s.options.max_drain_frames
+    }
+    StreamScheduler.schedule_frame(mut s, now_secs)
+    out
+}
+
+pub fn StreamScheduler.flush_all(mut s: StreamScheduler) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    StreamScheduler.cancel_pending_frame(mut s)
+    let tool_out = StreamScheduler.flush_tool_outputs(mut s)
+    out.append_move(move tool_out)
+    while s.prose_queue.pop_front() is .Some(entry) {
+        s.prose_buffered_chars = s.prose_buffered_chars.saturating_sub(utf16_units(entry.text))
+        if !entry.text.is_empty() {
+            out.push(SchedulerUpdate.Prose { item_id: entry.item_id, delta: entry.text })
+        }
+    }
+    s.prose_buffered_chars = 0
+    out
+}
+
+pub fn StreamScheduler.discard_prose(mut s: StreamScheduler, item_id: str) -> bool {
+    if s.prose_queue.is_empty() { return false }
+    let before = s.prose_queue.len()
+    let kept = std.VecDeque.new<ProseEntry>()
+    let removed_units = 0u64
+    while s.prose_queue.pop_front() is .Some(entry) {
+        if entry.item_id == item_id {
+            removed_units += utf16_units(entry.text)
+        } else {
+            kept.push_back(entry)
+        }
+    }
+    s.prose_queue = kept
+    if s.prose_queue.len() == before { return false }
+    s.prose_buffered_chars = s.prose_buffered_chars.saturating_sub(removed_units)
+    if s.prose_buffered_chars == 0 {
+        s.prose_buffered_chars = 0
+        if !s.draining {
+            StreamScheduler.cancel_pending_frame(mut s)
+        }
+    }
+    true
+}
+
+pub fn StreamScheduler.dispose(mut s: StreamScheduler) {
+    StreamScheduler.cancel_pending_frame(mut s)
+    s.tool_deadline = .None
+    s.prose_queue.clear()
+    s.prose_buffered_chars = 0
+    s.tool_buffers.clear()
+    s.draining = false
+    s.drain_frames_remaining = 0
+    s.drain_pending = false
+    s.completion_ready = false
+}
+
+pub fn StreamScheduler.next_deadline(s: StreamScheduler) -> Option<f64> {
+    if s.hidden { return .None }
+    let frame: Option<f64> = match s.frame_deadline {
+        .Some(d) => if d.is_finite() { .Some(d) } else { .None }
+        .None => Option.None
+    }
+    let tool: Option<f64> = if s.tool_buffers.is_empty() {
+        .None
+    } else {
+        match s.tool_deadline {
+            .Some(d) => if d.is_finite() { .Some(d) } else { .None }
+            .None => Option.None
+        }
+    }
+    match frame {
+        .Some(f) => match tool {
+            .Some(t) => Option.Some(f64_min(f, t))
+            .None => Option.Some(f)
+        }
+        .None => tool
+    }
+}
+
+pub fn StreamScheduler.step(mut s: StreamScheduler, now_secs: f64) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    if s.hidden {
+        let flushed = StreamScheduler.flush_all(mut s)
+        StreamScheduler.resolve_drain(mut s)
+        return flushed
+    }
+    let tool_due = false
+    match s.tool_deadline {
+        .Some(deadline) => tool_due = now_secs + TIME_EPSILON >= deadline
+        .None => {}
+    }
+    if tool_due {
+        let tool_out = StreamScheduler.flush_tool_outputs(mut s)
+        out.append_move(move tool_out)
+    }
+    let frame_due = false
+    match s.frame_deadline {
+        .Some(deadline) => frame_due = now_secs + TIME_EPSILON >= deadline
+        .None => {}
+    }
+    if frame_due {
+        let frame_out = StreamScheduler.step_frame(mut s, now_secs)
+        out.append_move(move frame_out)
+    }
+    out
+}
+
+priv fn StreamScheduler.step_frame(mut s: StreamScheduler, now_secs: f64) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    s.frame_deadline = .None
+    let frame_duration = s.options.frame_duration_secs
+    let previous = match s.last_frame_at {
+        .Some(value) => value
+        .None => now_secs - frame_duration
+    }
+    let elapsed = f64_min(f64_max(now_secs - previous, frame_duration * MIN_ELAPSED_FRAMES), frame_duration * MAX_ELAPSED_FRAMES)
+    let raw_scaled = s.options.chars_per_frame.to_f64() * (elapsed / frame_duration)
+    let scaled_chars = if raw_scaled + 0.5 < 1.0 { 1u64 } else { (raw_scaled + 0.5).to_u64() }
+    s.last_frame_at = .Some(now_secs)
+
+    if s.draining {
+        s.drain_frames_remaining = s.drain_frames_remaining.saturating_sub(1)
+        if s.drain_frames_remaining == 0 {
+            let flushed = StreamScheduler.flush_all(mut s)
+            out.append_move(move flushed)
+            StreamScheduler.resolve_drain(mut s)
+            return out
+        }
+        let buffered = s.prose_buffered_chars
+        let divisor = s.drain_frames_remaining + 1
+        let share = (buffered + divisor - 1) / divisor
+        let per_drain_frame = if scaled_chars >= share { scaled_chars } else { share }
+        let released = StreamScheduler.release_prose_chars(mut s, per_drain_frame)
+        out.append_move(move released)
+    } else {
+        let released = StreamScheduler.release_prose_chars(mut s, scaled_chars)
+        out.append_move(move released)
+    }
+
+    if s.prose_buffered_chars > 0 {
+        StreamScheduler.schedule_frame(mut s, now_secs)
+    } else if s.draining {
+        StreamScheduler.resolve_drain(mut s)
+    }
+    out
+}
+
+priv fn StreamScheduler.schedule_frame(mut s: StreamScheduler, now_secs: f64) {
+    if s.frame_deadline.is_some() { return }
+    s.last_frame_at = .Some(now_secs)
+    s.frame_deadline = .Some(now_secs + s.options.frame_duration_secs)
+}
+
+priv fn StreamScheduler.cancel_pending_frame(mut s: StreamScheduler) {
+    s.frame_deadline = .None
+    s.last_frame_at = .None
+}
+
+priv fn StreamScheduler.resolve_drain(mut s: StreamScheduler) {
+    let was_pending = s.drain_pending
+    s.draining = false
+    s.drain_frames_remaining = 0
+    s.drain_pending = false
+    if was_pending && !s.completion_ready {
+        s.completion_ready = true
+    }
+}
+
+priv fn StreamScheduler.flush_tool_outputs(mut s: StreamScheduler) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    s.tool_deadline = .None
+    if s.tool_buffers.is_empty() { return out }
+    let entries = s.tool_buffers.clone()
+    s.tool_buffers.clear()
+    for i in 0..entries.len() {
+        if !entries[i].text.is_empty() {
+            out.push(SchedulerUpdate.Tool { item_id: entries[i].item_id.clone(), delta: entries[i].text.clone() })
+        }
+    }
+    out
+}
+
+priv fn StreamScheduler.release_prose_chars(mut s: StreamScheduler, count: u64) -> Vec<SchedulerUpdate> {
+    let out = Vec.new<SchedulerUpdate>()
+    let rem = count
+    while rem > 0 {
+        let head = match s.prose_queue.pop_front() {
+            .Some(entry) => entry
+            .None => break
+        }
+        let head_units = utf16_units(head.text)
+        if head_units <= rem {
+            s.prose_buffered_chars = s.prose_buffered_chars.saturating_sub(head_units)
+            if !head.text.is_empty() {
+                out.push(SchedulerUpdate.Prose { item_id: head.item_id, delta: head.text })
+            }
+            if head_units == 0 { break }
+            rem -= head_units
+        } else {
+            let (byte_len, units) = utf16_prefix(head.text, rem)
+            let chunk: str = head.text[0..byte_len].clone()
+            let rest: str = head.text[byte_len..].clone()
+            s.prose_buffered_chars = s.prose_buffered_chars.saturating_sub(units)
+            if !chunk.is_empty() {
+                out.push(SchedulerUpdate.Prose { item_id: head.item_id.clone(), delta: chunk })
+            }
+            s.prose_queue.push_front(ProseEntry { item_id: head.item_id, text: rest })
+            rem = rem.saturating_sub(units)
+        }
+    }
+    out
+}

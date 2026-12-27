@@ -1,0 +1,26 @@
+namespace anvil.runtime
+
+// Deterministic clock used by scheduler, reducer and runtime tests.
+// Runtime APIs take monotonic seconds explicitly; FakeClock is the
+// test/deterministic-scene source for those values.
+
+@derive(Copy)
+pub struct FakeClock {
+    pub now_secs: f64 = 0.0
+}
+
+pub fn FakeClock.new(start_secs: f64) -> FakeClock {
+    FakeClock { now_secs: start_secs }
+}
+
+pub fn FakeClock.now(c: FakeClock) -> f64 {
+    c.now_secs
+}
+
+pub fn FakeClock.set(mut c: FakeClock, now_secs: f64) {
+    c.now_secs = now_secs
+}
+
+pub fn FakeClock.advance(mut c: FakeClock, delta_secs: f64) {
+    c.now_secs += delta_secs
+}

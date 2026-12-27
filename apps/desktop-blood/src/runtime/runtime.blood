@@ -1,0 +1,491 @@
+namespace anvil.runtime
+
+// Connection generation, pending request table, bounded worker bridge,
+// cancellation registry, stream sequence watermarks and scheduled work.
+
+@derive(Copy, Eq)
+pub enum RequestKind { Request, StreamStart, StreamSteer }
+
+pub struct PendingRequest {
+    pub request_id: u64
+    pub generation: u64
+    pub owner: anvil.contracts.Feature
+    pub kind: RequestKind
+    pub operation: str
+    pub entity: str
+    pub server: str
+    pub project_id: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub private: bool = false
+    pub accepted: bool = false
+    pub start_seq: u64 = 0
+    pub turn_id: Option<str> = .None
+    pub prompt: str = ""
+    pub model_id: str = "auto"
+}
+
+pub struct ScheduledEntry {
+    pub id: u64
+    pub due_at: f64
+    pub work: ScheduledWork
+}
+
+pub enum ScheduledWork {
+    Apply(anvil.contracts.BackendMsg)
+    Submit(anvil.contracts.Command)
+}
+
+pub struct RuntimeState {
+    pub generation: u64 = 0
+    pub server_url: Option<str> = .None
+    pub next_request_id: u64 = 0
+    pub active_requests: Map<u64, PendingRequest> = Map.new()
+    pub stream_sequences: Map<str, u64> = Map.new()
+    pub stream_registry: Map<u64, bool> = Map.new()
+    pub inbox: Mailbox
+    pub workers: WorkerPool
+    pub scheduled: Vec<ScheduledEntry> = []
+    pub next_schedule_id: u64 = 0
+    pub applied_messages: u64 = 0
+}
+
+pub fn RuntimeState.new() -> RuntimeState {
+    RuntimeState {
+        inbox: Mailbox.new(MAX_INBOX_MESSAGES)
+        workers: WorkerPool.new()
+    }
+}
+
+pub fn RuntimeState.generation(r: RuntimeState) -> u64 { r.generation }
+pub fn RuntimeState.applied_messages(r: RuntimeState) -> u64 { r.applied_messages }
+pub fn RuntimeState.active_request_count(r: RuntimeState) -> u64 { r.active_requests.len() }
+pub fn RuntimeState.stream_registration_count(r: RuntimeState) -> u64 { r.stream_registry.len() }
+pub fn RuntimeState.scheduled_count(r: RuntimeState) -> u64 { r.scheduled.len() }
+pub fn RuntimeState.inbox_len(r: RuntimeState) -> u64 { r.inbox.len() }
+pub fn RuntimeState.inbox_capacity(r: RuntimeState) -> u64 { r.inbox.capacity() }
+pub fn RuntimeState.is_worker_open(r: RuntimeState) -> bool { !r.workers.is_shutdown() }
+pub fn RuntimeState.worker_shutdown(r: RuntimeState) -> bool { r.workers.is_shutdown() }
+
+pub fn RuntimeState.server_url(r: RuntimeState) -> Option<str> {
+    match r.server_url {
+        .Some(value) => Option.Some(value.clone())
+        .None => Option.None
+    }
+}
+
+pub fn RuntimeState.is_request_active(r: RuntimeState, request_id: u64) -> bool {
+    r.active_requests.contains(request_id)
+}
+
+pub fn RuntimeState.stream_sequence(r: RuntimeState, thread_id: str) -> Option<u64> {
+    r.stream_sequences.get_cloned(thread_id)
+}
+
+pub fn RuntimeState.is_stream_cancelled(r: RuntimeState, request_id: u64) -> bool {
+    match r.stream_registry.get_cloned(request_id) {
+        .Some(cancelled) => cancelled
+        .None => false
+    }
+}
+
+pub fn RuntimeState.pending_request(r: RuntimeState, request_id: u64) -> Option<PendingRequest> {
+    r.active_requests.get_cloned(request_id)
+}
+
+priv fn runtime_fault(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .Runtime, message: message.clone() }
+}
+
+priv fn opt_str_equal(a: Option<str>, b: Option<str>) -> bool {
+    match a {
+        .Some(left) => match b {
+            .Some(right) => left == right
+            .None => false
+        }
+        .None => match b {
+            .Some(_) => false
+            .None => true
+        }
+    }
+}
+
+priv fn opt_str_clone(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => Option.Some(text.clone())
+        .None => Option.None
+    }
+}
+
+fn runtime_operation_name(op: anvil.contracts.Operation) -> str {
+    match op {
+        .Health => "health"
+        .Models => "models"
+        .Projects => "projects"
+        .Threads => "threads"
+        .Snapshot => "snapshot"
+        .CreateThread(_) => "create_thread"
+        .UpdateThread(_) => "update_thread"
+        .DeleteThread => "delete_thread"
+        .Revert(_) => "revert"
+        .Fork(_) => "fork"
+        .Start(_) => "start"
+        .Steer(_) => "steer"
+        .Interrupt(_) => "interrupt"
+        .Approve(_) => "approve"
+        .Upload { .. } => "upload"
+        .Download => "download"
+        .DeleteAttachment => "delete_attachment"
+        .CreateProject(_) => "create_project"
+        .UpdateProject(_) => "update_project"
+        .DeleteProject => "delete_project"
+        .Memory => "memory"
+        .Profile(_) => "profile"
+        .CreateFact(_) => "create_fact"
+        .UpdateFact(_) => "update_fact"
+        .DeleteFact => "delete_fact"
+        .Feedback(_) => "feedback"
+        .Servers => "servers"
+        .Reload => "reload"
+        .UpdateServer(_) => "update_server"
+        .Providers => "providers"
+        .DeviceStart => "device_start"
+        .DevicePoll(_) => "device_poll"
+        .Disconnect => "disconnect"
+    }
+}
+
+fn runtime_operation_kind(op: anvil.contracts.Operation) -> RequestKind {
+    match op {
+        .Start(_) => .StreamStart
+        .Steer(_) => .StreamSteer
+        _ => .Request
+    }
+}
+
+fn runtime_model_label(selection: Option<anvil.contracts.ModelSelection>) -> str {
+    match selection {
+        .Some(.Provider(id)) => id.clone()
+        .Some(.Auto) => "auto"
+        .None => "auto"
+    }
+}
+
+fn runtime_operation_prompt_model(op: anvil.contracts.Operation) -> (str, str) {
+    match op {
+        .Start(request) => (request.input.clone(), runtime_model_label(request.model_id))
+        .Steer(request) => (request.input.clone(), runtime_model_label(request.model_id))
+        _ => ("", "auto")
+    }
+}
+
+fn runtime_next_steer_base(last: Option<u64>) -> u64 {
+    let previous = match last {
+        .Some(value) => value
+        .None => 0
+    }
+    let epoch = ((previous >> 32).saturating_add(1)) & 0xFFFF_FFFF
+    (epoch << 32) | 1
+}
+
+pub fn RuntimeState.allocate_request_id(mut r: RuntimeState) -> u64 fails { anvil.contracts.Fault } {
+    if r.next_request_id == std.u64.MAX {
+        fail runtime_fault("request ID space exhausted")
+    }
+    r.next_request_id += 1
+    r.next_request_id
+}
+
+pub fn RuntimeState.inject_backend(mut r: RuntimeState, message: anvil.contracts.BackendMsg) -> bool {
+    r.inbox.try_push(message)
+}
+
+pub fn RuntimeState.pop_inbox(mut r: RuntimeState) -> Option<anvil.contracts.BackendMsg> {
+    r.inbox.pop()
+}
+
+pub fn RuntimeState.close_inbox_sender(mut r: RuntimeState) {
+    r.inbox.close()
+    let _cancelled = RuntimeState.cancel_all_streams(mut r)
+}
+
+pub fn RuntimeState.record_applied(mut r: RuntimeState) {
+    r.applied_messages = r.applied_messages.saturating_add(1)
+}
+
+pub fn RuntimeState.record_stream_sequence(mut r: RuntimeState, thread_id: str, seq: u64) {
+    r.stream_sequences.insert(thread_id.clone(), seq)
+}
+
+pub fn RuntimeState.remove_stream_sequence(mut r: RuntimeState, thread_id: str) {
+    let _removed = r.stream_sequences.remove(thread_id)
+}
+
+pub fn RuntimeState.cancel_stream(mut r: RuntimeState, request_id: u64) -> bool {
+    if !r.stream_registry.contains(request_id) { return false }
+    let _old = r.stream_registry.remove(request_id)
+    r.stream_registry.insert(request_id, true)
+    true
+}
+
+pub fn RuntimeState.cancel_all_streams(mut r: RuntimeState) -> u64 {
+    let ids = r.stream_registry.keys()
+    for i in 0..ids.len() {
+        let _old = r.stream_registry.remove(ids[i].clone())
+        r.stream_registry.insert(ids[i].clone(), true)
+    }
+    ids.len()
+}
+
+pub fn RuntimeState.cancel_request(mut r: RuntimeState, request_id: u64) -> bool {
+    let had_active = match r.active_requests.remove(request_id) {
+        .Some(_) => true
+        .None => false
+    }
+    let had_token = match r.stream_registry.remove(request_id) {
+        .Some(_) => {
+            r.stream_registry.insert(request_id, true)
+            true
+        }
+        .None => false
+    }
+    had_active || had_token
+}
+
+pub fn RuntimeState.retire_request(mut r: RuntimeState, request_id: u64) -> bool {
+    let had_active = match r.active_requests.remove(request_id) {
+        .Some(_) => true
+        .None => false
+    }
+    let _token = r.stream_registry.remove(request_id)
+    had_active
+}
+
+pub fn RuntimeState.connect(mut r: RuntimeState, url: str) -> u64 fails { anvil.contracts.Fault } {
+    let origin = validate_server_origin(url)?
+    r.generation = r.generation.saturating_add(1)
+    r.server_url = .Some(origin)
+    r.active_requests.clear()
+    let _cancelled = RuntimeState.cancel_all_streams(mut r)
+    r.stream_registry.clear()
+    r.generation
+}
+
+pub fn RuntimeState.shutdown(mut r: RuntimeState) -> u64 {
+    let _cancelled = RuntimeState.cancel_all_streams(mut r)
+    r.active_requests.clear()
+    r.stream_registry.clear()
+    r.scheduled.clear()
+    r.workers.shutdown()
+}
+
+fn runtime_issue_core(mut r: RuntimeState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, project_id: Option<str>, thread_id: Option<str>, private: bool, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    let request_id = RuntimeState.allocate_request_id(mut r)?
+    let kind = runtime_operation_kind(op)
+    let operation = runtime_operation_name(op)
+    let (prompt, model_id) = runtime_operation_prompt_model(op)
+    let start_seq = 0u64
+    if kind == .StreamStart || kind == .StreamSteer {
+        let last: Option<u64> = match thread_id {
+            .Some(tid) => RuntimeState.stream_sequence(r, tid)
+            .None => Option.None
+        }
+        if kind == .StreamStart {
+            start_seq = match last {
+                .Some(value) => value.saturating_add(1)
+                .None => 1
+            }
+        } else {
+            start_seq = runtime_next_steer_base(last)
+        }
+    }
+    let server = match r.server_url {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+    let key_thread = opt_str_clone(thread_id)
+    let key_project = opt_str_clone(project_id)
+    let key = anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope {
+            server: server.clone()
+            generation: r.generation
+            project_id: key_project
+            thread_id: key_thread
+            private: private
+        }
+        request_id: request_id
+        operation: operation.clone()
+        entity: entity.clone()
+    }
+    let pending = PendingRequest {
+        request_id: request_id
+        generation: r.generation
+        owner: owner
+        kind: kind
+        operation: operation
+        entity: entity.clone()
+        server: server
+        project_id: opt_str_clone(project_id)
+        thread_id: opt_str_clone(thread_id)
+        private: private
+        accepted: false
+        start_seq: start_seq
+        turn_id: .None
+        prompt: prompt
+        model_id: model_id
+    }
+    r.active_requests.insert(request_id, pending)
+    if kind == .StreamStart || kind == .StreamSteer {
+        r.stream_registry.insert(request_id, false)
+    }
+    anvil.contracts.Command { key: key, owner: owner, op: op.clone() }
+}
+
+/// Allocates a monotonically increasing request ID and registers pending work.
+pub fn RuntimeState.issue(mut r: RuntimeState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, thread_id: Option<str>, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    runtime_issue_core(mut r, owner, op, Option.None, thread_id, false, entity)?
+}
+
+pub fn RuntimeState.issue_scoped(mut r: RuntimeState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, scope: anvil.contracts.Scope, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    runtime_issue_core(mut r, owner, op, scope.project_id, scope.thread_id, scope.private, entity)?
+}
+
+pub fn RuntimeState.try_submit(mut r: RuntimeState, command: anvil.contracts.Command) -> bool {
+    r.workers.try_submit(command)
+}
+
+pub fn RuntimeState.submit(mut r: RuntimeState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, thread_id: Option<str>, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    let command = RuntimeState.issue(mut r, owner, op, thread_id, entity)?
+    if !r.workers.try_submit(command.clone()) {
+        let id = command.key.request_id
+        let _retired = RuntimeState.retire_request(mut r, id)
+        fail runtime_fault("worker command queue is full")
+    }
+    command
+}
+
+pub fn RuntimeState.submit_scoped(mut r: RuntimeState, owner: anvil.contracts.Feature, op: anvil.contracts.Operation, scope: anvil.contracts.Scope, entity: str) -> anvil.contracts.Command fails { anvil.contracts.Fault } {
+    let command = RuntimeState.issue_scoped(mut r, owner, op, scope, entity)?
+    if !r.workers.try_submit(command.clone()) {
+        let id = command.key.request_id
+        let _retired = RuntimeState.retire_request(mut r, id)
+        fail runtime_fault("worker command queue is full")
+    }
+    command
+}
+
+pub fn RuntimeState.take_next_command(mut r: RuntimeState) -> Option<anvil.contracts.Command> {
+    r.workers.take_next()
+}
+
+pub fn RuntimeState.finish_command(mut r: RuntimeState) -> bool {
+    r.workers.finish_one()
+}
+
+pub fn RuntimeState.reserve_request_for(mut r: RuntimeState, owner: anvil.contracts.Feature) -> u64 fails { anvil.contracts.Fault } {
+    let request_id = RuntimeState.allocate_request_id(mut r)?
+    let server = match r.server_url {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+    r.active_requests.insert(request_id, PendingRequest {
+        request_id: request_id
+        generation: r.generation
+        owner: owner
+        kind: .Request
+        operation: ""
+        entity: ""
+        server: server
+    })
+    request_id
+}
+
+pub fn RuntimeState.reserve_request(mut r: RuntimeState) -> u64 fails { anvil.contracts.Fault } {
+    RuntimeState.reserve_request_for(mut r, .Runtime)?
+}
+
+pub fn RuntimeState.message_matches(r: RuntimeState, request_id: u64, message: anvil.contracts.BackendMsg) -> bool {
+    let pending = match r.active_requests.get_view(request_id) {
+        .Some(value) => value
+        .None => return false
+    }
+    if message.owner != pending.owner { return false }
+    if message.key.request_id != pending.request_id { return false }
+    if message.key.operation != pending.operation { return false }
+    if message.key.entity != pending.entity { return false }
+    if message.key.scope.server != pending.server { return false }
+    if message.key.scope.generation != pending.generation { return false }
+    if message.key.scope.private != pending.private { return false }
+    let message_project = opt_str_clone(message.key.scope.project_id)
+    let pending_project = opt_str_clone(pending.project_id)
+    if !opt_str_equal(message_project, pending_project) { return false }
+    let message_thread = opt_str_clone(message.key.scope.thread_id)
+    let pending_thread = opt_str_clone(pending.thread_id)
+    if !opt_str_equal(message_thread, pending_thread) { return false }
+    true
+}
+
+pub fn RuntimeState.schedule_at(mut r: RuntimeState, due_at: f64, work: ScheduledWork) -> u64 {
+    let id = r.next_schedule_id
+    r.next_schedule_id = r.next_schedule_id.saturating_add(1)
+    r.scheduled.push(ScheduledEntry { id: id, due_at: due_at, work: work.clone() })
+    id
+}
+
+pub fn RuntimeState.schedule(mut r: RuntimeState, due_at: f64, work: ScheduledWork) -> u64 {
+    RuntimeState.schedule_at(mut r, due_at, work)
+}
+
+pub fn RuntimeState.next_deadline(r: RuntimeState) -> Option<f64> {
+    let best: Option<f64> = .None
+    for i in 0..r.scheduled.len() {
+        let due = r.scheduled[i].due_at
+        if due.is_finite() {
+            match best {
+                .Some(current) => {
+                    if due < current { best = .Some(due) }
+                }
+                .None => best = .Some(due)
+            }
+        }
+    }
+    best
+}
+
+pub fn RuntimeState.take_due(mut r: RuntimeState, now_secs: f64) -> Option<ScheduledWork> {
+    let best = 0u64
+    let has_best = false
+    for i in 0..r.scheduled.len() {
+        let due_at = r.scheduled[i].due_at
+        let entry_id = r.scheduled[i].id
+        if due_at <= now_secs {
+            if !has_best {
+                best = i
+                has_best = true
+            } else {
+                let current_due = r.scheduled[best].due_at
+                let current_id = r.scheduled[best].id
+                if due_at < current_due || (due_at == current_due && entry_id < current_id) {
+                    best = i
+                }
+            }
+        }
+    }
+    if !has_best { return .None }
+    let taken = r.scheduled[best].work.clone()
+    let kept = Vec.new<ScheduledEntry>()
+    for i in 0..r.scheduled.len() {
+        if i != best {
+            kept.push(r.scheduled[i].clone())
+        }
+    }
+    r.scheduled = kept
+    .Some(taken)
+}
+
+pub fn ScheduledWork.apply(message: anvil.contracts.BackendMsg) -> ScheduledWork {
+    .Apply(message.clone())
+}
+
+pub fn ScheduledWork.submit(command: anvil.contracts.Command) -> ScheduledWork {
+    .Submit(command.clone())
+}

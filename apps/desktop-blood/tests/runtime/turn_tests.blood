@@ -1,0 +1,664 @@
+namespace anvil.tests.runtime
+
+test "all known events map into one indexed live turn" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_full"
+    let turn = "trn_full"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_stage(thread, turn, .Searching, .Some("Looking up sources")), 0.0)
+    assert turns.apply_event(thread, 3, rt_item_started(thread, turn, "itm_reason", .Work, .ReasoningSummary), 0.0)
+    assert turns.apply_event(thread, 4, rt_item_started(thread, turn, "itm_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event(thread, 5, rt_reasoning(thread, turn, "itm_reason", 0, "First thought. "), 0.0)
+    assert turns.apply_event(thread, 6, rt_reasoning(thread, turn, "itm_reason", 1, "Second thought."), 0.0)
+    assert turns.apply_event(thread, 7, rt_reasoning(thread, turn, "itm_reason", 0, "More first."), 0.0)
+    assert turns.apply_event(thread, 8, rt_item_started(thread, turn, "itm_tool", .Work, .ToolCall), 0.0)
+    assert turns.apply_event(thread, 9, rt_tool_delta(thread, turn, "itm_tool", "line 1\n"), 0.0)
+    assert turns.apply_event(thread, 10, rt_tool_delta(thread, turn, "itm_tool", "line 2\n"), 0.0)
+    assert turns.apply_event(thread, 11, rt_item_started(thread, turn, "itm_artifact", .Work, .Artifact), 0.0)
+    assert turns.apply_event(thread, 12, rt_artifact_delta(thread, turn, "itm_artifact", "art_1", "text/html", "Report", "<!doctype html>"), 0.0)
+    assert turns.apply_event(thread, 13, rt_artifact_delta(thread, turn, "itm_artifact", "art_1", "text/html", "Report", "<p>ok</p>"), 0.0)
+    assert turns.apply_event(thread, 14, rt_item_completed(thread, turn, "itm_artifact"), 0.0)
+    assert turns.apply_event(thread, 15, rt_delta(thread, turn, "itm_answer", "Draft answer"), 0.0)
+    assert turns.apply_event(thread, 16, rt_replace(thread, turn, "itm_answer", "Final answer"), 0.0)
+    assert turns.apply_event(thread, 17, rt_delta(thread, turn, "itm_answer", " with detail."), 0.0)
+    assert turns.apply_event(thread, 18, rt_item_completed(thread, turn, "itm_answer"), 0.0)
+    assert turns.apply_event(thread, 19, rt_source(thread, turn, 1, "Example Report", .Web), 0.0)
+    assert turns.apply_event(thread, 20, rt_source(thread, turn, 2, "Anvil Docs", .Doc), 0.0)
+    assert turns.apply_event(thread, 21, rt_memory(thread, turn), 0.0)
+    assert turns.apply_event(thread, 22, rt_attempt(thread, turn, .Memory, "memory:curator", .Succeeded), 0.0)
+    assert turns.apply_event(thread, 23, rt_attempt(thread, turn, .Search, "web:anvil", .Skipped), 0.0)
+    assert turns.apply_event(thread, 24, rt_followups(thread, turn, ["Compare with SQLite", "Show the sources"]), 0.0)
+    assert turns.apply_event(thread, 25, rt_approval_required(thread, turn, "itm_tool", "apr_all", "filesystem", "write_file"), 0.0)
+    assert turns.apply_event(thread, 26, rt_approval_resolved(thread, turn, "itm_tool", "apr_all", .Approve), 0.0)
+    assert turns.apply_event(thread, 27, rt_completed(thread, turn, .Completed, .Some(rt_usage(460)), .None), 0.0)
+
+    assert rt_seq(turns, thread) == 27
+    assert rt_status(turns, thread) == .Running
+    assert rt_completion_received(turns, thread)
+    assert !rt_final_applied(turns, thread)
+    assert rt_item_count(turns, thread) == 4
+    assert rt_text(turns, thread, "itm_answer") == "Final answer"
+    assert rt_tool(turns, thread, "itm_tool") == "line 1\nline 2\n"
+    assert rt_summary(turns, thread, "itm_reason", 0) == "First thought. More first."
+    assert rt_summary(turns, thread, "itm_reason", 1) == "Second thought."
+    assert rt_pending_approv_ids(turns, thread).len() == 0
+
+    match turns.turn(thread) {
+        .Some(live) => {
+            assert live.turn_id == "trn_full"
+            assert live.client_message_id == .Some("msg-1")
+            assert live.resolved_model_id == .Some("opencode-go/deepseek-v4.1-flash")
+            assert live.escalated_from_model_id == .Some("opencode-go/glm-5.3")
+            assert live.stage == .Some(.Searching)
+            assert live.stage_detail == .Some("Looking up sources")
+            let route = match live.route {
+                .Some(value) => value
+                .None => rt_route()
+            }
+            assert route.task_type == .DeepResearch
+            assert route.effort == .Deep
+            assert route.answer_shape == .StructuredGuide
+            assert route.needs_web_search
+            assert route.search_queries.len() == 2
+            assert route.memory_depth == .FullCurated
+            assert route.candidate_skill_names[0] == "research-brief"
+            assert !route.should_clarify
+            assert live.items[0].id == "itm_reason"
+            assert live.items[1].id == "itm_answer"
+            assert live.items[2].id == "itm_tool"
+            assert live.items[3].id == "itm_artifact"
+            match live.item("itm_reason") {
+                .Some(item) => {
+                    assert item.role == .Some(.Work)
+                    assert item.kind == .Some(.ReasoningSummary)
+                    assert item.started
+                }
+                .None => assert false
+            }
+            match live.item("itm_answer") {
+                .Some(item) => {
+                    assert item.role == .Some(.Bubble)
+                    assert item.kind == .Some(.AgentMessage)
+                    assert item.completed
+                }
+                .None => assert false
+            }
+            match live.artifact("art_1") {
+                .Some(artifact) => {
+                    assert artifact.item_id == "itm_artifact"
+                    assert artifact.mime_type == "text/html"
+                    assert artifact.title == "Report"
+                    assert artifact.content == "<!doctype html><p>ok</p>"
+                    assert artifact.complete
+                    assert (artifact.preview() ?? "") == "<!doctype html><p>ok</p>"
+                }
+                .None => assert false
+            }
+            assert live.sources.len() == 2
+            match live.source(1) {
+                .Some(source) => assert source.title == "Example Report"
+                .None => assert false
+            }
+            match live.source(2) {
+                .Some(source) => assert source.kind == .Doc
+                .None => assert false
+            }
+            assert live.memory_citations.len() == 1
+            assert live.memory_citations[0].memory_id == "fact_01"
+            assert live.attempts.len() == 2
+            assert live.attempts[0].subsystem == .Memory
+            assert live.attempts[0].outcome == .Succeeded
+            assert live.attempts[1].subsystem == .Search
+            assert live.attempts[1].outcome == .Skipped
+            assert live.followups.len() == 2
+            assert live.followups[0] == "Compare with SQLite"
+            assert !live.has_pending_approval("apr_all")
+        }
+        .None => assert false
+    }
+
+    let frames = rt_drain(mut clock, mut turns, thread)
+    assert frames >= 1 && frames <= 8
+    assert rt_status(turns, thread) == .Completed
+    assert rt_final_applied(turns, thread)
+    assert rt_text(turns, thread, "itm_answer") == "Final answer with detail."
+    assert rt_tool(turns, thread, "itm_tool") == "line 1\nline 2\n"
+    match turns.turn(thread) {
+        .Some(live) => {
+            let usage = match live.usage {
+                .Some(value) => value
+                .None => rt_usage(0)
+            }
+            assert usage.input_tokens == 120
+            assert usage.output_tokens == 340
+            assert usage.reasoning_tokens == .Some(40)
+            assert usage.cached_input_tokens == .Some(10)
+            assert usage.total_tokens == 460
+            assert (usage.cost_usd ?? 0.0) - 0.0125 < 0.00001
+            assert live.error.is_none()
+        }
+        .None => assert false
+    }
+    assert turns.next_deadline().is_none()
+}
+
+test "interleaved threads keep live state on their own thread" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    assert turns.apply_event("thr_alpha", 1, rt_started("thr_alpha", "trn_alpha"), 0.0)
+    assert turns.apply_event("thr_beta", 1, rt_started("thr_beta", "trn_beta"), 0.0)
+    assert turns.apply_event("thr_alpha", 2, rt_item_started("thr_alpha", "trn_alpha", "itm_alpha_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event("thr_beta", 2, rt_item_started("thr_beta", "trn_beta", "itm_beta_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event("thr_alpha", 3, rt_delta("thr_alpha", "trn_alpha", "itm_alpha_answer", "Alpha provisional"), 0.0)
+    assert turns.apply_event("thr_beta", 3, rt_delta("thr_beta", "trn_beta", "itm_beta_answer", "Beta provisional"), 0.0)
+    assert turns.apply_event("thr_alpha", 4, rt_source("thr_alpha", "trn_alpha", 1, "Alpha Source", .Web), 0.0)
+    assert turns.apply_event("thr_beta", 4, rt_source("thr_beta", "trn_beta", 1, "Beta Source", .Web), 0.0)
+    assert turns.apply_event("thr_alpha", 5, rt_replace("thr_alpha", "trn_alpha", "itm_alpha_answer", "Alpha final"), 0.0)
+    assert turns.apply_event("thr_beta", 5, rt_delta("thr_beta", "trn_beta", "itm_beta_answer", " continues"), 0.0)
+    assert turns.apply_event("thr_alpha", 6, rt_delta("thr_alpha", "trn_alpha", "itm_alpha_answer", " line"), 0.0)
+    assert turns.apply_event("thr_beta", 6, rt_replace("thr_beta", "trn_beta", "itm_beta_answer", "Beta final"), 0.0)
+    assert turns.apply_event("thr_alpha", 7, rt_stage("thr_alpha", "trn_alpha", .Drafting, .None), 0.0)
+    assert turns.apply_event("thr_beta", 7, rt_delta("thr_beta", "trn_beta", "itm_beta_answer", " line"), 0.0)
+    assert turns.apply_event("thr_alpha", 8, rt_completed("thr_alpha", "trn_alpha", .Completed, .Some(rt_usage(33)), .None), 0.0)
+    assert turns.apply_event("thr_beta", 8, rt_completed("thr_beta", "trn_beta", .Completed, .Some(rt_usage(99)), .None), 0.0)
+
+    assert turns.turn("thr_alpha") is .Some(_)
+    assert turns.turn("thr_beta") is .Some(_)
+    assert rt_seq(turns, "thr_alpha") == 8
+    assert rt_seq(turns, "thr_beta") == 8
+    assert rt_text(turns, "thr_alpha", "itm_alpha_answer") == "Alpha final"
+    assert rt_text(turns, "thr_beta", "itm_beta_answer") == "Beta final"
+    match turns.turn("thr_alpha") {
+        .Some(live) => {
+            assert live.stage == .Some(.Drafting)
+            assert live.source(1) is .Some(_)
+            assert live.item("itm_beta_answer").is_none()
+        }
+        .None => assert false
+    }
+
+    let frames = 0u64
+    while !rt_final_applied(turns, "thr_alpha") || !rt_final_applied(turns, "thr_beta") {
+        frames += 1
+        assert frames <= 12
+        clock.advance(0.01667)
+        let _changed = turns.step(clock.now())
+    }
+    assert rt_status(turns, "thr_alpha") == .Completed
+    assert rt_status(turns, "thr_beta") == .Completed
+    assert rt_text(turns, "thr_alpha", "itm_alpha_answer") == "Alpha final line"
+    assert rt_text(turns, "thr_beta", "itm_beta_answer") == "Beta final line"
+    assert rt_live_usage(turns, "thr_alpha").total_tokens == 33
+    assert rt_live_usage(turns, "thr_beta").total_tokens == 99
+    assert turns.next_deadline().is_none()
+}
+
+test "only scheduled content reaches visible text and hidden flushes it" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_stream"
+    let turn = "trn_stream"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_item_started(thread, turn, "itm_stream_reason", .Work, .ReasoningSummary), 0.0)
+    assert turns.apply_event(thread, 3, rt_reasoning(thread, turn, "itm_stream_reason", 0, "Think"), 0.0)
+    assert rt_summary(turns, thread, "itm_stream_reason", 0) == "Think"
+    assert turns.next_deadline().is_none()
+
+    assert turns.apply_event(thread, 4, rt_item_started(thread, turn, "itm_stream_answer", .Bubble, .AgentMessage), 0.0)
+    let full_prose = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST"
+    assert turns.apply_event(thread, 5, rt_delta(thread, turn, "itm_stream_answer", full_prose), 0.0)
+    assert rt_text(turns, thread, "itm_stream_answer") == ""
+    assert turns.next_deadline() == .Some(0.01667)
+    assert turns.step(0.0) == false
+
+    clock.advance(0.01667)
+    assert turns.step(clock.now())
+    assert rt_text(turns, thread, "itm_stream_answer").len() == 22
+    let guard = 0u64
+    while rt_text(turns, thread, "itm_stream_answer").len() < full_prose.len() {
+        guard += 1
+        assert guard < 12
+        clock.advance(0.01667)
+        let _changed = turns.step(clock.now())
+    }
+    assert rt_text(turns, thread, "itm_stream_answer") == full_prose
+    assert turns.next_deadline().is_none()
+
+    assert turns.apply_event(thread, 6, rt_item_started(thread, turn, "itm_stream_tool", .Work, .ToolCall), clock.now())
+    assert turns.apply_event(thread, 7, rt_tool_delta(thread, turn, "itm_stream_tool", "tool one\n"), clock.now())
+    assert turns.apply_event(thread, 8, rt_tool_delta(thread, turn, "itm_stream_tool", "tool two\n"), clock.now())
+    assert rt_tool(turns, thread, "itm_stream_tool") == ""
+    let deadline = turns.next_deadline() ?? 0.0
+    assert (deadline - (clock.now() + 0.05)).abs() < 1e-9
+    clock.advance(0.049)
+    assert turns.step(clock.now()) == false
+    assert rt_tool(turns, thread, "itm_stream_tool") == ""
+    clock.advance(0.001)
+    assert turns.step(clock.now())
+    assert rt_tool(turns, thread, "itm_stream_tool") == "tool one\ntool two\n"
+
+    assert turns.apply_event(thread, 9, rt_delta(thread, turn, "itm_stream_answer", " tail"), clock.now())
+    assert rt_text(turns, thread, "itm_stream_answer") == full_prose
+    assert turns.next_deadline() == .Some(clock.now() + 0.01667)
+    assert turns.set_hidden(true)
+    assert turns.is_hidden()
+    assert rt_text(turns, thread, "itm_stream_answer") == "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST tail"
+    assert turns.next_deadline().is_none()
+    assert turns.set_hidden(false) == false
+    assert !turns.is_hidden()
+    assert turns.apply_event(thread, 10, rt_completed(thread, turn, .Completed, .None, .None), clock.now())
+    assert rt_status(turns, thread) == .Completed
+    assert rt_text(turns, thread, "itm_stream_answer") == "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST tail"
+}
+
+test "correction discards buffered draft and never shows it again" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_correction"
+    let turn = "trn_correction"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_item_started(thread, turn, "itm_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event(thread, 3, rt_delta(thread, turn, "itm_answer", "Provisional draft text"), 0.0)
+    assert rt_text(turns, thread, "itm_answer") == ""
+    clock.advance(0.01667)
+    assert turns.step(clock.now())
+    assert rt_text(turns, thread, "itm_answer") == "Provisional draft text"
+    assert turns.apply_event(thread, 4, rt_replace(thread, turn, "itm_answer", "Corrected answer"), 0.0)
+    assert rt_text(turns, thread, "itm_answer") == "Corrected answer"
+    assert turns.next_deadline().is_none()
+    clock.advance(1.0)
+    assert turns.step(clock.now()) == false
+    assert turns.apply_event(thread, 5, rt_delta(thread, turn, "itm_answer", " after correction"), clock.now())
+    assert rt_text(turns, thread, "itm_answer") == "Corrected answer"
+    assert turns.apply_event(thread, 6, rt_completed(thread, turn, .Completed, .None, .None), clock.now())
+    let _ = rt_drain(mut clock, mut turns, thread)
+    assert rt_text(turns, thread, "itm_answer") == "Corrected answer after correction"
+    assert rt_status(turns, thread) == .Completed
+}
+
+test "duplicate source ids are ignored and sources stay in order" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_sources"
+    let turn = "trn_sources"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_source(thread, turn, 1, "First source", .Web), 0.0)
+    assert turns.apply_event(thread, 3, rt_source(thread, turn, 1, "Duplicate source", .Doc), 0.0)
+    assert turns.apply_event(thread, 4, rt_source(thread, turn, 2, "Second source", .Doc), 0.0)
+    assert turns.apply_event(thread, 5, rt_completed(thread, turn, .Completed, .None, .None), 0.0)
+    assert rt_status(turns, thread) == .Completed
+    match turns.turn(thread) {
+        .Some(live) => {
+            assert live.sources.len() == 2
+            let ids = live.sources.keys()
+            assert ids.len() == 2 && ids[0] == 1 && ids[1] == 2
+            match live.source(1) {
+                .Some(source) => assert source.title == "First source"
+                .None => assert false
+            }
+            match live.source(2) {
+                .Some(source) => {
+                    assert source.title == "Second source"
+                    assert source.url == "https://example.com/source"
+                }
+                .None => assert false
+            }
+        }
+        .None => assert false
+    }
+    let _ = clock
+}
+
+test "unknown events are ignored without disturbing live state" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_unknown"
+    let turn = "trn_unknown"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    let unknown = anvil.contracts.TurnEvent.Unknown { tag: "future/progress", raw: "{\"type\":\"future/progress\"}" }
+    assert !turns.apply_event(thread, 2, unknown, 0.0)
+    assert rt_seq(turns, thread) == 1
+    assert rt_item_count(turns, thread) == 0
+    assert turns.apply_event(thread, 3, rt_item_started(thread, turn, "itm_unknown_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event(thread, 4, rt_delta(thread, turn, "itm_unknown_answer", "Known text"), 0.0)
+    assert turns.apply_event(thread, 5, rt_completed(thread, turn, .Completed, .None, .None), 0.0)
+    let frames = rt_drain(mut clock, mut turns, thread)
+    assert frames <= 8
+    assert rt_status(turns, thread) == .Completed
+    assert rt_text(turns, thread, "itm_unknown_answer") == "Known text"
+}
+
+test "completion waits for drain and applies exactly one final status" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_completion"
+    let turn = "trn_completion"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_item_started(thread, turn, "itm_completion_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event(thread, 3, rt_delta(thread, turn, "itm_completion_answer", "Completion answer keeps draining prose across multiple frames so the final status waits"), 0.0)
+    assert turns.apply_event(thread, 4, rt_delta(thread, turn, "itm_completion_answer", " before it is applied exactly once."), 0.0)
+    assert turns.apply_event(thread, 5, rt_completed(thread, turn, .Completed, .Some(rt_usage(460)), .None), 0.0)
+    assert rt_status(turns, thread) == .Running
+    assert rt_completion_received(turns, thread)
+    assert !rt_final_applied(turns, thread)
+    assert rt_text(turns, thread, "itm_completion_answer") == ""
+    let expected = "Completion answer keeps draining prose across multiple frames so the final status waits before it is applied exactly once."
+    let frames = rt_drain(mut clock, mut turns, thread)
+    assert frames <= 8
+    assert rt_status(turns, thread) == .Completed
+    assert rt_final_applied(turns, thread)
+    assert rt_text(turns, thread, "itm_completion_answer") == expected
+    match turns.turn(thread) {
+        .Some(live) => {
+            assert rt_live_usage(turns, thread).total_tokens == 460
+            assert live.error.is_none()
+        }
+        .None => assert false
+    }
+    assert turns.next_deadline().is_none()
+    let duplicate = rt_completed(thread, turn, .Failed, .None, .Some(anvil.contracts.TurnError { code: "duplicate_completion", message: "ignore", retryable: false }))
+    assert !turns.apply_event(thread, 6, duplicate, clock.now())
+    assert !turns.apply_event(thread, 7, rt_delta(thread, turn, "itm_completion_answer", " Late ignored text."), clock.now())
+    clock.advance(0.2)
+    assert turns.step(clock.now()) == false
+    assert rt_text(turns, thread, "itm_completion_answer") == expected
+    assert rt_status(turns, thread) == .Completed
+}
+
+test "failure and interruption apply terminal state after drain" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_failure"
+    let turn = "trn_failure"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_item_started(thread, turn, "itm_failure_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event(thread, 3, rt_delta(thread, turn, "itm_failure_answer", "Partial failure answer"), 0.0)
+    let error = anvil.contracts.TurnError { code: "provider_error", message: "The model provider returned an error.", retryable: true }
+    assert turns.apply_event(thread, 4, rt_completed(thread, turn, .Failed, .None, .Some(error)), 0.0)
+    assert rt_status(turns, thread) == .Running
+    assert rt_completion_received(turns, thread)
+    let frames = rt_drain(mut clock, mut turns, thread)
+    assert frames <= 8
+    assert rt_status(turns, thread) == .Failed
+    assert rt_text(turns, thread, "itm_failure_answer") == "Partial failure answer"
+    match turns.turn(thread) {
+        .Some(live) => {
+            let failure = match live.error {
+                .Some(value) => value
+                .None => anvil.contracts.TurnError { code: "", message: "", retryable: false }
+            }
+            assert failure.code == "provider_error"
+            assert failure.message == "The model provider returned an error."
+            assert failure.retryable
+            assert live.usage.is_none()
+            assert live.pending_approvals.is_empty()
+        }
+        .None => assert false
+    }
+
+    let clock2 = anvil.runtime.FakeClock.new(0.0)
+    let interrupted = anvil.runtime.TurnState.new()
+    let thread2 = "thr_interrupt"
+    let turn2 = "trn_interrupt"
+    assert interrupted.apply_event(thread2, 1, rt_started(thread2, turn2), 0.0)
+    assert interrupted.apply_event(thread2, 2, rt_item_started(thread2, turn2, "itm_interrupt_answer", .Bubble, .AgentMessage), 0.0)
+    assert interrupted.apply_event(thread2, 3, rt_delta(thread2, turn2, "itm_interrupt_answer", "Interrupted answer"), 0.0)
+    let usage = anvil.contracts.TokenUsage { input_tokens: 10, output_tokens: 4, total_tokens: 14 }
+    assert interrupted.apply_event(thread2, 4, rt_completed(thread2, turn2, .Interrupted, .Some(usage), .None), 0.0)
+    assert rt_status(interrupted, thread2) == .Running
+    let frames2 = rt_drain(mut clock2, mut interrupted, thread2)
+    assert frames2 <= 8
+    assert rt_status(interrupted, thread2) == .Interrupted
+    assert rt_text(interrupted, thread2, "itm_interrupt_answer") == "Interrupted answer"
+    match interrupted.turn(thread2) {
+        .Some(live) => {
+            let used = match live.usage {
+                .Some(value) => value
+                .None => anvil.contracts.TokenUsage { input_tokens: 0, output_tokens: 0, total_tokens: 0 }
+            }
+            assert used.input_tokens == 10
+            assert used.output_tokens == 4
+            assert used.total_tokens == 14
+            assert live.error.is_none()
+        }
+        .None => assert false
+    }
+    assert interrupted.next_deadline().is_none()
+}
+
+test "approvals are indexed resolved and tracked while hidden" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let _hidden_changed = turns.set_hidden(true)
+    assert turns.is_hidden()
+    let thread = "thr_approval"
+    let turn = "trn_approval"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_item_started(thread, turn, "itm_approval_tool", .Work, .ToolCall), 0.0)
+    assert turns.apply_event(thread, 3, rt_approval_required(thread, turn, "itm_approval_tool", "apr_first", "filesystem", "write_file"), 0.0)
+    assert turns.apply_event(thread, 4, rt_approval_required(thread, turn, "itm_approval_tool", "apr_first", "other", "duplicate_tool"), 0.0)
+    assert turns.apply_event(thread, 5, rt_approval_required(thread, turn, "itm_approval_tool", "apr_second", "shell", "run"), 0.0)
+    let ids = rt_pending_approv_ids(turns, thread)
+    assert ids.len() == 2
+    assert ids[0] == "apr_first"
+    assert ids[1] == "apr_second"
+    match turns.turn(thread) {
+        .Some(live) => {
+            match live.pending_approval("apr_first") {
+                .Some(approval) => {
+                    assert approval.item_id == "itm_approval_tool"
+                    assert approval.server == "filesystem"
+                    assert approval.tool_name == "write_file"
+                    assert approval.args_preview == "{\"path\":\"notes.md\"}"
+                    assert approval.reason == "Writes outside the workspace"
+                }
+                .None => assert false
+            }
+            match live.pending_approval("apr_second") {
+                .Some(approval) => {
+                    assert approval.server == "shell"
+                    assert approval.tool_name == "run"
+                }
+                .None => assert false
+            }
+            assert live.has_pending_approvals()
+        }
+        .None => assert false
+    }
+    assert turns.has_pending_approvals(thread)
+
+    assert turns.apply_event(thread, 6, rt_approval_resolved(thread, turn, "itm_approval_tool", "apr_first", .Approve), 0.0)
+    let ids_after = rt_pending_approv_ids(turns, thread)
+    assert ids_after.len() == 1 && ids_after[0] == "apr_second"
+    assert turns.has_pending_approvals(thread)
+    assert turns.apply_event(thread, 7, rt_completed(thread, turn, .Completed, .None, .None), 0.0)
+    assert rt_status(turns, thread) == .Completed
+    assert rt_pending_approv_ids(turns, thread).len() == 0
+    assert !turns.has_pending_approvals(thread)
+    assert turns.next_deadline().is_none()
+    let _ = clock
+}
+
+test "obsolete packets foreign turns and late events are ignored" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let alpha = "thr_alpha"
+    let turn = "trn_alpha"
+    assert turns.apply_event(alpha, 1, rt_started(alpha, turn), 0.0)
+    assert turns.apply_event(alpha, 2, rt_item_started(alpha, turn, "itm_alpha_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event(alpha, 3, rt_delta(alpha, turn, "itm_alpha_answer", "Alpha provisional"), 0.0)
+    assert rt_seq(turns, alpha) == 3
+    assert !turns.apply_event(alpha, 3, rt_delta(alpha, turn, "itm_alpha_answer", "duplicate"), 0.0)
+    assert rt_seq(turns, alpha) == 3
+    clock.advance(0.01667)
+    assert turns.step(clock.now())
+    assert rt_text(turns, alpha, "itm_alpha_answer") == "Alpha provisional"
+
+    assert !turns.apply_event(alpha, 4, rt_delta("thr_beta", "trn_beta", "itm_beta_answer", "Beta"), 0.0)
+    assert turns.turn("thr_beta").is_none()
+    assert !turns.apply_event(alpha, 5, rt_delta(alpha, "trn_foreign", "itm_alpha_answer", " foreign"), 0.0)
+    assert rt_seq(turns, alpha) == 3
+    assert rt_text(turns, alpha, "itm_alpha_answer") == "Alpha provisional"
+
+    assert turns.apply_event(alpha, 6, rt_replace(alpha, turn, "itm_alpha_answer", "Alpha provisional"), 0.0)
+    assert turns.apply_event(alpha, 7, rt_completed(alpha, turn, .Completed, .None, .None), 0.0)
+    assert rt_status(turns, alpha) == .Completed
+    assert !turns.apply_event(alpha, 8, rt_delta(alpha, turn, "itm_alpha_answer", " late"), 0.0)
+    clock.advance(0.2)
+    assert turns.step(clock.now()) == false
+    assert rt_text(turns, alpha, "itm_alpha_answer") == "Alpha provisional"
+}
+
+test "fail_stream flushes buffered content and handles pending and completed turns" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_full"
+    let turn = "trn_full"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_item_started(thread, turn, "itm_answer", .Bubble, .AgentMessage), 0.0)
+    assert turns.apply_event(thread, 3, rt_delta(thread, turn, "itm_answer", "buffered prose"), 0.0)
+    assert turns.apply_event(thread, 4, rt_item_started(thread, turn, "itm_tool", .Work, .ToolCall), 0.0)
+    assert turns.apply_event(thread, 5, rt_tool_delta(thread, turn, "itm_tool", "tool out"), 0.0)
+    assert rt_text(turns, thread, "itm_answer") == ""
+    assert rt_tool(turns, thread, "itm_tool") == ""
+    assert turns.fail_stream(thread, "stream EOF")
+    assert rt_status(turns, thread) == .Failed
+    assert rt_final_applied(turns, thread)
+    assert rt_text(turns, thread, "itm_answer") == "buffered prose"
+    assert rt_tool(turns, thread, "itm_tool") == "tool out"
+    match turns.turn(thread) {
+        .Some(live) => {
+            let failure = match live.error {
+                .Some(value) => value
+                .None => anvil.contracts.TurnError { code: "", message: "", retryable: false }
+            }
+            assert failure.message == "stream EOF"
+            assert failure.code == "stream_error"
+            assert failure.retryable
+        }
+        .None => assert false
+    }
+
+    assert turns.accept_turn("thr-pending", "Submitted prompt", "model")
+    assert turns.pending_turn("thr-pending") is .Some(_)
+    assert turns.fail_stream("thr-pending", "EOF before first event")
+    assert turns.pending_turn("thr-pending").is_none()
+    assert turns.turn("thr-pending").is_none()
+
+    let clock2 = anvil.runtime.FakeClock.new(0.0)
+    let completed = anvil.runtime.TurnState.new()
+    assert completed.apply_event("thr_c", 1, rt_started("thr_c", "trn_c"), 0.0)
+    assert completed.apply_event("thr_c", 2, rt_item_started("thr_c", "trn_c", "itm_c", .Bubble, .AgentMessage), 0.0)
+    assert completed.apply_event("thr_c", 3, rt_delta("thr_c", "trn_c", "itm_c", "Complete"), 0.0)
+    assert completed.apply_event("thr_c", 4, rt_completed("thr_c", "trn_c", .Completed, .None, .None), 0.0)
+    assert rt_completion_received(completed, "thr_c")
+    assert rt_status(completed, "thr_c") == .Running
+    assert !completed.fail_stream("thr_c", "late transport error")
+    let _ = rt_drain(mut clock2, mut completed, "thr_c")
+    assert rt_status(completed, "thr_c") == .Completed
+    assert rt_text(completed, "thr_c", "itm_c") == "Complete"
+    let _ = clock
+}
+
+test "unfinished artifacts stay non previewable until their own item completes" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    let thread = "thr_art"
+    let turn = "trn_art"
+    assert turns.apply_event(thread, 1, rt_started(thread, turn), 0.0)
+    assert turns.apply_event(thread, 2, rt_item_started(thread, turn, "itm_artifact", .Work, .Artifact), 0.0)
+    assert turns.apply_event(thread, 3, rt_artifact_delta(thread, turn, "itm_artifact", "art_1", "text/html", "Report", "<!doctype html><p>ok</p>"), 0.0)
+    match turns.turn(thread) {
+        .Some(live) => match live.artifact("art_1") {
+            .Some(partial) => {
+                assert !partial.complete
+                assert partial.preview().is_none()
+                assert partial.content == "<!doctype html><p>ok</p>"
+            }
+            .None => assert false
+        }
+        .None => assert false
+    }
+    assert turns.apply_event(thread, 4, rt_item_completed(thread, turn, "itm_artifact"), 0.0)
+    match turns.turn(thread) {
+        .Some(live) => match live.artifact("art_1") {
+            .Some(complete) => {
+                assert complete.complete
+                assert (complete.preview() ?? "") == "<!doctype html><p>ok</p>"
+            }
+            .None => assert false
+        }
+        .None => assert false
+    }
+
+    let failed = anvil.runtime.TurnState.new()
+    let t2 = "thr_art_fail"
+    let turn2 = "trn_art_fail"
+    assert failed.apply_event(t2, 1, rt_started(t2, turn2), 0.0)
+    assert failed.apply_event(t2, 2, rt_item_started(t2, turn2, "itm_artifact", .Work, .Artifact), 0.0)
+    assert failed.apply_event(t2, 3, rt_artifact_delta(t2, turn2, "itm_artifact", "art_1", "text/html", "Report", "<p>partial</p>"), 0.0)
+    assert failed.fail_stream(t2, "truncated before artifact item completed")
+    match failed.turn(t2) {
+        .Some(live) => match live.artifact("art_1") {
+            .Some(artifact) => {
+                assert rt_status(failed, t2) == .Failed
+                assert !artifact.complete
+                assert artifact.preview().is_none()
+                assert artifact.content == "<p>partial</p>"
+            }
+            .None => assert false
+        }
+        .None => assert false
+    }
+
+    let completed_without_item = anvil.runtime.TurnState.new()
+    let t3 = "thr_art_complete_early"
+    let turn3 = "trn_art_complete_early"
+    assert completed_without_item.apply_event(t3, 1, rt_started(t3, turn3), 0.0)
+    assert completed_without_item.apply_event(t3, 2, rt_item_started(t3, turn3, "itm_artifact", .Work, .Artifact), 0.0)
+    assert completed_without_item.apply_event(t3, 3, rt_artifact_delta(t3, turn3, "itm_artifact", "art_1", "text/html", "Report", "<p>x</p>"), 0.0)
+    assert completed_without_item.apply_event(t3, 4, rt_completed(t3, turn3, .Completed, .None, .None), 0.0)
+    let _ = rt_drain(mut clock, mut completed_without_item, t3)
+    match completed_without_item.turn(t3) {
+        .Some(live) => match live.artifact("art_1") {
+            .Some(artifact) => {
+                assert rt_status(completed_without_item, t3) == .Completed
+                assert !artifact.complete
+            }
+            .None => assert false
+        }
+        .None => assert false
+    }
+}
+
+test "accept turn and accept steer bind pending prompts and sequence boundaries" {
+    let clock = anvil.runtime.FakeClock.new(0.0)
+    let turns = anvil.runtime.TurnState.new()
+    assert turns.accept_turn("thr_p", "Hello", "m1")
+    assert rt_pending_prompt(turns, "thr_p") == "Hello"
+    assert turns.apply_event("thr_p", 1, rt_started("thr_p", "trn_p"), 0.0)
+    assert turns.pending_turn("thr_p").is_none()
+    match turns.turn("thr_p") {
+        .Some(live) => {
+            assert live.user_text == "Hello"
+            assert live.requested_model_id == .Some("m1")
+        }
+        .None => assert false
+    }
+
+    let base = 0x1_0000_0001u64
+    assert turns.accept_steer("thr_p", "New prompt", "m2", base)
+    assert turns.last_sequence("thr_p") == .Some(0x1_0000_0000u64)
+    assert rt_pending_prompt(turns, "thr_p") == "New prompt"
+    assert !turns.apply_event("thr_p", 5, rt_started("thr_p", "trn_old"), 0.0)
+    assert turns.apply_event("thr_p", base, rt_started("thr_p", "trn_steer"), clock.now())
+    match turns.turn("thr_p") {
+        .Some(live) => {
+            assert live.turn_id == "trn_steer"
+            assert live.user_text == "New prompt"
+            assert live.requested_model_id == .Some("m2")
+        }
+        .None => assert false
+    }
+}

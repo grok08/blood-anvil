@@ -1,0 +1,223 @@
+namespace anvil.runtime
+
+// Startup server selection and loopback endpoint validation.
+// Precedence: CLI --server > ANVIL_SERVER_URL > saved preference > loopback default.
+// Diagnostics never echo the supplied endpoint or credentials.
+
+pub struct ParsedArgs {
+    pub server: Option<str> = .None
+    pub host_args: Vec<str> = []
+}
+
+pub struct StartupConfig {
+    pub server_url: str
+    pub host_args: Vec<str>
+    pub deterministic: bool
+}
+
+priv fn startup_invalid(message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: .InvalidRequest, message: message.clone() }
+}
+
+priv fn has_whitespace_or_control(s: str) -> bool {
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let i = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn loopback_ipv4(host: str) -> bool {
+    if !host.starts_with("127.") { return false }
+    let dots: u64 = 0
+    let part_len: u64 = 0
+    let part_value: u64 = 0
+    let i = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == '.' {
+            if part_len == 0 || part_value > 255 { return false }
+            dots += 1
+            part_len = 0
+            part_value = 0
+        } else if b >= '0' && b <= '9' {
+            part_len += 1
+            part_value = part_value * 10 + (b - '0').to_u64()
+            if part_value > 255 { return false }
+        } else {
+            return false
+        }
+        i += 1
+    }
+    if part_len == 0 || part_value > 255 { return false }
+    dots == 3
+}
+
+priv fn valid_loopback_host(host: str) -> bool {
+    if std.text.eq_ignore_ascii_case(host, "localhost") { return true }
+    if host == "[::1]" { return true }
+    loopback_ipv4(host)
+}
+
+priv fn parse_authority(authority: str) -> str fails { anvil.contracts.Fault } {
+    if authority.is_empty() {
+        fail startup_invalid("invalid server endpoint: endpoint must include a host")
+    }
+    let host: str = ""
+    let port_text: str = ""
+    if authority.starts_with("[::1]:") {
+        host = "[::1]"
+        port_text = authority[6..].clone()
+    } else if authority.starts_with("[") {
+        fail startup_invalid("invalid server endpoint: endpoint host must be a loopback address")
+    } else {
+        let last_colon: u64 = 0
+        let found = false
+        let colons: u64 = 0
+        let i = 0
+        while i < authority.len() {
+            if authority.byte(i) == ':' {
+                last_colon = i
+                colons += 1
+                found = true
+            }
+            i += 1
+        }
+        if !found || colons != 1 {
+            fail startup_invalid("invalid server endpoint: endpoint must include an explicit loopback port")
+        }
+        host = authority[0..last_colon].clone()
+        port_text = authority[last_colon + 1..].clone()
+        if !valid_loopback_host(host) {
+            fail startup_invalid("invalid server endpoint: endpoint host must be a loopback address (127.0.0.1, ::1, or localhost)")
+        }
+    }
+    if host.is_empty() || !valid_loopback_host(host) {
+        fail startup_invalid("invalid server endpoint: endpoint host must be a loopback address (127.0.0.1, ::1, or localhost)")
+    }
+    if !all_digits(port_text) {
+        fail startup_invalid("invalid server endpoint: endpoint port must be between 1 and 65535")
+    }
+    let port = std.num.parse_u64(port_text) ?? 0
+    if port < 1 || port > 65535 {
+        fail startup_invalid("invalid server endpoint: endpoint port must be between 1 and 65535")
+    }
+    let origin: str = "http://"
+    origin.push(authority)
+    origin
+}
+
+/// Validates a loopback HTTP origin and returns its canonical spelling without a trailing slash.
+pub fn validate_server_origin(url: str) -> str fails { anvil.contracts.Fault } {
+    if url.is_empty() {
+        fail startup_invalid("invalid server endpoint: endpoint must not be empty")
+    }
+    if has_whitespace_or_control(url) {
+        fail startup_invalid("invalid server endpoint: endpoint must not contain whitespace or control characters")
+    }
+    if url.contains("#") {
+        fail startup_invalid("invalid server endpoint: endpoint must not include a fragment")
+    }
+    if url.contains("?") {
+        fail startup_invalid("invalid server endpoint: endpoint must not include a query string")
+    }
+    if url.contains("@") {
+        fail startup_invalid("invalid server endpoint: endpoint must not include credentials")
+    }
+    if url.len() < 7 {
+        fail startup_invalid("invalid server endpoint: endpoint must use http:// on a loopback address")
+    }
+    let scheme: str = ""
+    scheme.push(url[0..7])
+    if std.text.ascii_lower_str(scheme) != "http://" {
+        fail startup_invalid("invalid server endpoint: endpoint must use http:// on a loopback address")
+    }
+    let rest: str = url[7..].clone()
+    if rest.ends_with("/") {
+        rest = rest[0..rest.len() - 1].clone()
+    }
+    if rest.is_empty() {
+        fail startup_invalid("invalid server endpoint: endpoint must include a host")
+    }
+    if rest.contains("/") {
+        fail startup_invalid("invalid server endpoint: endpoint must be an origin without a path")
+    }
+    parse_authority(rest)?
+}
+
+pub fn parse_server_args(args: [str]) -> ParsedArgs fails { anvil.contracts.Fault } {
+    let server: Option<str> = .None
+    let host_args = Vec.new<str>()
+    let i = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--server" {
+            if server.is_some() {
+                fail startup_invalid("invalid server endpoint: `--server` may only be specified once")
+            }
+            if i + 1 >= args.len() {
+                fail startup_invalid("invalid server endpoint: `--server` requires a value")
+            }
+            let value = args[i + 1]
+            if value.is_empty() {
+                fail startup_invalid("invalid server endpoint: `--server` value must not be empty")
+            }
+            if value.starts_with("--") {
+                fail startup_invalid("invalid server endpoint: `--server` requires a value")
+            }
+            server = .Some(value.clone())
+            i += 2
+        } else if arg.starts_with("--server=") {
+            if server.is_some() {
+                fail startup_invalid("invalid server endpoint: `--server` may only be specified once")
+            }
+            let value = arg[9..].clone()
+            if value.is_empty() {
+                fail startup_invalid("invalid server endpoint: `--server` value must not be empty")
+            }
+            server = .Some(value.clone())
+            i += 1
+        } else {
+            host_args.push(arg.clone())
+            i += 1
+        }
+    }
+    ParsedArgs { server: server, host_args: host_args }
+}
+
+/// Selects the server URL from CLI, environment and saved preference in that order.
+pub fn select_server_url(cli_server: Option<str>, env_server: Option<str>, saved_preference: Option<str>) -> str fails { anvil.contracts.Fault } {
+    match cli_server {
+        .Some(value) => return validate_server_origin(value)?
+        .None => {}
+    }
+    match env_server {
+        .Some(value) => return validate_server_origin(value)?
+        .None => {}
+    }
+    match saved_preference {
+        .Some(value) => return validate_server_origin(value)?
+        .None => {}
+    }
+    validate_server_origin(anvil.contracts.default_server_url())?
+}
+
+pub fn resolve_startup(args: [str], env_server: Option<str>, saved_preference: Option<str>) -> StartupConfig fails { anvil.contracts.Fault } {
+    let parsed = parse_server_args(args)?
+    let server_url = select_server_url(parsed.server, env_server, saved_preference)?
+    let deterministic = parsed.host_args.any { arg => arg == "--scene" || arg.starts_with("--scene=") }
+    StartupConfig { server_url: server_url, host_args: parsed.host_args, deterministic: deterministic }
+}

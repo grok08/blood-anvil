@@ -134,7 +134,7 @@ generation retirement.
 Tests/commands/evidence:
 - `./scripts/blood/run.ps1 test tests/chat` -> 32 executed / 32 passed.
 - `./scripts/blood/run.ps1 check src/chat` -> `ok: check` (isolated snapshot
-  lane-82beb89196694ea1b4b43612d4e12d60 at commit d8fbbba).
+  lane-477b8ee6f71e49c68770b29ad4ab42ad at commit 51b0c64).
 - `bun test apps/desktop-blood/harness/chat_fixture.test.ts` -> 5 pass, 0 fail,
   80 expect() calls (real fixture process success/steer/stop/approval plus
   loopback truncation test double). Harness uploads use explicit temp root

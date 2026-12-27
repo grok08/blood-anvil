@@ -1,0 +1,7 @@
+start|thr_fixture|trn_fixture
+item|thr_fixture|trn_fixture|itm_fixture_answer
+delta|thr_fixture|trn_fixture|itm_fixture_answer|Hello
+delta|thr_fixture|trn_fixture|itm_fixture_answer| fixture
+replace|thr_fixture|trn_fixture|itm_fixture_answer|Corrected
+delta|thr_fixture|trn_fixture|itm_fixture_answer| final
+complete|thr_fixture|trn_fixture
