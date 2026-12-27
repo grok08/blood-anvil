@@ -2,11 +2,20 @@ namespace anvil.chat
 
 // Chat lane view: transcript, live items, approvals, stop/steer controls and recovery actions.
 
-fn render_items(items: Vec<ChatItem>, mut v: ui.View<anvil.contracts.Intent>) {
+fn render_items(
+    turn_id: str,
+    items: Vec<ChatItem>,
+    mut v: ui.View<anvil.contracts.Intent>,
+    answer: |str, str, str, mut ui.View<anvil.contracts.Intent>| -> () from { answer },
+) {
     for item in items {
         if item.kind == .UserMessage { continue }
         if item.text.len() == 0u64 { continue }
-        v.text("timeline-item-${item.id}", item.text.clone(), ui.StyleId.none())
+        if item.kind == .AgentMessage {
+            answer(turn_id, item.id, item.text, mut v)
+        } else {
+            v.text("timeline-item-${item.id}", item.text.clone(), ui.StyleId.none())
+        }
     }
 }
 
@@ -60,7 +69,11 @@ fn render_approval(live: LiveTurn, approval: PendingApproval, mut v: ui.View<anv
     }
 }
 
-fn render_live(live: LiveTurn, mut v: ui.View<anvil.contracts.Intent>) {
+fn render_live(
+    live: LiveTurn,
+    mut v: ui.View<anvil.contracts.Intent>,
+    answer: |str, str, str, mut ui.View<anvil.contracts.Intent>| -> () from { answer },
+) {
     if !live.started || live.turn_id.len() == 0u64 {
         let tid = live.thread_id.clone()
         v.col("timeline-pending-turn-$tid", ui.Box { gap: 4.0 }) { mut v =>
@@ -74,7 +87,7 @@ fn render_live(live: LiveTurn, mut v: ui.View<anvil.contracts.Intent>) {
         if live.user_text.len() > 0u64 {
             v.text("timeline-user-$turn_id", "You: ${live.user_text}", ui.StyleId.none())
         }
-        render_items(live.items, mut v)
+        render_items(turn_id, live.items, mut v, answer)
         for ap in live.pending_approvals { render_approval(live, ap, mut v) }
         for notice in live.approval_notices {
             let pending = false
@@ -96,7 +109,12 @@ fn render_live(live: LiveTurn, mut v: ui.View<anvil.contracts.Intent>) {
     }
 }
 
-fn render_saved(snapshot: anvil.contracts.ThreadSnapshot, live_turn_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+fn render_saved(
+    snapshot: anvil.contracts.ThreadSnapshot,
+    live_turn_id: str,
+    mut v: ui.View<anvil.contracts.Intent>,
+    answer: |str, str, str, mut ui.View<anvil.contracts.Intent>| -> () from { answer },
+) {
     let ordered: Vec<anvil.contracts.TurnRecord> = []
     if snapshot.active_path_turn_ids.len() > 0u64 {
         for id in snapshot.active_path_turn_ids {
@@ -114,7 +132,9 @@ fn render_saved(snapshot: anvil.contracts.ThreadSnapshot, live_turn_id: str, mut
             v.text("timeline-saved-user-$turn_id", "You: ${turn.user_text}", ui.StyleId.none())
             for item in turn.items {
                 if item.kind == .UserMessage { continue }
-                if item.content.text.len() > 0u64 {
+                if item.kind == .AgentMessage && item.content.text.len() > 0u64 {
+                    answer(turn_id, item.id, item.content.text, mut v)
+                } else if item.content.text.len() > 0u64 {
                     v.text("timeline-item-${item.id}", item.content.text.clone(), ui.StyleId.none())
                 }
             }
@@ -149,6 +169,16 @@ pub fn draw_scene(s: State, mut v: ui.View<anvil.contracts.Intent>) {
 }
 
 pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    view_with(s, frame, mut v, |_turn_id, item_id, text, mut v| { v.text("timeline-item-$item_id", text.clone(), ui.StyleId.none()) })
+}
+
+/// Draws the transcript with a caller-supplied renderer for answer text.
+pub fn view_with(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    mut v: ui.View<anvil.contracts.Intent>,
+    answer: |str, str, str, mut ui.View<anvil.contracts.Intent>| -> () from { answer },
+) {
     let _ = frame
     v.col("timeline-main", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
         let selected = s.selected_thread.clone()
@@ -162,10 +192,10 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
                 let snap_opt = s.snapshots.lookup(thread_id.clone())
                 v.scroll("timeline-transcript-$thread_id", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
                     if snap_opt is .Some(snapshot) {
-                        render_saved(snapshot, live_turn_id.clone(), mut v)
+                        render_saved(snapshot, live_turn_id.clone(), mut v, answer)
                     }
                     if live_opt is .Some(live) {
-                        render_live(live, mut v)
+                        render_live(live, mut v, answer)
                     }
                 }
                 let error_key = thread_scope_key(s.server, thread_id.clone())

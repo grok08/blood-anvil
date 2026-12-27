@@ -84,6 +84,16 @@ pub fn sidebar_effective_open(s: State, frame: anvil.contracts.FrameContext) -> 
 }
 
 pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    view_with(s, frame, mut v, |mut v| { view_timeline(s, frame, effective_dark(s, frame), mut v) })
+}
+
+/// Draws the workspace chrome around a caller-supplied conversation area.
+pub fn view_with(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    mut v: ui.View<anvil.contracts.Intent>,
+    conversation: |mut ui.View<anvil.contracts.Intent>| -> () from { conversation },
+) {
     let dark = effective_dark(s, frame)
     let t = tokens(dark)
     let root_bg = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg) })
@@ -103,7 +113,7 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
                 view_model_picker(s, frame, dark, mut v)
             }
             v.col("shell-content", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: main_bg }) { mut v =>
-                view_timeline(s, frame, dark, mut v)
+                conversation(mut v)
             }
         }
     }

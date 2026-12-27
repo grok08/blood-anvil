@@ -75,6 +75,33 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 11.04 | release | review | provisional packaging tests, integrated qualification pending |
 | 11.05 | release | review | provisional packaging tests, integrated qualification pending |
 
+## First composed path, 2026-12-28
+
+All 18 lanes are committed. Host, shell, rich, compare and artifacts rows still
+read pending above and need review entries. No row is passed yet.
+
+The kernel now composes shell, composer, chat and rich, with four worker tasks
+for server calls and turn streams. Shell, chat and rich gained `view_with` or
+`view_item` hooks. `bun apps/desktop-blood/harness/native_e2e.ts` passed against
+the real server with the scripted model: typed message, partial answer on screen
+while the turn ran, completed answer, sidebar entry and clean exit. Captures are
+in `target/blood-check/runs/e2e/`. `tests/lead/app.blood` passed 2/2.
+
+Not confirmed at this checkpoint: full `verify.ps1`, `bun test` and typecheck
+were started on the composed source and had not reported.
+
+### Next steps
+
+1. Rerun `verify.ps1`, the native harness, `bun test` and `bun run typecheck`.
+2. Exercise stop, steer, approval, a second turn and reopening a saved thread
+   in the live window.
+3. Wire answers, history, memory, files, artifacts, services, preferences and
+   compare. Workers reject their operations as unavailable today.
+4. Close shell 02.05 scroll follow and jump-to-latest.
+5. Known gaps: paste is not handled, focus requests for the composer are
+   ignored, layout assumes 1024 by 720 because no window size is read, fonts and
+   drafts are not loaded or persisted, the status panel takes much of the height.
+
 ## Takeover at a518749
 
 Revision 2 extends the existing package with typed dispatch, frame and feature

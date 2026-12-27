@@ -1,30 +1,109 @@
 namespace anvil.main
 
-// Lead-owned application entry. The host lane supplies the real window, scene
-// and startup surface; until that lane lands this is the minimum compiling
-// window that proves the package, the pinned UI dependency and the build slot.
+// Application entry: the native window loop and its worker pool.
 
-@derive(Copy, Eq)
-pub enum ShellMsg { Noop }
-
-pub struct ShellState { pub label: str = "Anvil" }
-
-pub fn shell_draw(s: ShellState, mut v: ui.View<ShellMsg>) {
-    let root = v.style(ui.Style { pad: ui.Insets.all(16.0) })
-    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
-        v.text("title", s.label, ui.StyleId.none())
+pub fn server_url() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(anvil.contracts.SERVER_ENV_VAR) {
+        .Some(url) => url
+        .None => anvil.contracts.default_server_url()
     }
 }
 
-pub fn shell_on(mut s: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
-    match msg {
-        .Noop => {}
+pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.tasks.Tasks, ui.WindowHost } {
+    let server = server_url()
+    let commands = std.sync.Channel.new<anvil.contracts.Command>(0u64)
+    let replies = std.sync.Channel.new<anvil.contracts.BackendMsg>(0u64)
+    let code = scope {
+        let first = fork { serve(commands, replies, server.clone()) }
+        let second = fork { serve(commands, replies, server.clone()) }
+        let third = fork { serve(commands, replies, server.clone()) }
+        let fourth = fork { serve(commands, replies, server.clone()) }
+        let result = window_loop(commands, replies, server.clone())
+        commands.close()
+        // Wakes workers blocked on an open turn stream so the window can exit.
+        std.tasks.scope_token().cancel()
+        first.join_ok()
+        second.join_ok()
+        third.join_ok()
+        fourth.join_ok()
+        result
     }
-    move cmds
+    std.sync.Channel.release(move commands)
+    std.sync.Channel.release(move replies)
+    code
 }
+
+priv fn window_loop(
+    commands: std.sync.Channel<anvil.contracts.Command>,
+    replies: std.sync.Channel<anvil.contracts.BackendMsg>,
+    server: str,
+) -> u8 needs { std.sys.Clock, ui.WindowHost } {
+    let app = App.new(server)
+    let dark = false
+    let sh = ui.Window.open(
+        anvil.host.WINDOW_WIDTH,
+        anvil.host.WINDOW_HEIGHT,
+        anvil.host.PRODUCT_TITLE,
+        anvil.host.window_theme(dark),
+        ui.SurfaceMode.Standard {
+            start_hidden: false
+            unified_toolbar: false
+            tabbed: false
+            min_w_pt: anvil.host.MIN_WINDOW_WIDTH
+            min_h_pt: anvil.host.MIN_WINDOW_HEIGHT
+        },
+    )
+    if !sh.is_open() { return 2u8 }
+    let w = ui.Scene.open<anvil.contracts.Intent>(SCENE_CAPACITY, anvil.host.WINDOW_WIDTH, anvil.host.WINDOW_HEIGHT)
+    let started = std.sys.Clock.now()
+    let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, anvil.host.zero_host_event())
+    let _ = w.step_host_with(app, mut sh, app_draw)
+    ui.dispatch_with(mut w, mut app, .Tick(0.0), app_draw, app_on)
+    loop {
+        flush(mut app, commands, sh.host_handle())
+        let next_dark = app.frame().dark
+        if next_dark != dark {
+            dark = next_dark
+            let _ = sh.set_theme(anvil.host.window_theme(dark))
+        }
+        let kind = w.step_host_with(app, mut sh, app_draw)
+        let active = w.wants_frame()
+        if !(kind is ui.engine.FrameKind.Idle) || active {
+            let _ = ui.Window.present(mut sh, mut w, kind, active)
+        }
+        if w.quit { break }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+        if !sh.poll_inputs_with(16u64, mut into, mut w, mut app, ui.OutlineText {}, app_draw, app_on) { break }
+        let received: u64 = 0u64
+        while received < 64u64 {
+            match replies.try_recv() {
+                .Ok(message) => app.inbox.push(message)
+                .Err(_) => break
+            }
+            received += 1u64
+        }
+        if received > 0u64 {
+            let now = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
+            ui.dispatch_with(mut w, mut app, .Tick(now), app_draw, app_on)
+        }
+    }
+    sh.close()
+    w.close()
+    0u8
+}
+
+priv fn flush(mut app: App, commands: std.sync.Channel<anvil.contracts.Command>, host: u64) needs { ui.WindowHost } {
+    for command in std.mem.take(mut app.outbox) {
+        let _ = commands.send(command.clone())
+    }
+    if app.clipboard is .Some(text) {
+        ui.WindowHost.clipboard_write(host, std.bytes.of_str(text).view_of())
+        app.clipboard = .None
+    }
+}
+
+pub const SCENE_CAPACITY: u64 = 4096u64
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost } {
-        ui.run("Anvil", 1024.0, 720.0, ShellState {}, shell_draw, shell_on)
-    }
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } { run_window() }
 }

@@ -1,0 +1,68 @@
+namespace anvil.tests.lead
+
+// The composed app's send path with scripted server replies: composer, chat,
+// renderer and sidebar, without a window or a server.
+
+fn lead_frame_intent(app: anvil.main.App) -> anvil.contracts.Intent {
+    .Tick(app.now_seconds + 1.0)
+}
+
+fn lead_reply(mut app: anvil.main.App, command: anvil.contracts.Command, move reply: anvil.contracts.Reply) {
+    app.inbox.push(anvil.contracts.BackendMsg { key: command.key.clone(), owner: command.owner, reply: move reply })
+    let tick = lead_frame_intent(app)
+    app.handle(tick)
+}
+
+fn lead_chat_command(app: anvil.main.App, name: str) -> anvil.contracts.Command {
+    for command in app.outbox {
+        if command.owner == .Chat && command.key.operation == name { return command.clone() }
+    }
+    assert false
+    app.outbox[0u64].clone()
+}
+
+test "composer text reaches the server and the streamed answer is rendered" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    app.handle(.Tick(0.0))
+    assert app.outbox.len() == 4u64
+    app.handle(.Tick(1.0))
+    assert app.outbox.len() == 4u64
+
+    app.handle(anvil.composer.text_activation("hello"))
+    app.handle(anvil.composer.key_activation(.Enter, ui.Mods {}, false))
+    let create = lead_chat_command(app, "create_thread")
+    let summary = anvil.chat.thread_summary("thread-1", "hello")
+    lead_reply(mut app, create, .Thread(anvil.contracts.ThreadResponse { thread: summary }))
+
+    let open = lead_chat_command(app, "open_turn")
+    let seq = open.key.request_id
+    lead_reply(mut app, open.clone(), .Accepted(seq))
+    assert app.composer.draft_text.is_empty()
+
+    lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .TurnStarted { thread_id: "thread-1", turn_id: "turn-1", client_message_id: "client-1", resolved_model_id: .None, escalated_from_model_id: .None, route: anvil.contracts.RouteDecision { task_type: .QuickFact, effort: .Instant, answer_shape: .ConciseDirect, needs_web_search: false, search_queries: [], needs_code_sandbox: false, memory_depth: .NoMemory, candidate_skill_names: [], should_clarify: false } } })
+    lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .AgentMessageDelta { thread_id: "thread-1", turn_id: "turn-1", item_id: "item-1", delta: "Partial " } })
+    let key = anvil.rich.scoped_item_key("http://127.0.0.1:3001", "thread-1", "turn-1", "item-1")
+    assert anvil.rich.item_text(app.rich, key.clone()) is .Some(partial) && partial == "Partial "
+    assert app.composer.streaming
+
+    lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .AgentMessageDelta { thread_id: "thread-1", turn_id: "turn-1", item_id: "item-1", delta: "answer." } })
+    lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .TurnCompleted { thread_id: "thread-1", turn_id: "turn-1", status: .Completed, usage: .None, error: .None } })
+    assert anvil.rich.item_text(app.rich, key) is .Some(full) && full == "Partial answer."
+    assert !app.composer.streaming
+    assert app.shell.selected_thread_id is .Some(selected) && selected == "thread-1"
+
+    let w = ui.Scene.open<anvil.contracts.Intent>(4096u64, 1024.0, 720.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, anvil.main.app_draw)
+    assert w.a11y_count() > 0u64
+}
+
+test "a refused message keeps the draft for retry" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    app.handle(.Tick(0.0))
+    app.handle(anvil.composer.text_activation("keep me"))
+    app.handle(anvil.composer.key_activation(.Enter, ui.Mods {}, false))
+    let create = lead_chat_command(app, "create_thread")
+    lead_reply(mut app, create, .Failed(anvil.contracts.Fault { kind: .Transport, message: "server offline" }))
+    assert app.composer.draft_text == "keep me"
+}

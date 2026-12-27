@@ -1,0 +1,256 @@
+namespace anvil.main
+
+// Lead composition: one state tree, one intent router and the outbound queue the
+// window loop hands to the workers. No network or platform calls happen here.
+
+pub struct App {
+    pub server: str
+    pub shell: anvil.shell.State
+    pub composer: anvil.composer.State
+    pub chat: anvil.chat.State
+    pub rich: anvil.rich.State
+    pub inbox: Vec<anvil.contracts.BackendMsg> = []
+    pub outbox: Vec<anvil.contracts.Command> = []
+    pub clipboard: Option<str> = .None
+    pub focus: Vec<str> = []
+    pub notice: Option<str> = .None
+    pub now_seconds: f64 = 0.0
+    pub width: f32 = 1024.0
+    pub height: f32 = 720.0
+    pub rich_thread: str = ""
+    pub was_streaming: bool = false
+}
+
+pub fn App.new(server: str) -> App {
+    App {
+        server: server.clone()
+        shell: anvil.shell.initial()
+        composer: anvil.composer.initial()
+        chat: anvil.chat.initial()
+        rich: anvil.rich.initial()
+    }
+}
+
+pub fn App.frame(a: App) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope {
+            server: a.server.clone()
+            generation: 1u64
+            thread_id: a.chat.selected_thread.clone()
+        }
+        now_seconds: a.now_seconds
+        width: a.width
+        height: a.height
+        dark: anvil.shell.effective_dark(a.shell, anvil.contracts.FrameContext {
+            scope: anvil.contracts.Scope { server: a.server.clone(), generation: 1u64 }
+            now_seconds: a.now_seconds
+            width: a.width
+            height: a.height
+            dark: false
+        })
+    }
+}
+
+/// Handles one user or clock intent, then re-projects state across features.
+pub fn App.handle(mut a: App, intent: anvil.contracts.Intent) {
+    a.sync()
+    if intent is .Tick(now) {
+        a.now_seconds = now
+        // The first tick also starts the shell's one-time server load.
+        a.apply(anvil.shell.update(mut a.shell, intent.clone(), a.frame()))
+        let messages = std.mem.take(mut a.inbox)
+        for message in messages {
+            a.deliver(message.clone())
+        }
+    } else {
+        a.route(intent)
+    }
+    a.sync()
+}
+
+priv fn App.route(mut a: App, intent: anvil.contracts.Intent) {
+    let frame = a.frame()
+    match intent.clone() {
+        .SelectThread(_) => {
+            a.apply(anvil.shell.update(mut a.shell, intent.clone(), frame.clone()))
+            a.apply(anvil.chat.update(mut a.chat, intent, frame))
+        }
+        .Submit(_) | .Steer(_) | .Stop(_) => {
+            a.apply(anvil.chat.update(mut a.chat, intent, frame))
+        }
+        .Activate { owner, control, value: _ } => {
+            if owner == .Shell {
+                a.apply(anvil.shell.update(mut a.shell, intent, frame.clone()))
+                if control == "new-chat" {
+                    a.apply(anvil.chat.update(mut a.chat, .SelectThread(""), frame))
+                }
+            } else if owner == .Composer {
+                if control == anvil.chat.COMMIT_DRAFT_CONTROL {
+                    let _ = anvil.composer.acknowledge_latest_submission(mut a.composer, true, .None)
+                } else {
+                    a.apply(anvil.composer.update(mut a.composer, intent, frame))
+                }
+            } else if owner == .Chat {
+                a.apply(anvil.chat.update(mut a.chat, intent, frame))
+            } else if owner == .Rich {
+                a.apply(anvil.rich.update(mut a.rich, intent, frame))
+            }
+        }
+        .Navigate(_) | .Tick(_) => {}
+    }
+}
+
+priv fn App.apply(mut a: App, effects: Vec<anvil.contracts.Effect>) {
+    for effect in effects {
+        match effect.clone() {
+            .Dispatch(command) => a.outbox.push(command)
+            .Route(next) => a.route(next)
+            .Copy(text) => a.clipboard = .Some(text)
+            .Focus(key) => a.focus.push(key)
+            .Report(fault) => a.notice = .Some(fault.message.clone())
+            // Workers finish superseded requests; lanes drop their replies.
+            .Cancel(_) => {}
+            .WakeAt(_) => {}
+        }
+    }
+}
+
+priv fn App.deliver(mut a: App, message: anvil.contracts.BackendMsg) {
+    let frame = a.frame()
+    if message.owner == .Shell {
+        a.apply(anvil.shell.receive(mut a.shell, message, frame))
+    } else if message.owner == .Chat {
+        let request_id = message.key.request_id
+        let was_send = a.chat.pending_creates.contains(request_id)
+            || a.chat.pending_opens.contains(request_id)
+            || a.chat.pending_steers.contains(request_id)
+        let failure: Option<anvil.contracts.Fault> = match message.reply.clone() {
+            .Failed(fault) => .Some(fault)
+            _ => .None
+        }
+        a.apply(anvil.chat.receive(mut a.chat, message, frame))
+        if was_send && failure is .Some(fault) {
+            let _ = anvil.composer.acknowledge_latest_submission(mut a.composer, false, .Some(fault.clone()))
+        }
+    }
+    a.sync()
+}
+
+/// Pushes chat's authoritative turn state into the composer, renderer and sidebar.
+pub fn App.sync(mut a: App) {
+    let frame = a.frame()
+    let streaming = false
+    let turn_id: Option<str> = .None
+    let stopping = false
+    if a.chat.selected_thread is .Some(thread_id) {
+        stopping = anvil.chat.is_stopping_thread(a.chat, thread_id.clone())
+        if a.chat.live.lookup(thread_id.clone()) is .Some(live) {
+            streaming = live.status == .Running && !live.final_status_applied
+            if streaming && !live.turn_id.is_empty() { turn_id = .Some(live.turn_id.clone()) }
+        }
+    }
+    let steer_ready = turn_id is .Some(_)
+    anvil.composer.set_turn_state(mut a.composer, streaming, steer_ready, turn_id, stopping)
+    anvil.composer.set_model(mut a.composer, a.shell.selected_model.clone(), anvil.shell.selected_model_label(a.shell))
+    a.apply(anvil.composer.sync_frame(mut a.composer, frame.clone()))
+    a.sync_answers()
+
+    let thread = a.chat.selected_thread.clone()
+    let finished = a.was_streaming && !streaming
+    a.was_streaming = streaming
+    if thread is .Some(id) {
+        let shown = a.shell.selected_thread_id is .Some(current) && current == id
+        if !shown {
+            a.apply(anvil.shell.update(mut a.shell, .SelectThread(id.clone()), frame.clone()))
+        }
+    }
+    if finished {
+        // Titles and new conversations only reach the sidebar through a reload.
+        a.apply(anvil.shell.update(mut a.shell, .Activate { owner: .Shell, control: "retry-connection", value: "" }, frame))
+    }
+}
+
+priv fn App.sync_answers(mut a: App) {
+    let thread_id = match a.chat.selected_thread.clone() {
+        .Some(id) => id
+        .None => ""
+    }
+    if thread_id != a.rich_thread {
+        a.rich = anvil.rich.initial()
+        a.rich_thread = thread_id.clone()
+    }
+    if thread_id.is_empty() { return }
+    let live_turn = ""
+    let live_opt = a.chat.live.lookup(thread_id.clone())
+    if live_opt is .Some(live) { live_turn = live.turn_id.clone() }
+    if a.chat.snapshots.lookup(thread_id.clone()) is .Some(snapshot) {
+        for turn in snapshot.turns {
+            if turn.id == live_turn { continue }
+            for item in turn.items {
+                if item.kind != .AgentMessage { continue }
+                a.sync_item(thread_id.clone(), turn.id.clone(), item.id.clone(), item.content.text.clone(), turn.sources.clone(), false)
+            }
+        }
+    }
+    if live_opt is .Some(live) {
+        let streaming = live.status == .Running && !live.final_status_applied
+        for item in live.items {
+            if item.kind != .AgentMessage { continue }
+            a.sync_item(thread_id.clone(), live.turn_id.clone(), item.id.clone(), item.text.clone(), live.sources.clone(), streaming)
+        }
+    }
+}
+
+priv fn App.sync_item(mut a: App, thread_id: str, turn_id: str, item_id: str, text: str, sources: Vec<anvil.contracts.SourceRecord>, streaming: bool) {
+    let turn_key = "${thread_id}:${turn_id}"
+    let key = anvil.rich.scoped_item_key(a.server.clone(), thread_id, turn_id, item_id)
+    let ids: Vec<u32> = []
+    for source in sources { ids.push(source.id) }
+    if anvil.rich.citations_for(a.rich, turn_key.clone()).len() != ids.len() {
+        anvil.rich.set_turn_citations(mut a.rich, turn_key.clone(), move ids)
+    }
+    let changed = match anvil.rich.item_text(a.rich, key.clone()) {
+        .Some(current) => current != text
+        .None => true
+    }
+    if changed { anvil.rich.upsert_item(mut a.rich, key.clone(), turn_key, text, streaming) }
+    if !streaming { anvil.rich.complete_item(mut a.rich, key) }
+}
+
+pub fn app_draw(a: App, mut v: ui.View<anvil.contracts.Intent>) {
+    let frame = a.frame()
+    anvil.shell.view_with(a.shell, frame, mut v, |mut v| { conversation(a, mut v) })
+}
+
+priv fn conversation(a: App, mut v: ui.View<anvil.contracts.Intent>) {
+    let frame = a.frame()
+    let tokens = anvil.shell.tokens(frame.dark)
+    let style = v.style(ui.Style { color: .Some(tokens.fg), bg: .Some(tokens.bg), pad: ui.Insets.xy(16.0, 8.0) })
+    v.col("conversation", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: style }) { mut v =>
+        let thread_id = match a.chat.selected_thread.clone() {
+            .Some(id) => id
+            .None => ""
+        }
+        if thread_id.is_empty() {
+            v.text("conversation-empty", "Ask a question to start a new conversation.", ui.StyleId.none())
+        }
+        v.col("conversation-transcript", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            anvil.chat.view_with(a.chat, frame.clone(), mut v, |turn_id, item_id, _text, mut v| {
+                let key = anvil.rich.scoped_item_key(a.server.clone(), thread_id.clone(), turn_id, item_id)
+                anvil.rich.view_item(a.rich, key, frame.clone(), ANSWER_WIDTH, mut v)
+            })
+        }
+        anvil.composer.view(a.composer, frame.clone(), mut v)
+    }
+}
+
+// The pinned UI library reports no window size, so answers wrap to a fixed column.
+pub const ANSWER_WIDTH: f32 = 700.0
+
+pub fn app_on(mut a: App, move intent: anvil.contracts.Intent, move cmds: ui.Cmds<anvil.contracts.Intent>) -> ui.Cmds<anvil.contracts.Intent> {
+    a.handle(intent)
+    for key in std.mem.take(mut a.focus) {
+        if anvil.shell.focus_id(key.clone()) is .Some(id) { cmds.focus(id) }
+    }
+    move cmds
+}

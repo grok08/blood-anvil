@@ -63,6 +63,21 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
     }
 }
 
+/// Draws one item so a transcript can place each answer under its own turn.
+pub fn view_item(s: State, item_key: str, frame: anvil.contracts.FrameContext, width: f32, mut v: ui.View<anvil.contracts.Intent>) {
+    let .Some(i) = item_index(s, item_key) else { return }
+    let dark = frame.dark
+    let p = palette(dark)
+    let key = s.items[i].key.clone()
+    let source = s.items[i].source.clone()
+    let dragging = s.selection_dragging
+    let lay = layout_item(mut v, s, i, width, dark, frame.now_seconds)
+    let item_style = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.text) })
+    v.col_ctx("rich-item-${key}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: item_style }, lay, |mut v, lay| {
+        paint_item(mut v, key, source, lay, dragging, p, width)
+    })
+}
+
 priv fn paint_item(
     mut v: ui.View<anvil.contracts.Intent>,
     item_key: str,

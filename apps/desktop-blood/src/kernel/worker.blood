@@ -1,0 +1,85 @@
+namespace anvil.main
+
+// Blocking server calls run here, off the window thread. A worker stays with one
+// turn stream until it ends, so the pool is larger than one to keep stop,
+// approval and catalog requests moving while an answer streams.
+
+pub fn serve(
+    commands: std.sync.Channel<anvil.contracts.Command>,
+    replies: std.sync.Channel<anvil.contracts.BackendMsg>,
+    server: str,
+) needs { std.sys.Net } {
+    loop {
+        let command = try commands.recv()
+        match command {
+            .Ok(next) => execute(next, replies, server.clone())
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn send(replies: std.sync.Channel<anvil.contracts.BackendMsg>, command: anvil.contracts.Command, move reply: anvil.contracts.Reply) {
+    let _ = replies.send(anvil.contracts.BackendMsg { key: command.key.clone(), owner: command.owner, reply: move reply })
+}
+
+pub fn execute(
+    command: anvil.contracts.Command,
+    replies: std.sync.Channel<anvil.contracts.BackendMsg>,
+    server: str,
+) needs { std.sys.Net } {
+    try {
+        perform(command.clone(), replies, server)?
+    } catch {
+        fault => send(replies, command, .Failed(fault))
+    }
+}
+
+priv fn perform(
+    command: anvil.contracts.Command,
+    replies: std.sync.Channel<anvil.contracts.BackendMsg>,
+    server: str,
+) needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let client = anvil.transport.Client.new(server)?
+    let thread_id = match command.key.scope.thread_id.clone() {
+        .Some(id) => id
+        .None => ""
+    }
+    match command.op.clone() {
+        .Health => send(replies, command, .Health(client.health()?))
+        .Models => send(replies, command, .Models(client.catalog(false)?))
+        .Projects => send(replies, command, .Projects(anvil.contracts.ProjectsResponse { projects: client.list_projects()? }))
+        .Threads => send(replies, command, .Threads(anvil.contracts.ThreadsResponse { threads: client.list_threads()? }))
+        .Snapshot => send(replies, command, .Snapshot(client.get_thread_snapshot(thread_id)?))
+        .CreateThread(request) => send(replies, command, .Thread(anvil.contracts.ThreadResponse { thread: client.create_thread(request)? }))
+        .Start(request) => pump(client.open_turn(thread_id, request)?, command, replies)
+        .Steer(request) => pump(client.open_steer(thread_id, request)?, command, replies)
+        .Interrupt(request) => send(replies, command, .Flag(client.interrupt_turn(thread_id, request)?))
+        .Approve(request) => send(replies, command, .Flag(client.resolve_tool_approval(thread_id, command.key.entity.clone(), request)?))
+        _ => fail anvil.contracts.Fault { kind: .Unavailable, message: "This action is not available in this build yet." }
+    }
+}
+
+priv fn pump(
+    move stream: anvil.transport.TurnStream,
+    command: anvil.contracts.Command,
+    replies: std.sync.Channel<anvil.contracts.BackendMsg>,
+) needs { std.sys.Net } {
+    let seq = command.key.request_id
+    send(replies, command.clone(), .Accepted(seq))
+    let failure: Option<anvil.contracts.Fault> = .None
+    loop {
+        let next = try stream.next()
+        match next {
+            .Ok(event_opt) => match event_opt {
+                .Some(event) => send(replies, command.clone(), .Packet { seq: seq, event: event.clone() })
+                .None => break
+            }
+            .Err(fault) => {
+                failure = .Some(fault.clone())
+                break
+            }
+        }
+    }
+    stream.close()
+    send(replies, command, .Closed { seq: seq, error: failure })
+}
