@@ -91,7 +91,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 |---|---|---|---|---|---|---|---|
 | 1 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Adf23e764-23f4-46f0-83b6-c3049e26f52b | host | Starting | pending | pending | pending | unknown |
 | 2 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A67cfce80-5ec0-4da8-b1e5-12fd7a23f00d | schema | Repairing | partial | check failed | pending | ownership and failure propagation |
-| 3 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A72dee8e5-53c5-47ad-a068-c39eb5091af6 | transport | Starting | pending | pending | pending | unknown |
+| 3 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A72dee8e5-53c5-47ad-a068-c39eb5091af6 | transport | Awaiting build | source submitted | pending | pending | compiler queue |
 | 4 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A7d272c2e-4f36-40b2-baba-c2af275a2a0a | runtime | Starting | pending | pending | pending | unknown |
 | 5 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A843b329a-743d-4e3b-9982-bed64c4b1087 | shell | Starting | pending | pending | pending | unknown |
 | 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Starting | pending | pending | pending | unknown |
@@ -104,7 +104,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 13 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Af7c78547-32ec-4645-a923-d95a014b07f6 | artifacts | Starting | pending | pending | pending | unknown |
 | 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Starting | pending | pending | pending | unknown |
 | 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Starting | pending | pending | pending | unknown |
-| 16 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A904ea0f4-333e-4cec-8232-1d7385463968 | compare | Starting | pending | pending | pending | unknown |
+| 16 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A904ea0f4-333e-4cec-8232-1d7385463968 | compare | Awaiting build | source submitted | pending | pending | compiler queue |
 | 17 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2d0c281d-1fc1-48d0-abdc-137770365048 | quality | Starting | pending | pending | pending | unknown |
 | 18 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A85747a57-6b47-4e1e-a5df-e6a17d8a4e5c | release | Starting | pending | pending | pending | unknown |
 
@@ -145,7 +145,7 @@ Earlier invocations retain their original behavior.
 | artifacts | steered | resolved | observed |
 | services | steered | resolved | observed |
 | preferences | steered | resolved | unconfirmed |
-| compare | steered | resolved | unconfirmed |
+| compare | steered | resolved | observed |
 | quality | steered | resolved | unconfirmed |
 | release | steered | resolved | observed |
 
@@ -164,3 +164,12 @@ passed 5 tests with 80 assertions using disposable storage under the fork.
 Four tests exercised the Bun backend and one used a truncating test double.
 The isolated chat check in lane-d861eaf0d7304515b9f101c9f39c6bbd exited 1.
 Repair requested. Native end-to-end and Blood test evidence remain pending.
+
+## Revision 2.3 diagnostic retention
+
+Future lane commands tee compiler output to compiler.log in the snapshot
+root. Earlier queued invocations retain their original logging behavior.
+Chat repair replay after upload relocation passed five Bun tests with 80
+assertions. Blood recheck queued. Comparison exports initial, update, receive
+and view with isolated tests queued. Transport has 49 test declarations,
+with its check queued against schema. No passing Blood results inferred.

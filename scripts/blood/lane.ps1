@@ -84,8 +84,16 @@ try {
     Push-Location $app
     try {
         "started $(Get-Date -Format o)" | Add-Content $record
-        & blood $Verb @Filters
-        $result = $LASTEXITCODE
+        $log = Join-Path $base 'compiler.log'
+        $previous = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & blood $Verb @Filters 2>&1 | ForEach-Object { $_.ToString() } |
+                Tee-Object -FilePath $log
+            $result = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $previous
+        }
         "exit=$result $(Get-Date -Format o)" | Add-Content $record
     } finally { Pop-Location }
 } finally {
