@@ -1,0 +1,108 @@
+namespace anvil.contracts
+
+@derive(Copy, Eq)
+pub enum Feature {
+    Host, Schema, Transport, Runtime, Shell, Composer, Chat, Rich, Answers,
+    History, Memory, Files, Artifacts, Services, Preferences, Compare, Quality, Release
+}
+
+pub struct FrameContext {
+    pub scope: Scope
+    pub now_seconds: f64
+    pub width: f32
+    pub height: f32
+    pub dark: bool
+}
+
+pub enum Operation {
+    Health
+    Models
+    Projects
+    Threads
+    Snapshot
+    CreateThread(CreateThreadRequest)
+    UpdateThread(UpdateThreadRequest)
+    DeleteThread
+    Revert(RevertThreadRequest)
+    Fork(ForkThreadRequest)
+    Start(StartTurnRequest)
+    Steer(SteerTurnRequest)
+    Interrupt(InterruptTurnRequest)
+    Approve(ResolveToolApprovalRequest)
+    Upload { filename: str, mime: str, bytes: Vec<u8> }
+    Download
+    DeleteAttachment
+    CreateProject(CreateProjectRequest)
+    UpdateProject(UpdateProjectRequest)
+    DeleteProject
+    Memory
+    Profile(UpdateUserProfileRequest)
+    CreateFact(CreateTemporalFactRequest)
+    UpdateFact(UpdateTemporalFactRequest)
+    DeleteFact
+    Feedback(CreateMemoryFeedbackRequest)
+    Servers
+    Reload
+    UpdateServer(UpdateMcpServerRequest)
+    Providers
+    DeviceStart
+    DevicePoll(DevicePollRequest)
+    Disconnect
+}
+
+pub struct Command {
+    pub key: RequestKey
+    pub owner: Feature
+    pub op: Operation
+}
+
+pub enum Reply {
+    Health(Health)
+    Models(ModelCatalog)
+    Projects(ProjectsResponse)
+    Project(ProjectResponse)
+    Threads(ThreadsResponse)
+    Thread(ThreadResponse)
+    Snapshot(ThreadSnapshot)
+    Flag(bool)
+    Attachment(AttachmentRecord)
+    Download { mime: str, bytes: Vec<u8> }
+    Memory(MemoryInspectorSnapshot)
+    Profile(UserProfile)
+    Fact(TemporalFact)
+    Feedback(MemoryFeedback)
+    Servers(ServersResponse)
+    Providers(ProvidersResponse)
+    DeviceStart(CopilotDeviceFlowStart)
+    DevicePoll(DevicePollResponse)
+    Accepted(u64)
+    Packet { seq: u64, event: TurnEvent }
+    Closed { seq: u64, error: Option<Fault> }
+    Failed(Fault)
+}
+
+pub struct BackendMsg {
+    pub key: RequestKey
+    pub owner: Feature
+    pub reply: Reply
+}
+
+pub enum Intent {
+    Navigate(Feature)
+    SelectThread(str)
+    Submit(StartTurnRequest)
+    Steer(SteerTurnRequest)
+    Stop(str)
+    Activate { owner: Feature, control: str, value: str }
+    Tick(f64)
+}
+
+pub enum Effect {
+    Dispatch(Command)
+    Route(Intent)
+    Cancel(RequestKey)
+    WakeAt(f64)
+    Focus(str)
+    Copy(str)
+    Report(Fault)
+}

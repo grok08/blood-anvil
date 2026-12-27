@@ -1,0 +1,36 @@
+namespace anvil.tests.lead
+
+struct SampleFeature { pub accepted: bool = false }
+
+fn fake_backend(c: anvil.contracts.Command) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg { key: c.key.clone(), owner: c.owner, reply: .Flag(c.op is .DeleteThread) }
+}
+
+fn sample_update(mut s: SampleFeature, m: anvil.contracts.BackendMsg) {
+    if m.owner == .History && m.key.scope.generation == 2 {
+        match m.reply {
+            .Flag(ok) => s.accepted = ok
+            _ => {}
+        }
+    }
+}
+
+fn sample_view(s: SampleFeature, mut v: ui.View<anvil.contracts.Intent>) {
+    if s.accepted { v.text("result", "Deleted", ui.StyleId.none()) }
+}
+
+test "feature routes an effect through a deterministic backend" {
+    let s = SampleFeature {}
+    let key = anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope { server: "fixture", generation: 2, thread_id: .Some("a") }
+        request_id: 1
+        operation: "delete"
+        entity: "a"
+    }
+    let effect = anvil.contracts.Effect.Dispatch(anvil.contracts.Command { key: key, owner: .History, op: .DeleteThread })
+    match effect {
+        .Dispatch(c) => sample_update(mut s, fake_backend(c))
+        _ => assert false
+    }
+    assert s.accepted
+}

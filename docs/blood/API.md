@@ -380,3 +380,33 @@ fragmented SSE stream through the bounded mailbox into the live reducer;
 malformed data, no idle work, cancellation and clean shutdown all verified;
 all Wave A lane tests replayed on the integrated checkout; ledger rows carry
 reviewed evidence or an explicit blocker.
+
+## Revision 2 shared dispatch and feature registration
+
+Revision 2 extends revision 1. The declarations in src/contracts/dispatch.blood
+are authoritative for all lanes. Runtime uses anvil.contracts.Command and
+BackendMsg directly. Transport adapters receive Operation with RequestKey
+(scope.thread_id identifies the thread, entity the resource or approval ID).
+Every reply preserves owner and key, including failures. Accepted precedes
+Packet and Closed for the same reader sequence. Reject stale generations.
+Runtime supplies poll and scheduler implementation, with seconds injected.
+Host supplies the native adapter. Lead binds effects and owns scene routing.
+
+For shell, composer, chat, rich, answers, history, memory, files, artifacts,
+services, preferences and compare, export these in anvil.<lane>, using fully
+qualified anvil.contracts names for the types below. State is lane local.
+
+    pub fn initial() -> State
+    pub fn update(mut s: State, intent: Intent, frame: FrameContext) -> Vec<Effect>
+    pub fn receive(mut s: State, msg: BackendMsg, frame: FrameContext) -> Vec<Effect>
+    pub fn view(s: State, frame: FrameContext, mut v: ui.View<Intent>)
+
+Borrow inputs, clone only retained data, return owned effects. Use Activate
+with stable lane-owned control keys and route cross-feature changes through
+typed intents. Document additional projections and request missing variants.
+Tests/lead/dispatch.blood demonstrates the fake backend and native view.
+Use FrameContext.now_seconds as the injected clock. Deterministic scenes use
+the headless presentation test pattern, no network or disk effects, and a
+synthetic ModelCatalog with empty models and skills for unavailable state.
+Quality consumes host scene flags and trees. Release consumes the executable
+from verify.ps1 and returns owned lifecycle events through its own adapter.

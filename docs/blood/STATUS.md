@@ -74,3 +74,10 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 11.03 | release | pending | — |
 | 11.04 | release | pending | — |
 | 11.05 | release | pending | — |
+
+## Takeover at a518749
+
+Revision 2 extends the existing package with typed dispatch, frame and feature
+contracts. Clean takeover, no other writes observed. verify.ps1 passed check,
+six tests (three executed, three cached) and native linking. Label-only window.
+No integrated rows. Contract request queue empty. All waves authorized together.
