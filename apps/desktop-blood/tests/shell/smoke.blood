@@ -1,0 +1,16 @@
+namespace anvil.tests.shell
+
+test "shell smoke: model labels and timestamps" {
+    let auto = anvil.shell.format_model_label("auto")
+    assert auto.title == "Auto"
+    assert auto.provider == "hybrid"
+    let deepseek = anvil.shell.format_model_label("opencode-go/deepseek-v4.1-flash")
+    assert deepseek.title == "Deepseek v4.1 Flash"
+    assert deepseek.provider == "opencode-go"
+    assert anvil.shell.provider_label("opencode-go") == "OpenCode Go"
+    assert anvil.shell.format_context(128_000u64) == "128k context"
+    assert anvil.shell.parse_rfc3339_millis("2026-12-16T00:00:00Z") is .Some(_)
+    assert anvil.shell.parse_rfc3339_millis("not-a-timestamp") is .None
+    let s = anvil.shell.initial()
+    assert s.connection_status == .Disconnected
+}

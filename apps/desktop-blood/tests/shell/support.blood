@@ -1,0 +1,253 @@
+namespace anvil.tests.shell
+
+// Shared deterministic headless harness for shell tests. It drives the real
+// anvil.shell.view/update functions through ui.Scene + FakeShell + OutlineText,
+// recording every emitted Effect for assertions.
+
+pub struct Harness {
+    pub state: anvil.shell.State
+    pub frame: anvil.contracts.FrameContext
+    pub effects: Vec<anvil.contracts.Effect> = []
+}
+
+pub const DEFAULT_W: f32 = 1024.0
+pub const DEFAULT_H: f32 = 720.0
+
+pub fn frame_for(width: f32, height: f32, dark: bool) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: anvil.contracts.default_server_url(), generation: 1u64 },
+        now_seconds: 0.0,
+        width: width,
+        height: height,
+        dark: dark
+    }
+}
+
+pub fn harness(state: anvil.shell.State) -> Harness {
+    Harness { state: state.clone(), frame: frame_for(DEFAULT_W, DEFAULT_H, false), effects: [] }
+}
+
+pub fn harness_sized(state: anvil.shell.State, width: f32, height: f32, dark: bool) -> Harness {
+    Harness { state: state.clone(), frame: frame_for(width, height, dark), effects: [] }
+}
+
+fn harness_draw(h: Harness, mut v: ui.View<anvil.contracts.Intent>) {
+    anvil.shell.view(h.state, h.frame, mut v)
+}
+
+fn harness_on(mut h: Harness, move msg: anvil.contracts.Intent, move cmds: ui.Cmds<anvil.contracts.Intent>) -> ui.Cmds<anvil.contracts.Intent> {
+    let frame = h.frame.clone()
+    let fx = anvil.shell.update(mut h.state, msg, frame)
+    for i in 0u64..fx.len() {
+        let effect = fx[i].clone()
+        match effect {
+            .Focus(key) => {
+                if anvil.shell.focus_id(key) is .Some(id) {
+                    cmds.focus(id)
+                }
+            }
+            _ => {}
+        }
+        h.effects.push(fx[i].clone())
+    }
+    move cmds
+}
+
+pub fn open_scene(width: f32, height: f32) -> ui.Scene<anvil.contracts.Intent> {
+    let w = ui.Scene.open<anvil.contracts.Intent>(512u64, width, height)
+    w.prefer(.Instant)
+    w
+}
+
+pub fn step_frame(mut w: ui.Scene<anvil.contracts.Intent>, h: Harness, mut sh: ui.FakeShell) {
+    let _ = w.step_with(h, mut sh, ui.OutlineText {}, harness_draw)
+}
+
+pub fn settle(mut w: ui.Scene<anvil.contracts.Intent>, h: Harness, mut sh: ui.FakeShell) {
+    step_frame(mut w, h, mut sh)
+    step_frame(mut w, h, mut sh)
+}
+
+pub fn click_id(mut w: ui.Scene<anvil.contracts.Intent>, mut h: Harness, mut sh: ui.FakeShell, id: ui.Id) {
+    let rect = match ui.Scene.rect_of(w, id) {
+        .Some(r) => r
+        .None => {
+            assert false
+            return
+        }
+    }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    w.input_with(mut h, .Move { x: x, y: y }, harness_draw, harness_on)
+    w.input_with(mut h, .Down { x: x, y: y }, harness_draw, harness_on)
+    w.input_with(mut h, .Up { x: x, y: y }, harness_draw, harness_on)
+    step_frame(mut w, h, mut sh)
+}
+
+pub fn press_key(mut w: ui.Scene<anvil.contracts.Intent>, mut h: Harness, mut sh: ui.FakeShell, key: ui.KeyIn) {
+    w.input_with(mut h, .Key { key: key, mods: ui.Mods {} }, harness_draw, harness_on)
+    step_frame(mut w, h, mut sh)
+}
+
+pub fn focus_id(mut w: ui.Scene<anvil.contracts.Intent>, mut h: Harness, mut sh: ui.FakeShell, id: ui.Id) {
+    w.input_with(mut h, .Focus { id: id }, harness_draw, harness_on)
+    step_frame(mut w, h, mut sh)
+}
+
+pub fn commit_text(mut w: ui.Scene<anvil.contracts.Intent>, mut h: Harness, mut sh: ui.FakeShell, text: str) {
+    w.input_with(mut h, .Commit { text: text.clone(), composed: false }, harness_draw, harness_on)
+    step_frame(mut w, h, mut sh)
+}
+
+pub fn wheel_at(mut w: ui.Scene<anvil.contracts.Intent>, mut h: Harness, mut sh: ui.FakeShell, x: f32, y: f32, dy: f32) {
+    w.input_with(mut h, .Wheel { x: x, y: y, dy: dy }, harness_draw, harness_on)
+    step_frame(mut w, h, mut sh)
+}
+
+pub fn activate_id(mut w: ui.Scene<anvil.contracts.Intent>, mut h: Harness, mut sh: ui.FakeShell, id: ui.Id) {
+    w.input_with(mut h, .Activate { id: id }, harness_draw, harness_on)
+    step_frame(mut w, h, mut sh)
+}
+
+// Layout lint helpers. strict=false disables ViewportRead/TextBelow6pt noise.
+pub fn layout_findings(w: ui.Scene<anvil.contracts.Intent>) -> Vec<ui.LayoutFinding> {
+    ui.lint_layout(w, ui.LayoutLintConfig {})
+}
+
+pub fn assert_clean_layout(w: ui.Scene<anvil.contracts.Intent>) {
+    let findings = ui.lint_layout(w, ui.LayoutLintConfig {})
+    assert findings.len() == 0u64
+}
+
+// Path helpers matching anvil.shell.view's stable keys.
+pub fn root_id() -> ui.Id { ui.key(anvil.shell.WORKSPACE_SHELL_KEY) }
+pub fn main_column_id() -> ui.Id { root_id().child("workspace-main-column") }
+pub fn topbar_id() -> ui.Id { main_column_id().child(anvil.shell.TOPBAR_KEY) }
+pub fn topbar_header_id() -> ui.Id { topbar_id().child("topbar-header") }
+pub fn topbar_primary_id() -> ui.Id { topbar_header_id().child("topbar-primary") }
+pub fn sidebar_toggle_id() -> ui.Id { topbar_primary_id().child(anvil.shell.SIDEBAR_TOGGLE_KEY) }
+pub fn theme_toggle_id() -> ui.Id { topbar_primary_id().child(anvil.shell.THEME_TOGGLE_KEY) }
+pub fn model_trigger_id() -> ui.Id { topbar_header_id().child(anvil.shell.MODEL_PICKER_TRIGGER_KEY) }
+pub fn status_region_id() -> ui.Id { topbar_id().child(anvil.shell.STATUS_REGION_KEY) }
+pub fn retry_id() -> ui.Id { status_region_id().child(anvil.shell.RETRY_KEY) }
+pub fn sidebar_pane_id() -> ui.Id { root_id().child(anvil.shell.SIDEBAR_PANE_KEY) }
+pub fn sidebar_rail_id() -> ui.Id { sidebar_pane_id().child(anvil.shell.SIDEBAR_RAIL_KEY) }
+pub fn sidebar_content_id() -> ui.Id { sidebar_rail_id().child("sidebar-scroll").child("sidebar-scroll-content") }
+pub fn project_filters_id() -> ui.Id { sidebar_content_id().child("project-filters") }
+pub fn project_filter_all_id() -> ui.Id { project_filters_id().child(anvil.shell.PROJECT_FILTER_ALL_KEY) }
+pub fn project_filter_id(project_id: str) -> ui.Id { project_filters_id().child("project-filter-$project_id") }
+pub fn sidebar_list_id() -> ui.Id { sidebar_content_id().child("sidebar-list") }
+pub fn sidebar_group_id(key: str) -> ui.Id { sidebar_list_id().child("sidebar-group-$key") }
+pub fn thread_row_id(group_key: str, thread_id: str) -> ui.Id {
+    sidebar_group_id(group_key).child(anvil.shell.thread_row_key(thread_id))
+}
+pub fn model_picker_id() -> ui.Id { main_column_id().child(anvil.shell.MODEL_PICKER_KEY) }
+pub fn model_search_id() -> ui.Id { model_picker_id().child(anvil.shell.MODEL_SEARCH_KEY) }
+pub fn picker_list_id() -> ui.Id { model_picker_id().child("model-picker-scroll").child("model-picker-list") }
+pub fn auto_option_id() -> ui.Id { picker_list_id().child(anvil.shell.model_option_key("auto")) }
+pub fn profile_option_id(provider: str, model_id: str) -> ui.Id {
+    picker_list_id().child("model-group-${anvil.shell.sanitize_key(provider)}").child(anvil.shell.model_option_key(model_id))
+}
+pub fn timeline_main_id() -> ui.Id { main_column_id().child("shell-content").child(anvil.shell.TIMELINE_MAIN_KEY) }
+pub fn timeline_scroll_id(scope: str) -> ui.Id {
+    timeline_main_id().child(anvil.shell.scroll_key_for_scope(scope))
+}
+pub fn timeline_content_id(scope: str) -> ui.Id {
+    timeline_scroll_id(scope).child("timeline-scroll-content")
+}
+pub fn jump_id() -> ui.Id { timeline_main_id().child("timeline-jump-row").child(anvil.shell.TIMELINE_JUMP_KEY) }
+pub fn composer_region_id() -> ui.Id { timeline_main_id().child(anvil.shell.COMPOSER_REGION_KEY) }
+pub fn composer_slot_id() -> ui.Id { composer_region_id().child("shell-slot-composer") }
+pub fn click_rect_center(mut w: ui.Scene<anvil.contracts.Intent>, mut h: Harness, mut sh: ui.FakeShell, x: f32, y: f32) {
+    w.input_with(mut h, .Move { x: x, y: y }, harness_draw, harness_on)
+    w.input_with(mut h, .Down { x: x, y: y }, harness_draw, harness_on)
+    w.input_with(mut h, .Up { x: x, y: y }, harness_draw, harness_on)
+    step_frame(mut w, h, mut sh)
+}
+
+pub fn has_effect_kind(effects: [anvil.contracts.Effect], kind: str) -> bool {
+    for e in effects {
+        match e {
+            .Dispatch(_) => if kind == "Dispatch" { return true }
+            .Route(_) => if kind == "Route" { return true }
+            .Cancel(_) => if kind == "Cancel" { return true }
+            .WakeAt(_) => if kind == "WakeAt" { return true }
+            .Focus(_) => if kind == "Focus" { return true }
+            .Copy(_) => if kind == "Copy" { return true }
+            .Report(_) => if kind == "Report" { return true }
+        }
+    }
+    false
+}
+
+pub fn turn_id_in_scope(scope: str, turn_id: str) -> ui.Id {
+    timeline_content_id(scope).child("timeline-turn-$turn_id")
+}
+
+pub fn user_id_in_scope(scope: str, turn_id: str) -> ui.Id {
+    turn_id_in_scope(scope, turn_id).child("timeline-user-$turn_id")
+}
+
+pub fn path_notice_id(scope: str) -> ui.Id {
+    timeline_content_id(scope).child("timeline-path-notice")
+}
+
+pub fn turn_error_id(scope: str, turn_id: str) -> ui.Id {
+    turn_id_in_scope(scope, turn_id).child("timeline-turn-error-$turn_id")
+}
+
+pub fn starter_id_in_scope(scope: str, index: u64) -> ui.Id {
+    timeline_content_id(scope).child("timeline-empty").child("timeline-starters").child(anvil.shell.starter_prompt_key(index))
+}
+
+pub fn empty_title_id(scope: str) -> ui.Id {
+    timeline_content_id(scope).child("timeline-empty").child("timeline-empty-title")
+}
+
+pub fn loading_container_id(scope: str) -> ui.Id {
+    timeline_content_id(scope).child("timeline-loading-${anvil.shell.sanitize_key(scope)}")
+}
+
+pub fn error_container_id(scope: str) -> ui.Id {
+    timeline_content_id(scope).child("timeline-error-${anvil.shell.sanitize_key(scope)}")
+}
+
+pub fn not_loaded_container_id(scope: str) -> ui.Id {
+    timeline_content_id(scope).child("timeline-not-loaded-${anvil.shell.sanitize_key(scope)}")
+}
+
+pub fn find_command(effects: [anvil.contracts.Effect], operation: str) -> Option<anvil.contracts.Command> {
+    for e in effects {
+        match e {
+            .Dispatch(c) => if c.key.operation == operation { return .Some(c.clone()) }
+            _ => {}
+        }
+    }
+    .None
+}
+
+pub fn reply_msg(cmd: anvil.contracts.Command, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg { key: cmd.key.clone(), owner: cmd.owner, reply: reply.clone() }
+}
+
+pub fn dispatch_count(effects: [anvil.contracts.Effect]) -> u64 {
+    let n: u64 = 0u64
+    for e in effects {
+        match e {
+            .Dispatch(_) => { n = n + 1u64 }
+            _ => {}
+        }
+    }
+    n
+}
+
+pub fn cancel_count(effects: [anvil.contracts.Effect]) -> u64 {
+    let n: u64 = 0u64
+    for e in effects {
+        match e {
+            .Cancel(_) => { n = n + 1u64 }
+            _ => {}
+        }
+    }
+    n
+}

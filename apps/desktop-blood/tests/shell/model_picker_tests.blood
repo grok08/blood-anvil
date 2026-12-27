@@ -1,0 +1,273 @@
+namespace anvil.tests.shell
+
+fn mp_profile(
+    id: str,
+    provider: str,
+    tier: anvil.contracts.ModelTier,
+    context_window: u64,
+    native_reasoning: bool,
+) -> anvil.contracts.ModelProfile {
+    anvil.contracts.ModelProfile {
+        id: id.clone(),
+        provider: provider.clone(),
+        tier: .Some(tier),
+        context_window: context_window,
+        effective_context_budget: context_window * 3u64 / 4u64,
+        capabilities: anvil.contracts.ModelCapabilities {
+            native_reasoning: native_reasoning,
+            strict_json_schema: true,
+            parallel_tool_calls: true,
+            vision: false
+        },
+        calibration: anvil.contracts.ModelCalibration {
+            verbosity_bias: .Balanced,
+            needs_explicit_outline_on_deep: false,
+            needs_critic_on_deep: false,
+            recommended_temperature: 0.2,
+            max_tool_schema_depth: 4u64,
+            helper_max_output_tokens: .None
+        }
+    }
+}
+
+fn mp_catalog(default_id: str, models: Vec<anvil.contracts.ModelProfile>) -> anvil.contracts.ModelCatalog {
+    anvil.contracts.ModelCatalog { default_model_id: default_id.clone(), models: models.clone(), skills: [], quota: .None }
+}
+
+fn mp_refreshed_catalog() -> anvil.contracts.ModelCatalog {
+    mp_catalog("github-copilot/gpt-5.1", [
+        mp_profile("github-copilot/gpt-5.1", "github-copilot", .Frontier, 256_000u64, true),
+        mp_profile("github-copilot/hy4-fast", "github-copilot", .Fast, 64_000u64, false)
+    ])
+}
+
+test "labels, provider names, context hints and query filtering match exact ids" {
+    let auto = anvil.shell.format_model_label("auto")
+    assert auto.title == "Auto"
+    assert auto.provider == "hybrid"
+    let deepseek = anvil.shell.format_model_label("opencode-go/deepseek-v4.1-flash")
+    assert deepseek.title == "Deepseek v4.1 Flash"
+    assert deepseek.provider == "opencode-go"
+    assert anvil.shell.provider_label("opencode-go") == "OpenCode Go"
+    assert anvil.shell.provider_label("github-copilot") == "GitHub Copilot"
+    assert anvil.shell.format_model_label("github-copilot/hy4-fast").title == "HY4 Fast"
+    assert anvil.shell.format_model_label("local-only").provider == "local"
+    assert anvil.shell.format_context(128_000u64) == "128k context"
+    assert anvil.shell.format_context(512u64) == "512 context"
+    let glm = mp_profile("opencode-go/glm-5", "opencode-go", .Balanced, 200_000u64, false)
+    assert anvil.shell.model_matches_query(glm.clone(), "GLM")
+    assert anvil.shell.model_matches_query(glm.clone(), "glm 5")
+    assert anvil.shell.model_matches_query(glm.clone(), "OPENCODE")
+    assert anvil.shell.model_matches_query(glm.clone(), "opencode-go/glm-5")
+    assert !anvil.shell.model_matches_query(glm.clone(), "gpt")
+    assert anvil.shell.model_matches_query(glm, "   ")
+    assert anvil.shell.model_option_key("opencode-go/glm-5") == "model-option-opencode-go-glm-5"
+}
+
+test "keyboard selects filtered model and displayed label agrees with request id" {
+    let s = anvil.shell.scene_models()
+    s.model_picker_open = false
+    let h = harness(s)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    assert !h.state.model_picker_open
+
+    focus_id(mut w, mut h, mut sh, model_trigger_id())
+    press_key(mut w, mut h, mut sh, .Enter)
+    assert h.state.model_picker_open
+    assert ui.Scene.rect_of(w, model_picker_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, model_search_id()) is .Some(_)
+    settle(mut w, h, mut sh)
+
+    commit_text(mut w, mut h, mut sh, "GpT")
+    assert h.state.model_filter == "GpT"
+    let keys = anvil.shell.picker_option_keys(h.state)
+    assert keys.contains("model-option-auto")
+    assert keys.contains("model-option-github-copilot-gpt-5-1")
+    assert !keys.contains("model-option-opencode-go-deepseek-v4-1-flash")
+    assert !keys.contains("model-option-opencode-go-glm-5")
+    settle(mut w, h, mut sh)
+    assert ui.Scene.rect_of(w, auto_option_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, profile_option_id("github-copilot", "github-copilot/gpt-5.1")) is .Some(_)
+    assert ui.Scene.rect_of(w, profile_option_id("opencode-go", "opencode-go/glm-5")) is .None
+
+    // Tab from search focuses Auto, then the single filtered profile; Enter selects it.
+    press_key(mut w, mut h, mut sh, .Tab)
+    assert ui.Scene.focused(w) == auto_option_id()
+    press_key(mut w, mut h, mut sh, .Tab)
+    assert ui.Scene.focused(w) == profile_option_id("github-copilot", "github-copilot/gpt-5.1")
+    press_key(mut w, mut h, mut sh, .Enter)
+    settle(mut w, h, mut sh)
+    assert !h.state.model_picker_open
+    assert anvil.shell.selected_model_request_id(h.state) == "github-copilot/gpt-5.1"
+    assert ui.Scene.focused(w) == model_trigger_id()
+    let label = anvil.shell.model_trigger_label(h.state)
+    assert label.contains("GPT 5.1")
+    assert label.contains("GitHub Copilot")
+    assert_clean_layout(w)
+}
+
+test "escape dismisses picker without changing selection and reopening starts clean" {
+    let s = anvil.shell.scene_models()
+    s.model_picker_open = false
+    let h = harness(s)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    focus_id(mut w, mut h, mut sh, model_trigger_id())
+    press_key(mut w, mut h, mut sh, .Enter)
+    settle(mut w, h, mut sh)
+    let before_model = anvil.shell.selected_model_request_id(h.state)
+    let before_seq = h.state.selection_seq
+    commit_text(mut w, mut h, mut sh, "gpt")
+    assert h.state.model_filter == "gpt"
+    press_key(mut w, mut h, mut sh, .Escape)
+    settle(mut w, h, mut sh)
+    assert !h.state.model_picker_open
+    assert h.state.model_filter == ""
+    assert anvil.shell.selected_model_request_id(h.state) == before_model
+    assert h.state.selection_seq == before_seq
+    assert ui.Scene.rect_of(w, model_picker_id()) is .None
+    assert ui.Scene.focused(w) == model_trigger_id()
+
+    // Reopening starts with an empty filter and all options available.
+    press_key(mut w, mut h, mut sh, .Enter)
+    settle(mut w, h, mut sh)
+    assert h.state.model_picker_open
+    assert h.state.model_filter == ""
+    let keys = anvil.shell.picker_option_keys(h.state)
+    assert keys.contains("model-option-auto")
+    assert keys.contains("model-option-opencode-go-glm-5")
+    assert keys.contains("model-option-github-copilot-gpt-5-1")
+    // Escape also works while focus is on an option.
+    press_key(mut w, mut h, mut sh, .Tab)
+    press_key(mut w, mut h, mut sh, .Escape)
+    settle(mut w, h, mut sh)
+    assert !h.state.model_picker_open
+    assert anvil.shell.selected_model_request_id(h.state) == before_model
+    assert h.state.selection_seq == before_seq
+}
+
+test "refreshed catalog removing selected model falls back explicitly and reopens without it" {
+    let s = anvil.shell.scene_models()
+    s.model_picker_open = false
+    let h = harness(s)
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let fx = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "retry-connection", value: "" }, frame)
+    let .Some(catalog_cmd) = find_command(fx, "models") else { assert false; return }
+    let _ = anvil.shell.receive(mut h.state, reply_msg(catalog_cmd, .Models(mp_refreshed_catalog())), frame)
+    assert anvil.shell.selected_model_request_id(h.state) == "github-copilot/gpt-5.1"
+    let notice = anvil.shell.model_fallback_text(h.state)
+    assert notice.contains("opencode-go/deepseek-v4.1-flash")
+    assert notice.contains("github-copilot/gpt-5.1")
+    let label = anvil.shell.model_trigger_label(h.state)
+    assert label.contains("GPT 5.1")
+    assert label.contains("Server default")
+
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    assert ui.Scene.rect_of(w, topbar_id().child("model-fallback-notice")) is .Some(_)
+    click_id(mut w, mut h, mut sh, model_trigger_id())
+    settle(mut w, h, mut sh)
+    assert h.state.model_picker_open
+    assert ui.Scene.rect_of(w, profile_option_id("opencode-go", "opencode-go/deepseek-v4.1-flash")) is .None
+    assert ui.Scene.rect_of(w, profile_option_id("github-copilot", "github-copilot/gpt-5.1")) is .Some(_)
+    assert ui.Scene.rect_of(w, profile_option_id("github-copilot", "github-copilot/hy4-fast")) is .Some(_)
+    assert ui.Scene.rect_of(w, auto_option_id()) is .Some(_)
+
+    // Explicit Auto selection clears the fallback notice and closes the picker.
+    click_id(mut w, mut h, mut sh, auto_option_id())
+    settle(mut w, h, mut sh)
+    assert !h.state.model_picker_open
+    assert anvil.shell.selected_model_request_id(h.state) == "auto"
+    assert h.state.model_fallback_notice is .None
+    assert ui.Scene.rect_of(w, topbar_id().child("model-fallback-notice")) is .None
+    assert_clean_layout(w)
+}
+
+test "empty catalog keeps Auto selectable and renders explicit empty state" {
+    let s = anvil.shell.scene_models()
+    s.catalog = .Some(anvil.contracts.ModelCatalog { default_model_id: "auto", models: [], skills: [], quota: .None })
+    s.selected_model = .Some(.Auto)
+    s.model_picker_open = true
+    let h = harness(s)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let expected_keys: Vec<str> = ["model-option-auto"]
+    assert anvil.shell.picker_option_keys(h.state) == expected_keys
+    assert ui.Scene.rect_of(w, auto_option_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, picker_list_id().child("model-picker-empty")) is .Some(_)
+    assert ui.Scene.rect_of(w, picker_list_id().child("model-option-auto")) is .Some(_)
+    click_id(mut w, mut h, mut sh, auto_option_id())
+    settle(mut w, h, mut sh)
+    assert !h.state.model_picker_open
+    assert anvil.shell.selected_model_request_id(h.state) == "auto"
+    assert_clean_layout(w)
+}
+
+test "theme toggle preserves selected model and selection sequence" {
+    let s = anvil.shell.scene_models()
+    s.model_picker_open = false
+    let h = harness(s)
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let _ = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "model-select", value: "opencode-go/glm-5" }, frame)
+    let seq = h.state.selection_seq
+    let h2 = harness(h.state)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h2, mut sh)
+    assert !anvil.shell.effective_dark(h2.state, h2.frame)
+    click_id(mut w, mut h2, mut sh, theme_toggle_id())
+    assert anvil.shell.effective_dark(h2.state, h2.frame)
+    assert h2.state.theme_override is .Some(true)
+    assert anvil.shell.selected_model_request_id(h2.state) == "opencode-go/glm-5"
+    assert h2.state.selection_seq == seq
+    let label = anvil.shell.model_trigger_label(h2.state)
+    assert label.contains("GLM 5")
+    assert label.contains("OpenCode Go")
+    assert anvil.shell.theme_label(anvil.shell.effective_dark(h2.state, h2.frame)) == "Theme: Dark"
+    settle(mut w, h2, mut sh)
+    assert_clean_layout(w)
+    click_id(mut w, mut h2, mut sh, theme_toggle_id())
+    assert !anvil.shell.effective_dark(h2.state, h2.frame)
+    assert anvil.shell.selected_model_request_id(h2.state) == "opencode-go/glm-5"
+    assert h2.state.selection_seq == seq
+    assert anvil.shell.theme_label(anvil.shell.effective_dark(h2.state, h2.frame)) == "Theme: Light"
+}
+
+test "models scene is zero-network, deterministic and clean in both themes" {
+    for dark in [false, true] {
+        let h = harness_sized(anvil.shell.scene_models(), DEFAULT_W, DEFAULT_H, dark)
+        let frame = h.frame.clone()
+        let fx = anvil.shell.update(mut h.state, .Navigate(.Shell), frame)
+        assert fx.len() == 0u64
+        assert h.state.model_picker_open
+        assert h.state.catalog_status == .Ready
+        let w = open_scene(DEFAULT_W, DEFAULT_H)
+        let sh = ui.FakeShell {}
+        settle(mut w, h, mut sh)
+        assert ui.Scene.rect_of(w, model_picker_id()) is .Some(_)
+        assert ui.Scene.rect_of(w, model_search_id()) is .Some(_)
+        assert ui.Scene.rect_of(w, model_trigger_id()) is .Some(_)
+        assert ui.Scene.rect_of(w, auto_option_id()) is .Some(_)
+        assert ui.Scene.rect_of(w, profile_option_id("opencode-go", "opencode-go/glm-5")) is .Some(_)
+        assert ui.Scene.rect_of(w, profile_option_id("github-copilot", "github-copilot/hy4-fast")) is .Some(_)
+        assert ui.Scene.rect_of(w, picker_list_id().child("model-group-opencode-go")) is .Some(_)
+        assert ui.Scene.rect_of(w, picker_list_id().child("model-group-github-copilot")) is .Some(_)
+        assert_clean_layout(w)
+        let label = anvil.shell.model_trigger_label(h.state)
+        for expected in ["Deepseek v4.1 Flash", "OpenCode Go", "Server default"] {
+            assert label.contains(expected)
+        }
+        assert anvil.shell.provider_label("github-copilot") == "GitHub Copilot"
+        assert anvil.shell.format_context(256_000u64) == "256k context"
+        assert anvil.shell.format_context(64_000u64) == "64k context"
+        assert anvil.shell.theme_label(dark) == (if dark { "Theme: Dark" } else { "Theme: Light" })
+        let nodes = w.node_count()
+        settle(mut w, h, mut sh)
+        assert w.node_count() == nodes
+    }
+}

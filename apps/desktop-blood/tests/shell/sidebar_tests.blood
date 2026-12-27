@@ -1,0 +1,397 @@
+namespace anvil.tests.shell
+
+fn sb_thread(
+    id: str,
+    title: str,
+    project_id: Option<str>,
+    active_leaf: Option<str>,
+    updated_at: str,
+) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone(),
+        user_id: "local",
+        project_id: project_id.clone(),
+        title: title.clone(),
+        memory_mode: .Full,
+        active_leaf_turn_id: active_leaf.clone(),
+        created_at: "2026-12-01T00:00:00.000Z",
+        updated_at: updated_at.clone()
+    }
+}
+
+fn sb_thread_times(id: str, updated_at: str, created_at: str) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone(),
+        user_id: "local",
+        project_id: .None,
+        title: id.clone(),
+        memory_mode: .Full,
+        active_leaf_turn_id: .Some("turn-1"),
+        created_at: created_at.clone(),
+        updated_at: updated_at.clone()
+    }
+}
+
+fn sb_snapshot(thread: anvil.contracts.ThreadSummary, question: str, answer: str) -> anvil.contracts.ThreadSnapshot {
+    let leaf = thread.active_leaf_turn_id.clone()
+    let turn_id = match leaf {
+        .Some(id) => id
+        .None => "turn-x".clone()
+    }
+    let item = anvil.contracts.TurnItemRecord {
+        id: "item-x",
+        turn_id: turn_id.clone(),
+        seq: 1u64,
+        role: .Bubble,
+        kind: .AgentMessage,
+        content: anvil.contracts.TurnItemContent { text: answer.clone() },
+        created_at: "2026-12-16T10:00:02.000Z"
+    }
+    let turn = anvil.contracts.TurnRecord {
+        id: turn_id.clone(),
+        thread_id: thread.id.clone(),
+        parent_turn_id: .None,
+        client_message_id: "client-x",
+        user_text: question.clone(),
+        status: .Completed,
+        route: .None,
+        model_id: "local-model",
+        usage: .None,
+        error: .None,
+        created_at: "2026-12-16T10:00:00.000Z",
+        completed_at: .Some("2026-12-16T10:00:05.000Z"),
+        sources: [],
+        items: [item]
+    }
+    anvil.contracts.ThreadSnapshot { thread: thread.clone(), turns: [turn], active_path_turn_ids: [turn_id] }
+}
+
+test "drafts appear first even when their timestamp is oldest" {
+    let now = anvil.shell.LocalDate.new(2026, 12, 16, 0)
+    let threads: Vec<anvil.contracts.ThreadSummary> = [
+        sb_thread("old-draft", "Old draft", .None, .None, "2024-01-01T10:00:00.000Z"),
+        sb_thread("today", "Today chat", .None, .Some("turn-1"), "2026-12-16T11:00:00.000Z")
+    ]
+    let groups = anvil.shell.group_threads_by_recency(threads, now)
+    assert groups.len() == 2u64
+    assert groups[0u64].key == .Drafts
+    assert groups[0u64].label == "Drafts"
+    assert groups[0u64].threads[0u64].id == "old-draft"
+    assert groups[1u64].key == .Today
+    assert groups[1u64].threads[0u64].id == "today"
+    assert anvil.shell.group_label_for(threads[0u64], now) == "Drafts"
+}
+
+test "local calendar day boundaries bucket exactly with offsets and fractional seconds" {
+    let now = anvil.shell.LocalDate.new(2026, 12, 16, 0)
+    let cases = [
+        ("today-start", "2026-12-16T00:00:00Z", "Today"),
+        ("yesterday-end", "2026-12-15T23:59:59Z", "Yesterday"),
+        ("yesterday-start", "2026-12-15T00:00:00Z", "Yesterday"),
+        ("two-days", "2026-12-14T23:59:59Z", "Previous 7 days"),
+        ("six-days", "2026-12-10T00:00:00Z", "Previous 7 days"),
+        ("seven-days", "2026-12-09T23:59:59Z", "Previous 30 days"),
+        ("twenty-nine-days", "2026-11-17T00:00:00Z", "Previous 30 days"),
+        ("thirty-days", "2026-11-16T23:59:59Z", "Older")
+    ]
+    for i in 0..cases.len() {
+        let thread = sb_thread(cases[i].0, cases[i].0, .None, .Some("turn-1"), cases[i].1)
+        assert anvil.shell.group_label_for(thread, now) == cases[i].2
+    }
+
+    let newest: Vec<anvil.contracts.ThreadSummary> = [
+        sb_thread("early", "early", .None, .Some("turn-1"), "2026-12-16T01:00:00Z"),
+        sb_thread("later", "later", .None, .Some("turn-1"), "2026-12-16T01:00:00.250Z"),
+        sb_thread("offset-later", "offset", .None, .Some("turn-1"), "2026-12-16T07:00:01+05:30")
+    ]
+    let groups = anvil.shell.group_threads_by_recency(newest, now)
+    assert groups[0u64].threads[0u64].id == "offset-later"
+    assert groups[0u64].threads[1u64].id == "later"
+    assert groups[0u64].threads[2u64].id == "early"
+
+    let midnight_utc = sb_thread("utc-midnight", "utc midnight", .None, .Some("turn-1"), "2026-12-16T00:30:00Z")
+    assert anvil.shell.group_label_for(midnight_utc, now) == "Today"
+    assert anvil.shell.group_label_for(midnight_utc, anvil.shell.LocalDate.new(2026, 12, 16, -60)) == "Yesterday"
+    let previous_day_late = sb_thread("previous-day-late", "late", .None, .Some("turn-1"), "2026-12-15T23:30:00Z")
+    assert anvil.shell.group_label_for(previous_day_late, anvil.shell.LocalDate.new(2026, 12, 16, 60)) == "Today"
+    let ms = anvil.shell.parse_rfc3339_millis("2026-12-16T00:30:00Z")
+    assert ms is .Some(_)
+    let .Some(epoch) = ms else { assert false; return }
+    assert anvil.shell.LocalDate.from_unix_millis(epoch, -60) == anvil.shell.LocalDate.new(2026, 12, 15, -60)
+}
+
+test "invalid updated_at falls back to created_at then epoch zero and invalid dates fail" {
+    let now = anvil.shell.LocalDate.new(2026, 12, 16, 0)
+    let fallback = sb_thread_times("fallback", "not-a-timestamp", "2026-12-15T12:00:00.000Z")
+    let created_ms = anvil.shell.parse_rfc3339_millis("2026-12-15T12:00:00.000Z")
+    assert created_ms is .Some(_)
+    assert anvil.shell.thread_timestamp_ms(fallback.clone()) == (created_ms ?? 0i64)
+    assert anvil.shell.group_label_for(fallback, now) == "Yesterday"
+    let both_invalid = sb_thread_times("invalid", "nope", "also-nope")
+    assert anvil.shell.thread_timestamp_ms(both_invalid.clone()) == 0i64
+    assert anvil.shell.group_label_for(both_invalid, now) == "Older"
+    let invalid_draft = sb_thread("draft", "draft", .None, .None, "nope")
+    invalid_draft.created_at = "also-nope"
+    assert anvil.shell.thread_timestamp_ms(invalid_draft.clone()) == 0i64
+    assert anvil.shell.group_label_for(invalid_draft, now) == "Drafts"
+
+    for invalid in [
+        "2026-02-30T00:00:00Z",
+        "2026-12-16T24:00:00Z",
+        "2026-12-16T10:00:00",
+        "2026-12-16T10:00:00Z extra",
+        "2026-12-16T10:00:00+25:00"
+    ] {
+        assert anvil.shell.parse_rfc3339_millis(invalid) is .None
+    }
+    let offset = anvil.shell.parse_rfc3339_millis("2026-12-16T01:00:00+05:30")
+    let utc = anvil.shell.parse_rfc3339_millis("2026-12-15T19:30:00Z")
+    assert offset == utc
+}
+
+test "project filter and empty states render cleanly and selecting all restores rows" {
+    let s = anvil.shell.scene_sidebar()
+    let projects: Vec<anvil.contracts.Project> = match s.projects.clone() {
+        .Some(list) => list
+        .None => []
+    }
+    projects.push(test_project("project-empty", "Empty Project"))
+    s.projects = .Some(projects)
+    s.selected_project_id = .Some("project-empty")
+    s.selected_thread_id = .None
+    s.selected_snapshot = .None
+    s.snapshot_status = .Idle
+    let h = harness(s)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    assert ui.Scene.rect_of(w, sidebar_list_id().child("sidebar-empty-state")) is .Some(_)
+    assert ui.Scene.rect_of(w, thread_row_id("today", "thread-today")) is .None
+    assert ui.Scene.rect_of(w, project_filter_id("project-empty")) is .Some(_)
+    let all_threads: Vec<anvil.contracts.ThreadSummary> = match h.state.threads.clone() {
+        .Some(list) => list
+        .None => []
+    }
+    assert anvil.shell.filter_threads_by_project(all_threads.clone(), .Some("project-empty")).len() == 0u64
+    assert anvil.shell.filter_threads_by_project(all_threads.clone(), .Some("project-2")).len() == 2u64
+    assert anvil.shell.filter_threads_by_project(all_threads, .None).len() == 6u64
+
+    click_id(mut w, mut h, mut sh, project_filter_all_id())
+    assert h.state.selected_project_id is .None
+    settle(mut w, h, mut sh)
+    assert ui.Scene.rect_of(w, thread_row_id("today", "thread-today")) is .Some(_)
+
+    let empty = anvil.shell.scene_sidebar()
+    empty.threads = .Some([])
+    empty.selected_project_id = .None
+    empty.selected_thread_id = .None
+    empty.selected_snapshot = .None
+    empty.snapshot_status = .Idle
+    let h2 = harness(empty)
+    let w2 = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh2 = ui.FakeShell {}
+    settle(mut w2, h2, mut sh2)
+    assert ui.Scene.rect_of(w2, sidebar_list_id().child("sidebar-empty-state")) is .Some(_)
+    assert_clean_layout(w2)
+}
+
+test "collapsing and expanding hides and restores the rail" {
+    let h = harness(anvil.shell.scene_sidebar())
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let pane = ui.Scene.rect_of(w, sidebar_pane_id())
+    assert pane is .Some(_)
+    let .Some(pane_rect) = pane else { assert false; return }
+    assert (pane_rect.w - anvil.shell.SIDEBAR_WIDTH).abs() <= 2.0
+    assert ui.Scene.rect_of(w, sidebar_rail_id()) is .Some(_)
+    assert anvil.shell.sidebar_toggle_label(h.state, h.frame) == "Hide sidebar"
+
+    click_id(mut w, mut h, mut sh, sidebar_toggle_id())
+    assert !h.state.sidebar_open
+    settle(mut w, h, mut sh)
+    assert anvil.shell.sidebar_toggle_label(h.state, h.frame) == "Show sidebar"
+    assert ui.Scene.rect_of(w, sidebar_rail_id()) is .None
+    let .Some(closed_pane) = ui.Scene.rect_of(w, sidebar_pane_id()) else { assert false; return }
+    assert closed_pane.w <= 0.5
+    assert_clean_layout(w)
+
+    click_id(mut w, mut h, mut sh, sidebar_toggle_id())
+    assert h.state.sidebar_open
+    settle(mut w, h, mut sh)
+    let .Some(open_pane) = ui.Scene.rect_of(w, sidebar_pane_id()) else { assert false; return }
+    assert (open_pane.w - anvil.shell.SIDEBAR_WIDTH).abs() <= 2.0
+    assert ui.Scene.rect_of(w, sidebar_rail_id()) is .Some(_)
+}
+
+test "narrow window suppresses the rail non-destructively" {
+    let h = harness_sized(anvil.shell.scene_sidebar(), 480.0, 720.0, false)
+    let w = open_scene(480.0, 720.0)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    assert h.state.sidebar_open
+    assert !anvil.shell.sidebar_effective_open(h.state, h.frame)
+    assert anvil.shell.sidebar_toggle_label(h.state, h.frame) == "Show sidebar"
+    let .Some(pane) = ui.Scene.rect_of(w, sidebar_pane_id()) else { assert false; return }
+    assert pane.w <= 0.5
+    assert ui.Scene.rect_of(w, sidebar_rail_id()) is .None
+    assert_clean_layout(w)
+}
+
+test "delayed snapshot A after selecting B keeps B highlighted and visible" {
+    let thread_a = sb_thread("thread-a", "Alpha conversation", .None, .Some("turn-a"), "2026-12-16T10:00:00Z")
+    let thread_b = sb_thread("thread-b", "Beta conversation", .None, .Some("turn-b"), "2026-12-16T11:00:00Z")
+    let s = anvil.shell.scene_sidebar()
+    s.projects = .Some([])
+    s.threads = .Some([thread_a.clone(), thread_b.clone()])
+    s.selected_thread_id = .None
+    s.selected_snapshot = .None
+    s.snapshot_status = .Idle
+    s.running_thread_ids = []
+    s.awaiting_approval_thread_ids = []
+    s.suppressed = false
+    s.started = true
+    s.connection_status = .Connected
+    let h = harness(s)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    h.effects.clear()
+
+    click_id(mut w, mut h, mut sh, thread_row_id("today", "thread-a"))
+    assert h.state.selected_thread_id is .Some(id) && id == "thread-a"
+    assert h.state.snapshot_status == .Loading
+    assert h.state.selected_snapshot is .None
+    let fx_a = h.effects.clone()
+    let .Some(cmd_a) = find_command(fx_a, "snapshot") else { assert false; return }
+    assert cmd_a.key.entity == "thread-a"
+    assert cmd_a.key.scope.thread_id is .Some(tid) && tid == "thread-a"
+
+    h.effects.clear()
+    click_id(mut w, mut h, mut sh, thread_row_id("today", "thread-b"))
+    assert h.state.selected_thread_id is .Some(id) && id == "thread-b"
+    assert h.state.snapshot_status == .Loading
+    let fx_b = h.effects.clone()
+    assert cancel_count(fx_b) == 1u64
+    let .Some(cmd_b) = find_command(fx_b, "snapshot") else { assert false; return }
+    assert cmd_b.key.entity == "thread-b"
+
+    // Delayed A arrives first: rejected without touching B's visible state.
+    let frame = h.frame.clone()
+    let _ = anvil.shell.receive(mut h.state, reply_msg(cmd_a, .Snapshot(sb_snapshot(thread_a.clone(), "Alpha question text", "Alpha answer text"))), frame)
+    assert h.state.selected_thread_id is .Some(id) && id == "thread-b"
+    assert h.state.selected_snapshot is .None
+    assert h.state.snapshot_status == .Loading
+    assert !anvil.shell.thread_row_label(h.state, thread_a.clone()).contains("Selected")
+    assert anvil.shell.thread_row_label(h.state, thread_b.clone()).contains("Selected")
+
+    // B arrives: both selected row and visible snapshot belong to B.
+    let _ = anvil.shell.receive(mut h.state, reply_msg(cmd_b, .Snapshot(sb_snapshot(thread_b.clone(), "Beta question text", "Beta answer text"))), frame)
+    assert h.state.snapshot_status == .Ready
+    let .Some(vis) = h.state.selected_snapshot.clone() else { assert false; return }
+    assert vis.thread.id == "thread-b"
+    assert !anvil.shell.thread_row_label(h.state, thread_a).contains("Selected")
+    assert anvil.shell.thread_row_label(h.state, thread_b).contains("Selected")
+    w.invalidate()
+    settle(mut w, h, mut sh)
+    assert ui.Scene.rect_of(w, timeline_content_id(anvil.shell.timeline_scope(h.state)).child("snapshot-title")) is .Some(_)
+    assert_clean_layout(w)
+}
+
+test "selecting threads and new chats preserves project filter and draft identity" {
+    let s = anvil.shell.scene_sidebar()
+    s.selected_thread_id = .None
+    s.selected_snapshot = .None
+    s.snapshot_status = .Idle
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let server = anvil.contracts.default_server_url()
+
+    anvil.shell.apply_project_filter(mut s, .Some("project-1"))
+    assert anvil.shell.draft_key(s) == anvil.shell.draft_key_for(server, .None, .Some("project-1"))
+    assert anvil.shell.draft_key(s).contains(server)
+    assert anvil.shell.draft_key(s).contains("project-1")
+
+    let fx = anvil.shell.update(mut s, .Activate { owner: .Shell, control: "new-chat", value: "" }, frame)
+    assert fx.len() == 0u64
+    assert s.selected_thread_id is .None
+    assert s.selected_project_id is .Some(id) && id == "project-1"
+    assert anvil.shell.draft_key(s) == anvil.shell.draft_key_for(server, .None, .Some("project-1"))
+
+    let _ = anvil.shell.update(mut s, .SelectThread("thread-a"), frame)
+    assert s.selected_thread_id is .Some(id) && id == "thread-a"
+    assert s.selected_project_id is .Some(id) && id == "project-1"
+    assert anvil.shell.draft_key(s) == anvil.shell.draft_key_for(server, .Some("thread-a"), .Some("project-1"))
+    let _ = anvil.shell.update(mut s, .SelectThread("thread-b"), frame)
+    assert anvil.shell.draft_key(s) == anvil.shell.draft_key_for(server, .Some("thread-b"), .Some("project-1"))
+    assert anvil.shell.draft_key(s) != anvil.shell.draft_key_for(server, .Some("thread-a"), .Some("project-1"))
+
+    let _ = anvil.shell.update(mut s, .Activate { owner: .Shell, control: "new-chat", value: "" }, frame)
+    assert s.selected_thread_id is .None
+    assert s.selected_project_id is .Some(id) && id == "project-1"
+    assert anvil.shell.draft_key(s) == anvil.shell.draft_key_for(server, .None, .Some("project-1"))
+
+    anvil.shell.apply_project_filter(mut s, .Some("project-2"))
+    assert anvil.shell.draft_key(s) == anvil.shell.draft_key_for(server, .None, .Some("project-2"))
+    assert anvil.shell.draft_key(s) != anvil.shell.draft_key_for(server, .None, .Some("project-1"))
+}
+
+test "sidebar scene is zero-network, renders every group and state label deterministically" {
+    for dark in [false, true] {
+        let h = harness_sized(anvil.shell.scene_sidebar(), DEFAULT_W, DEFAULT_H, dark)
+        let frame = h.frame.clone()
+        let fx = anvil.shell.update(mut h.state, .Navigate(.Shell), frame)
+        assert fx.len() == 0u64
+        assert h.state.connection_status == .Disconnected
+        assert h.state.local_date == anvil.shell.LocalDate.new(2026, 12, 16, 0)
+        let w = open_scene(DEFAULT_W, DEFAULT_H)
+        let sh = ui.FakeShell {}
+        settle(mut w, h, mut sh)
+        for key in ["drafts", "today", "yesterday", "week", "month", "older"] {
+            assert ui.Scene.rect_of(w, sidebar_group_id(key)) is .Some(_)
+        }
+        assert ui.Scene.rect_of(w, thread_row_id("drafts", "thread-draft")) is .Some(_)
+        assert ui.Scene.rect_of(w, thread_row_id("today", "thread-today")) is .Some(_)
+        assert ui.Scene.rect_of(w, status_region_id()) is .Some(_)
+        assert ui.Scene.rect_of(w, timeline_main_id()) is .Some(_)
+        assert_clean_layout(w)
+        let threads: Vec<anvil.contracts.ThreadSummary> = match h.state.threads.clone() {
+            .Some(list) => list
+            .None => []
+        }
+        let today = threads[1u64].clone()
+        let week = threads[3u64].clone()
+        let yesterday = threads[2u64].clone()
+        let draft = threads[0u64].clone()
+        let today_label = anvil.shell.thread_row_label(h.state, today)
+        assert today_label.contains("Selected")
+        assert today_label.contains("Project")
+        assert anvil.shell.thread_row_label(h.state, week).contains("Running")
+        assert !anvil.shell.thread_row_label(h.state, week).contains("Empty")
+        assert anvil.shell.thread_row_label(h.state, yesterday).contains("Awaiting approval")
+        assert anvil.shell.thread_row_label(h.state, draft).contains("Empty")
+        // Determinism across repeated draws.
+        let before = w.node_count()
+        settle(mut w, h, mut sh)
+        assert w.node_count() == before
+    }
+}
+
+test "running and approval setters update independent thread indicators" {
+    let s = anvil.shell.scene_sidebar()
+    anvil.shell.set_thread_running(mut s, "thread-month", true)
+    anvil.shell.set_thread_running(mut s, "thread-week", false)
+    anvil.shell.set_thread_awaiting_approval(mut s, "thread-older", true)
+    anvil.shell.set_thread_awaiting_approval(mut s, "thread-yesterday", false)
+    let threads: Vec<anvil.contracts.ThreadSummary> = match s.threads.clone() {
+        .Some(list) => list
+        .None => []
+    }
+    assert anvil.shell.thread_row_label(s, threads[4u64].clone()).contains("Running")
+    assert !anvil.shell.thread_row_label(s, threads[3u64].clone()).contains("Running")
+    assert anvil.shell.thread_row_label(s, threads[5u64].clone()).contains("Awaiting approval")
+    assert !anvil.shell.thread_row_label(s, threads[2u64].clone()).contains("Awaiting approval")
+    // Both indicators can be shown independently.
+    anvil.shell.set_thread_running(mut s, "thread-older", true)
+    let label = anvil.shell.thread_row_label(s, threads[5u64].clone())
+    assert label.contains("Running") && label.contains("Awaiting approval")
+}

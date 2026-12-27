@@ -1,0 +1,128 @@
+namespace anvil.tests.shell
+
+test "theme adapter matches the documented Anvil tokens for both appearances" {
+    let light = anvil.shell.tokens(false)
+    assert light.bg == ui.Color.from_rgb(0xffffffu32, 1.0)
+    assert light.fg == ui.Color.from_rgb(0x171717u32, 1.0)
+    assert light.card == ui.Color.from_rgb(0xfafafau32, 1.0)
+    assert light.sidebar == ui.Color.from_rgb(0xfafafau32, 1.0)
+    assert light.muted == ui.Color.from_rgb(0xf0f0f0u32, 1.0)
+    assert light.border == ui.Color.from_rgb(0xe5e5e5u32, 1.0)
+    assert light.secondary_fg == ui.Color.from_rgb(0x525252u32, 1.0)
+    assert light.brand == ui.Color.from_rgb(0x245cb4u32, 1.0)
+    assert light.brand_fill == ui.Color.from_rgb(0x2c67c5u32, 1.0)
+    assert light.warning == ui.Color.from_rgb(0x876016u32, 1.0)
+    assert light.destructive == ui.Color.from_rgb(0xb91c1cu32, 1.0)
+
+    let dark = anvil.shell.tokens(true)
+    assert dark.bg == ui.Color.from_rgb(0x000000u32, 1.0)
+    assert dark.fg == ui.Color.from_rgb(0xedededu32, 1.0)
+    assert dark.card == ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+    assert dark.sidebar == ui.Color.from_rgb(0x0a0a0au32, 1.0)
+    assert dark.muted == ui.Color.from_rgb(0x191919u32, 1.0)
+    assert dark.border == ui.Color.from_rgb(0x262626u32, 1.0)
+    assert dark.secondary_fg == ui.Color.from_rgb(0xb3b3b3u32, 1.0)
+    assert dark.brand == ui.Color.from_rgb(0x52a1ffu32, 1.0)
+    assert dark.brand_fill == ui.Color.from_rgb(0x2c67c5u32, 1.0)
+    assert dark.warning == ui.Color.from_rgb(0xf1ca80u32, 1.0)
+    assert dark.destructive == ui.Color.from_rgb(0xf87171u32, 1.0)
+}
+
+test "panel slots are present for later lanes in timeline and picker scenes" {
+    let h = harness(anvil.shell.scene_timeline())
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let scope = anvil.shell.timeline_scope(h.state)
+    assert ui.Scene.rect_of(w, sidebar_content_id().child("shell-slot-sidebar-top")) is .None
+    assert ui.Scene.rect_of(w, sidebar_rail_id().child("shell-slot-sidebar-top")) is .Some(_)
+    assert ui.Scene.rect_of(w, sidebar_rail_id().child("shell-slot-sidebar-bottom")) is .Some(_)
+    assert ui.Scene.rect_of(w, topbar_primary_id().child("shell-slot-topbar-actions")) is .Some(_)
+    assert ui.Scene.rect_of(w, composer_slot_id()) is .Some(_)
+    for id in ["turn-timeline-1", "turn-timeline-2", "turn-timeline-3", "turn-timeline-4"] {
+        let turn = turn_id_in_scope(scope.clone(), id)
+        assert ui.Scene.rect_of(w, turn.child("shell-slot-work-$id")) is .Some(_)
+        assert ui.Scene.rect_of(w, turn.child("shell-slot-answer-$id")) is .Some(_)
+        assert ui.Scene.rect_of(w, turn.child("shell-slot-answer-actions-$id")) is .Some(_)
+        assert ui.Scene.rect_of(w, turn.child("shell-slot-sources-$id")) is .Some(_)
+    }
+    assert_clean_layout(w)
+
+    let hm = harness(anvil.shell.scene_models())
+    let wm = open_scene(DEFAULT_W, DEFAULT_H)
+    let shm = ui.FakeShell {}
+    settle(mut wm, hm, mut shm)
+    assert ui.Scene.rect_of(wm, picker_list_id().child("shell-slot-model-picker-footer")) is .Some(_)
+    assert_clean_layout(wm)
+}
+
+test "responsive full and compact layouts stay bounded in both themes" {
+    let sizes: Vec<(f32, f32)> = [
+        (1024.0, 720.0),
+        (720.0, 640.0),
+        (480.0, 720.0),
+        (480.0, 400.0)
+    ]
+    for size in sizes {
+        let (width, height) = size
+        let count_light: u64 = 0u64
+        let count_dark: u64 = 0u64
+        for dark in [false, true] {
+            let h = harness_sized(anvil.shell.scene_timeline(), width, height, dark)
+            let w = open_scene(width, height)
+            let sh = ui.FakeShell {}
+            settle(mut w, h, mut sh)
+            assert_clean_layout(w)
+            assert ui.Scene.rect_of(w, timeline_main_id()) is .Some(_)
+            assert ui.Scene.rect_of(w, composer_slot_id()) is .Some(_)
+            assert ui.Scene.rect_of(w, model_trigger_id()) is .Some(_)
+            assert ui.Scene.rect_of(w, theme_toggle_id()) is .Some(_)
+            let .Some(main) = ui.Scene.rect_of(w, timeline_main_id()) else { assert false; return }
+            assert main.x >= -0.5 && main.x + main.w <= width + 0.5
+            assert main.y >= -0.5 && main.y + main.h <= height + 0.5
+            let .Some(composer) = ui.Scene.rect_of(w, composer_slot_id()) else { assert false; return }
+            assert composer.x >= -0.5 && composer.x + composer.w <= width + 0.5
+            assert composer.y >= -0.5 && composer.y + composer.h <= height + 0.5
+            if dark { count_dark = w.node_count() } else { count_light = w.node_count() }
+        }
+        assert count_light == count_dark
+
+        // Sidebar scene at the same sizes.
+        for dark in [false, true] {
+            let h = harness_sized(anvil.shell.scene_sidebar(), width, height, dark)
+            let w = open_scene(width, height)
+            let sh = ui.FakeShell {}
+            settle(mut w, h, mut sh)
+            assert_clean_layout(w)
+            let .Some(pane) = ui.Scene.rect_of(w, sidebar_pane_id()) else { assert false; return }
+            assert pane.x >= -0.5 && pane.x + pane.w <= width + 0.5
+            assert pane.y >= -0.5 && pane.y + pane.h <= height + 0.5
+            if width < 624.0 {
+                assert pane.w <= 0.5
+            } else {
+                assert (pane.w - anvil.shell.SIDEBAR_WIDTH).abs() <= 2.0
+            }
+            assert ui.Scene.rect_of(w, timeline_main_id()) is .Some(_)
+            assert ui.Scene.rect_of(w, composer_slot_id()) is .Some(_)
+        }
+    }
+}
+
+test "compact models scene keeps the picker and timeline inside the viewport" {
+    let compact_sizes: Vec<(f32, f32)> = [(480.0, 720.0), (480.0, 400.0)]
+    for size in compact_sizes {
+        let (width, height) = size
+        let h = harness_sized(anvil.shell.scene_models(), width, height, false)
+        let w = open_scene(width, height)
+        let sh = ui.FakeShell {}
+        settle(mut w, h, mut sh)
+        assert_clean_layout(w)
+        let .Some(picker) = ui.Scene.rect_of(w, model_picker_id()) else { assert false; return }
+        assert picker.x >= -0.5 && picker.x + picker.w <= width + 0.5
+        assert picker.y >= -0.5 && picker.y + picker.h <= height + 0.5
+        let .Some(slot) = ui.Scene.rect_of(w, composer_slot_id()) else { assert false; return }
+        assert slot.y + slot.h <= height + 0.5
+        assert ui.Scene.rect_of(w, model_trigger_id()) is .Some(_)
+        assert ui.Scene.rect_of(w, auto_option_id()) is .Some(_)
+    }
+}

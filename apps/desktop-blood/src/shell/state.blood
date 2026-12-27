@@ -1,0 +1,1548 @@
+namespace anvil.shell
+
+// Shell lane (02.02-02.05) local state, reducers and pure projections.
+// Frozen dispatch contract: initial/update/receive/view per docs/blood/API.md rev 2.
+// All network and persistence work crosses the boundary as typed Effect values;
+// nothing in this file performs I/O or reads a wall clock.
+
+pub const SIDEBAR_WIDTH: f32 = 264.0
+pub const SIDEBAR_MAIN_MIN_WIDTH: f32 = 360.0
+pub const CONTENT_MAX_WIDTH: f32 = 736.0
+pub const AUTO_MODEL_ID: str = "auto"
+
+pub const WORKSPACE_SHELL_KEY: str = "workspace-shell"
+pub const SIDEBAR_PANE_KEY: str = "sidebar-pane"
+pub const SIDEBAR_RAIL_KEY: str = "sidebar-rail"
+pub const SIDEBAR_TOGGLE_KEY: str = "sidebar-toggle"
+pub const NEW_CHAT_KEY: str = "new-chat"
+pub const PROJECT_FILTER_ALL_KEY: str = "project-filter-all"
+pub const TOPBAR_KEY: str = "topbar"
+pub const STATUS_REGION_KEY: str = "status-region"
+pub const RETRY_KEY: str = "retry-connection"
+pub const THEME_TOGGLE_KEY: str = "theme-toggle"
+pub const MODEL_PICKER_TRIGGER_KEY: str = "model-picker-trigger"
+pub const MODEL_SEARCH_KEY: str = "model-search"
+pub const MODEL_PICKER_KEY: str = "model-picker"
+pub const MODEL_FALLBACK_NOTICE_KEY: str = "model-fallback-notice"
+pub const TIMELINE_MAIN_KEY: str = "timeline-main"
+pub const TIMELINE_JUMP_KEY: str = "timeline-jump-latest"
+pub const COMPOSER_REGION_KEY: str = "timeline-composer"
+pub const COMPOSER_INPUT_KEY: str = "timeline-composer-input"
+pub const COMPOSER_SET_DRAFT_CONTROL: str = "set-draft"
+
+// Cross-feature control values:
+// - shell owner, control "project-filter", value "" (All) or project id.
+// - shell owner, control "retry-connection", value "".
+// - shell owner, control "sidebar-toggle", value "".
+// - shell owner, control "new-chat", value "".
+// - shell owner, control "model-picker-toggle" / "model-picker-dismiss", value "".
+// - shell owner, control "model-search", value next filter text.
+// - shell owner, control "model-select", value exact wire model id or "auto".
+// - shell owner, control "theme-toggle", value "".
+// - shell owner, control "starter-prompt", value prompt text.
+// - shell owner, control "jump-latest", value "".
+// - shell owner, control "scroll-offset", value decimal offset for the active scope.
+// - shell owner, control "scroll-at-bottom", value "true" or "false" for the active scope.
+// - shell owner, control "scope-entered", value scope key.
+// - shell owner, control "thread-running" / "thread-idle" / "thread-awaiting" /
+//   "thread-approval-resolved", value thread id.
+// - shell owner, control "local-date", value "year-month-day|offset_minutes".
+//
+// Cross-lane intent emitted by shell:
+// - Composer owner, control "set-draft", value prompt text, followed by Focus("timeline-composer-input").
+
+pub const STARTER_TITLES: [str; 4] = [
+    "Research with sources",
+    "Explain a hard idea",
+    "Compare two options",
+    "Sharpen my writing"
+]
+pub const STARTER_DESCRIPTIONS: [str; 4] = [
+    "Find out what changed in Bun",
+    "See how event sourcing works",
+    "Weigh SQLite and Postgres",
+    "Turn rough notes into an update"
+]
+pub const STARTER_PROMPTS: [str; 4] = [
+    "What changed in the Bun test runner recently? Summarize the most useful changes and cite the official docs.",
+    "Explain how an event-sourced turn engine works, using a small concrete example and plain language.",
+    "Compare SQLite and Postgres for a local-first desktop app. Give a short table and a clear recommendation.",
+    "Rewrite these rough notes as a concise project update with a clear next step: we shipped the new composer, fixed the draft bug, and still need to test mobile."
+]
+
+@derive(Copy, Eq)
+pub enum ConnectionStatus { Disconnected, Connecting, Connected, Offline, Error }
+
+@derive(Copy, Eq)
+pub enum LoadStatus { Idle, Loading, Ready, Failed }
+
+@derive(Copy, Eq)
+pub enum PendingKind { Health, Catalog, Projects, Threads, Snapshot }
+
+@derive(Copy, Eq)
+pub enum GroupKey { Drafts, Today, Yesterday, Week, Month, Older }
+
+pub fn GroupKey.as_str(k: GroupKey) -> str {
+    match k {
+        .Drafts => "drafts"
+        .Today => "today"
+        .Yesterday => "yesterday"
+        .Week => "week"
+        .Month => "month"
+        .Older => "older"
+    }
+}
+
+pub fn GroupKey.label(k: GroupKey) -> str {
+    match k {
+        .Drafts => "Drafts"
+        .Today => "Today"
+        .Yesterday => "Yesterday"
+        .Week => "Previous 7 days"
+        .Month => "Previous 30 days"
+        .Older => "Older"
+    }
+}
+
+/// Injected local calendar day and fixed UTC offset used for pure grouping.
+@derive(Copy, Eq)
+pub struct LocalDate {
+    pub year: i32 = 2026
+    pub month: u8 = 1
+    pub day: u8 = 1
+    pub offset_minutes: i32 = 0
+}
+
+pub fn LocalDate.new(year: i32, month: u8, day: u8, offset_minutes: i32) -> LocalDate {
+    LocalDate { year, month, day, offset_minutes }
+}
+
+pub fn LocalDate.today_day_index(d: LocalDate) -> i64 {
+    days_from_civil(d.year, d.month, d.day)
+}
+
+pub fn LocalDate.local_day_index(d: LocalDate, epoch_ms: i64) -> i64 {
+    let offset_ms: i64 = d.offset_minutes.to_i64() * 60_000i64
+    floor_div(epoch_ms + offset_ms, 86_400_000i64)
+}
+
+pub fn LocalDate.from_unix_millis(epoch_ms: i64, offset_minutes: i32) -> LocalDate {
+    let offset_ms: i64 = offset_minutes.to_i64() * 60_000i64
+    let local_day = floor_div(epoch_ms + offset_ms, 86_400_000i64)
+    let (year, month, day) = civil_from_days(local_day)
+    LocalDate { year, month, day, offset_minutes }
+}
+
+pub struct PendingRequest {
+    pub key: anvil.contracts.RequestKey
+    pub kind: PendingKind
+    pub selection_seq: u64 = 0
+    pub thread_id: Option<str> = .None
+    pub snapshot_token: u64 = 0
+    pub order: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct ScrollState {
+    pub at_bottom: bool = true
+    pub follow_bottom: bool = true
+    pub offset_y: f32 = 0.0
+    pub restore_pending: bool = false
+}
+
+pub struct State {
+    // connection identity and startup lifecycle
+    pub started: bool = false
+    pub suppressed: bool = false
+    pub server: str = ""
+    pub generation: u64 = 0
+    pub next_request_id: u64 = 0
+    pub next_order: u64 = 0
+    pub connection_status: ConnectionStatus = .Disconnected
+    pub connection_error: str = ""
+    // independent startup resources (cached values survive failures)
+    pub health_status: LoadStatus = .Idle
+    pub health_error: str = ""
+    pub health: Option<anvil.contracts.Health> = .None
+    pub catalog_status: LoadStatus = .Idle
+    pub catalog_error: str = ""
+    pub catalog: Option<anvil.contracts.ModelCatalog> = .None
+    pub projects_status: LoadStatus = .Idle
+    pub projects_error: str = ""
+    pub projects: Option<Vec<anvil.contracts.Project>> = .None
+    pub threads_status: LoadStatus = .Idle
+    pub threads_error: str = ""
+    pub threads: Option<Vec<anvil.contracts.ThreadSummary>> = .None
+    pub snapshot_status: LoadStatus = .Idle
+    pub snapshot_error: str = ""
+    pub selected_snapshot: Option<anvil.contracts.ThreadSnapshot> = .None
+    pub pending: Map<u64, PendingRequest> = Map.new<u64, PendingRequest>()
+    pub snapshot_watermarks: Map<str, u64> = Map.new<str, u64>()
+    // selection and sidebar
+    pub selected_project_id: Option<str> = .None
+    pub selected_thread_id: Option<str> = .None
+    pub thread_selection_seq: u64 = 0
+    pub navigation_seq: u64 = 0
+    pub sidebar_open: bool = true
+    pub local_date: LocalDate = LocalDate {}
+    pub running_thread_ids: Vec<str> = []
+    pub awaiting_approval_thread_ids: Vec<str> = []
+    // model picker and appearance
+    pub catalog_request_seq: u64 = 0
+    pub selection_seq: u64 = 0
+    pub selected_model: Option<anvil.contracts.ModelSelection> = .None
+    pub model_picker_open: bool = false
+    pub model_filter: str = ""
+    pub model_fallback_notice: Option<str> = .None
+    pub theme_override: Option<bool> = .None
+    // per-scope scroll and panel slots state
+    pub scroll_states: Map<str, ScrollState> = Map.new<str, ScrollState>()
+}
+
+pub fn initial() -> State {
+    State {}
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers: dates and RFC 3339 parsing
+// ---------------------------------------------------------------------------
+
+priv fn floor_div(value: i64, divisor: i64) -> i64 {
+    let q = value / divisor
+    if value % divisor < 0i64 { q - 1i64 } else { q }
+}
+
+priv fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y: i64 = if month <= 2 { year.to_i64() - 1i64 } else { year.to_i64() }
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let m: i64 = month.to_i64()
+    let mp: i64 = if month > 2 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+priv fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let z: i64 = days + 719_468i64
+    let era: i64 = (if z >= 0i64 { z } else { z - 146_096i64 }) / 146_097i64
+    let doe: i64 = z - era * 146_097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let day: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month: i64 = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let year: i64 = y + if month <= 2i64 { 1i64 } else { 0i64 }
+    (year.to_i32(), month.to_u8(), day.to_u8())
+}
+
+priv fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8
+        2u8 => {
+            let leap = (year % 4i32 == 0i32 && year % 100i32 != 0i32) || year % 400i32 == 0i32
+            if leap { 29u8 } else { 28u8 }
+        }
+        _ => 0u8
+    }
+}
+
+priv fn parse_digits(bytes: [u8], start: u64, len: u64) -> Option<i64> {
+    if start + len > bytes.len() { return .None }
+    let value: i64 = 0
+    for i in 0..len {
+        let b = bytes[start + i]
+        if !(b >= '0' && b <= '9') { return .None }
+        value = value * 10i64 + (b - '0').to_i64()
+    }
+    .Some(value)
+}
+
+priv fn expect_byte(bytes: [u8], at: u64, expected: u8) -> bool {
+    at < bytes.len() && bytes[at] == expected
+}
+
+/// Parses an RFC 3339 / ISO-8601 timestamp with Z or numeric UTC offset to epoch milliseconds.
+/// Invalid dates, missing offsets, out-of-range fields and trailing text return None.
+pub fn parse_rfc3339_millis(value: str) -> Option<i64> {
+    let input = value.trim()
+    let bytes = std.bytes.of_str(input)
+    let slice = bytes.view_of()
+    if slice.len() < 20u64 { return .None }
+    let .Some(year) = parse_digits(slice, 0u64, 4u64) else { return .None }
+    if !expect_byte(slice, 4u64, '-') { return .None }
+    let .Some(month_i) = parse_digits(slice, 5u64, 2u64) else { return .None }
+    if !expect_byte(slice, 7u64, '-') { return .None }
+    let .Some(day_i) = parse_digits(slice, 8u64, 2u64) else { return .None }
+    if !(expect_byte(slice, 10u64, 'T') || expect_byte(slice, 10u64, 't') || expect_byte(slice, 10u64, ' ')) { return .None }
+    let .Some(hour) = parse_digits(slice, 11u64, 2u64) else { return .None }
+    if !expect_byte(slice, 13u64, ':') { return .None }
+    let .Some(minute) = parse_digits(slice, 14u64, 2u64) else { return .None }
+    if !expect_byte(slice, 16u64, ':') { return .None }
+    let .Some(second) = parse_digits(slice, 17u64, 2u64) else { return .None }
+    if month_i < 1i64 || month_i > 12i64 { return .None }
+    let month = month_i.to_u8()
+    if day_i == 0i64 || day_i > days_in_month(year.to_i32(), month).to_i64() { return .None }
+    if hour > 23i64 || minute > 59i64 || second > 59i64 { return .None }
+
+    let pos: u64 = 19u64
+    let millis: i64 = 0i64
+    let p: u64 = 19u64
+    if pos < slice.len() && slice[pos] == '.' {
+        p = pos + 1u64
+        let start = p
+        while p < slice.len() && slice[p] >= '0' && slice[p] <= '9' { p = p + 1u64 }
+        if p == start { return .None }
+        let weight: i64 = 100i64
+        for i in start..p {
+            if millis < 1000i64 && weight > 0i64 {
+                millis = millis + (slice[i] - '0').to_i64() * weight
+                weight = weight / 10i64
+            }
+        }
+    }
+
+    if p >= slice.len() { return .None }
+    let offset_seconds: i64 = 0i64
+    let b = slice[p]
+    if b == 'Z' || b == 'z' {
+        p = p + 1u64
+    } else if b == '+' || b == '-' {
+        let .Some(off_hour) = parse_digits(slice, p + 1u64, 2u64) else { return .None }
+        if !expect_byte(slice, p + 3u64, ':') { return .None }
+        let .Some(off_minute) = parse_digits(slice, p + 4u64, 2u64) else { return .None }
+        if off_hour > 23i64 || off_minute > 59i64 { return .None }
+        let mag: i64 = off_hour * 3600i64 + off_minute * 60i64
+        if b == '-' { offset_seconds = -mag } else { offset_seconds = mag }
+        p = p + 6u64
+    } else {
+        return .None
+    }
+    if p != slice.len() { return .None }
+
+    let days = days_from_civil(year.to_i32(), month, day_i.to_u8())
+    let seconds = days * 86_400i64 + hour * 3600i64 + minute * 60i64 + second - offset_seconds
+    .Some(seconds * 1000i64 + millis)
+}
+
+/// Thread recency timestamp: valid updated_at, else valid created_at, else epoch zero.
+pub fn thread_timestamp_ms(thread: anvil.contracts.ThreadSummary) -> i64 {
+    if parse_rfc3339_millis(thread.updated_at) is .Some(ms) { return ms }
+    if parse_rfc3339_millis(thread.created_at) is .Some(ms) { return ms }
+    0i64
+}
+
+pub fn is_empty_thread(thread: anvil.contracts.ThreadSummary) -> bool {
+    thread.active_leaf_turn_id is .None
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar grouping, filtering and identity helpers
+// ---------------------------------------------------------------------------
+
+pub struct ThreadGroup {
+    pub key: GroupKey
+    pub label: str
+    pub threads: Vec<anvil.contracts.ThreadSummary>
+}
+
+priv fn thread_group_key(thread: anvil.contracts.ThreadSummary, now: LocalDate) -> GroupKey {
+    if is_empty_thread(thread) { return .Drafts }
+    let today = now.today_day_index()
+    let local_day = now.local_day_index(thread_timestamp_ms(thread))
+    let days = today - local_day
+    if days <= 0i64 { .Today }
+    else if days == 1i64 { .Yesterday }
+    else if days < 7i64 { .Week }
+    else if days < 30i64 { .Month }
+    else { .Older }
+}
+
+/// Groups threads newest-first inside each recency group, Drafts first, omitting empty groups.
+pub fn group_threads_by_recency(threads: [anvil.contracts.ThreadSummary], now: LocalDate) -> Vec<ThreadGroup> {
+    let ordered: Vec<anvil.contracts.ThreadSummary> = []
+    for t in threads { ordered.push(t.clone()) }
+    if ordered.len() > 1u64 {
+        let _ = ordered.sort_by { a, b =>
+            thread_timestamp_ms(b).cmp(thread_timestamp_ms(a))
+        }
+    }
+    let keys: [GroupKey; 6] = [.Drafts, .Today, .Yesterday, .Week, .Month, .Older]
+    let groups: Vec<ThreadGroup> = []
+    let used: Vec<bool> = []
+    for k in keys {
+        groups.push(ThreadGroup { key: k, label: k.label(), threads: [] })
+        used.push(false)
+    }
+    for thread in ordered {
+        let key = thread_group_key(thread, now)
+        for i in 0..groups.len() {
+            if groups[i].key == key {
+                groups[i].threads.push(thread.clone())
+                used[i] = true
+                break
+            }
+        }
+    }
+    let out: Vec<ThreadGroup> = []
+    for i in 0..groups.len() {
+        if used[i] && groups[i].threads.len() > 0u64 {
+            out.push(ThreadGroup {
+                key: groups[i].key,
+                label: groups[i].label.clone(),
+                threads: groups[i].threads.clone()
+            })
+        }
+    }
+    out
+}
+
+pub fn group_label_for(thread: anvil.contracts.ThreadSummary, now: LocalDate) -> str {
+    thread_group_key(thread, now).label()
+}
+
+/// Filters threads by project: None shows all, Some(id) matches thread.project_id.
+pub fn filter_threads_by_project(threads: [anvil.contracts.ThreadSummary], selected_project_id: Option<str>) -> Vec<anvil.contracts.ThreadSummary> {
+    let out: Vec<anvil.contracts.ThreadSummary> = []
+    let selected = selected_project_id.clone()
+    match selected {
+        .None => {
+            for t in threads { out.push(t.clone()) }
+        }
+        .Some(project_id) => {
+            for t in threads {
+                if t.project_id is .Some(tp) && tp == project_id {
+                    out.push(t.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Server-scoped draft identity: thread key for existing chats, project key for local new chats.
+pub fn draft_key_for(server_origin: str, thread_id: Option<str>, project_id: Option<str>) -> str {
+    match thread_id {
+        .Some(id) => "${server_origin}|thread:${id}"
+        .None => {
+            match project_id {
+                .Some(project) => "${server_origin}|new:${project}"
+                .None => "${server_origin}|new:all"
+            }
+        }
+    }
+}
+
+pub fn thread_row_key(thread_id: str) -> str { "thread-row-$thread_id" }
+
+pub fn sanitize_key(value: str) -> str {
+    let out = ""
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if ok {
+            out.push(value[i..i + 1u64].clone())
+        } else if !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    if out.ends_with("-") { return out[0..out.len() - 1u64].clone() }
+    out
+}
+
+pub fn scroll_key_for_scope(scope: str) -> str {
+    let safe = sanitize_key(scope)
+    if safe.is_empty() { "timeline-scroll-default" } else { "timeline-scroll-$safe" }
+}
+
+// ---------------------------------------------------------------------------
+// Model catalog formatting and selection helpers
+// ---------------------------------------------------------------------------
+
+pub struct ModelLabel {
+    pub title: str
+    pub provider: str
+}
+
+priv fn lower_ascii(value: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            bytes.push_byte(b + 32u8)
+        } else {
+            bytes.push_byte(b)
+        }
+    }
+    std.bytes.to_str(bytes) catch { _ => value.clone() }
+}
+
+priv fn upper_ascii_byte(b: u8) -> str {
+    match b {
+        97u8 => "A", 98u8 => "B", 99u8 => "C", 100u8 => "D", 101u8 => "E", 102u8 => "F",
+        103u8 => "G", 104u8 => "H", 105u8 => "I", 106u8 => "J", 107u8 => "K", 108u8 => "L",
+        109u8 => "M", 110u8 => "N", 111u8 => "O", 112u8 => "P", 113u8 => "Q", 114u8 => "R",
+        115u8 => "S", 116u8 => "T", 117u8 => "U", 118u8 => "V", 119u8 => "W", 120u8 => "X",
+        121u8 => "Y", 122u8 => "Z",
+        _ => ""
+    }
+}
+
+pub fn format_model_label(id: str) -> ModelLabel {
+    if id == AUTO_MODEL_ID {
+        return ModelLabel { title: "Auto", provider: "hybrid" }
+    }
+    let slash: Option<u64> = try { .Some(id.find("/")?) } catch { std.NotFound { .. } => .None }
+    let provider: str = "local"
+    let raw: str = id.clone()
+    if slash is .Some(ix) && ix > 0u64 {
+        provider = id[0..ix].clone()
+        raw = id[ix + 1u64..].clone()
+    }
+    let out = ""
+    let parts = raw.split("-")
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push(" ") }
+        let part = parts[i].clone()
+        if part == "glm" { out.push("GLM") }
+        else if part == "gpt" { out.push("GPT") }
+        else if part == "hy4" { out.push("HY4") }
+        else if part.is_empty() { }
+        else {
+            let first = part.byte(0)
+            let starts_digit = first >= '0' && first <= '9'
+            let starts_version = first == 'v' && part.len() > 1u64 && part.byte(1) >= '0' && part.byte(1) <= '9'
+            if starts_digit || starts_version {
+                out.push(part)
+            } else if first >= 'a' && first <= 'z' {
+                out.push(upper_ascii_byte(first))
+                if part.len() > 1u64 { let tail = part[1..part.len()].clone(); out.push(tail) }
+            } else {
+                out.push(part)
+            }
+        }
+    }
+    ModelLabel { title: out, provider }
+}
+
+pub fn provider_label(provider: str) -> str {
+    if provider == "github-copilot" { "GitHub Copilot" }
+    else if provider == "opencode-go" { "OpenCode Go" }
+    else { provider.clone() }
+}
+
+pub fn format_context(window: u64) -> str {
+    if window >= 1000u64 {
+        let thousands = (window + 500u64) / 1000u64
+        "${thousands}k context"
+    } else {
+        "$window context"
+    }
+}
+
+pub fn model_option_key(id: str) -> str {
+    let safe = ""
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if ok {
+            safe.push(id[i..i + 1u64].clone())
+        } else {
+            safe.push("-")
+        }
+    }
+    "model-option-$safe"
+}
+
+pub fn model_matches_query(profile: anvil.contracts.ModelProfile, query: str) -> bool {
+    let needle = lower_ascii(query.trim())
+    if needle.is_empty() { return true }
+    let formatted = format_model_label(profile.id)
+    let label = provider_label(profile.provider)
+    let hay_id = lower_ascii(profile.id)
+    let hay_title = lower_ascii(formatted.title)
+    let hay_label = lower_ascii(label)
+    let hay_provider = lower_ascii(profile.provider)
+    hay_id.contains(needle) || hay_title.contains(needle) || hay_label.contains(needle) || hay_provider.contains(needle)
+}
+
+pub fn model_selection_from_wire(id: str) -> anvil.contracts.ModelSelection {
+    if id == AUTO_MODEL_ID { .Auto } else { .Provider(id.clone()) }
+}
+
+pub fn selection_request_id(selection: Option<anvil.contracts.ModelSelection>) -> str {
+    match selection {
+        .Some(.Auto) => AUTO_MODEL_ID
+        .Some(.Provider(id)) => id.clone()
+        .None => AUTO_MODEL_ID
+    }
+}
+
+pub fn selected_model_request_id(s: State) -> str {
+    selection_request_id(s.selected_model.clone())
+}
+
+pub fn filtered_model_indices(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.catalog is .Some(catalog) {
+        let query = s.model_filter.clone()
+        for i in 0..catalog.models.len() {
+            if model_matches_query(catalog.models[i], query) {
+                out.push(i)
+            }
+        }
+    }
+    out
+}
+
+pub fn filtered_model_ids(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.catalog is .Some(catalog) {
+        for ix in filtered_model_indices(s) {
+            out.push(catalog.models[ix].id.clone())
+        }
+    }
+    out
+}
+
+/// Ordered focusable option keys currently shown in the open picker (Auto first).
+pub fn picker_option_keys(s: State) -> Vec<str> {
+    let keys: Vec<str> = [model_option_key(AUTO_MODEL_ID)]
+    for id in filtered_model_ids(s) {
+        keys.push(model_option_key(id))
+    }
+    keys
+}
+
+pub fn effective_dark(s: State, frame: anvil.contracts.FrameContext) -> bool {
+    match s.theme_override {
+        .Some(dark) => dark
+        .None => frame.dark
+    }
+}
+
+pub fn timeline_scope(s: State) -> str {
+    let server = if s.server.is_empty() { anvil.contracts.default_server_url() } else { s.server.clone() }
+    draft_key_for(server, s.selected_thread_id.clone(), s.selected_project_id.clone())
+}
+
+pub fn draft_key(s: State) -> str { timeline_scope(s) }
+
+// ---------------------------------------------------------------------------
+// Timeline active path and starter prompts
+// ---------------------------------------------------------------------------
+
+pub struct ActivePathPlan {
+    pub turn_indices: Vec<u64>
+    pub missing_ids: Vec<str>
+}
+
+/// Resolves active_path_turn_ids strictly in order, skipping absent turns and reporting them.
+pub fn resolve_active_path(snapshot: anvil.contracts.ThreadSnapshot) -> ActivePathPlan {
+    let indices: Vec<u64> = []
+    let missing: Vec<str> = []
+    for turn_id in snapshot.active_path_turn_ids {
+        let found = false
+        for i in 0..snapshot.turns.len() {
+            if snapshot.turns[i].id == turn_id {
+                indices.push(i)
+                found = true
+                break
+            }
+        }
+        if !found { missing.push(turn_id.clone()) }
+    }
+    ActivePathPlan { turn_indices: indices, missing_ids: missing }
+}
+
+pub fn path_notice(missing_count: u64) -> str {
+    if missing_count == 1u64 {
+        "1 active-path turn could not be loaded and was skipped."
+    } else {
+        "$missing_count active-path turns could not be loaded and were skipped."
+    }
+}
+
+pub fn starter_prompt_key(index: u64) -> str { "starter-prompt-$index" }
+pub fn starter_title(index: u64) -> str { STARTER_TITLES[index] }
+pub fn starter_description(index: u64) -> str { STARTER_DESCRIPTIONS[index] }
+pub fn starter_prompt(index: u64) -> str { STARTER_PROMPTS[index] }
+
+// ---------------------------------------------------------------------------
+// Projections for labels and status text (also used by the view)
+// ---------------------------------------------------------------------------
+
+pub fn truncate_text(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    if limit == 0u64 { return "" }
+    let end: u64 = 0u64
+    let count: u64 = 0u64
+    for i in 0..value.len() {
+        if value.byte(i) & 0xC0u8 != 0x80u8 {
+            if count + 1u64 >= limit { break }
+            count = count + 1u64
+        }
+        end = i + 1u64
+    }
+    "${value[0..end]}…"
+}
+
+pub fn connection_label(s: State) -> str {
+    match s.connection_status {
+        .Disconnected => "Connection: Not connected".clone()
+        .Connecting => "Connection: Connecting".clone()
+        .Connected => "Connection: Connected".clone()
+        .Offline => "Connection: Offline".clone()
+        .Error => "Connection: Error — ${truncate_text(s.connection_error, 72)}"
+    }
+}
+
+pub fn server_origin(s: State) -> str {
+    if s.server.is_empty() { anvil.contracts.default_server_url() } else { s.server.clone() }
+}
+
+pub fn server_label(s: State) -> str { "Server: ${server_origin(s)}" }
+
+fn load_label(status: LoadStatus, message: str) -> str {
+    match status {
+        .Idle => "Not loaded"
+        .Loading => "Loading"
+        .Ready => "Ready"
+        .Failed => "Error — ${truncate_text(message, 72)}"
+    }
+}
+
+pub fn health_label(s: State) -> str {
+    match s.health_status {
+        .Ready => {
+            match s.health {
+                .Some(h) => "Health: Ready (v${h.version}, ok=${h.ok})"
+                .None => "Health: Ready"
+            }
+        }
+        _ => "Health: ${load_label(s.health_status, s.health_error)}"
+    }
+}
+
+pub fn catalog_label(s: State) -> str {
+    match s.catalog_status {
+        .Ready => {
+            match s.catalog {
+                .Some(c) => "Catalog: Ready (default ${c.default_model_id}, ${c.models.len()} models)"
+                .None => "Catalog: Ready (none)"
+            }
+        }
+        _ => "Catalog: ${load_label(s.catalog_status, s.catalog_error)}"
+    }
+}
+
+pub fn projects_label(s: State) -> str {
+    match s.projects_status {
+        .Ready => {
+            match s.projects {
+                .Some(p) => "Projects: Ready (${p.len()} cached)"
+                .None => "Projects: Ready (none)"
+            }
+        }
+        _ => "Projects: ${load_label(s.projects_status, s.projects_error)}"
+    }
+}
+
+pub fn threads_label(s: State) -> str {
+    match s.threads_status {
+        .Ready => {
+            match s.threads {
+                .Some(t) => "Threads: Ready (${t.len()} cached)"
+                .None => "Threads: Ready (none)"
+            }
+        }
+        _ => "Threads: ${load_label(s.threads_status, s.threads_error)}"
+    }
+}
+
+pub fn selected_model_label(s: State) -> str {
+    "Selected model: ${selected_model_request_id(s)}"
+}
+
+pub fn theme_label(dark: bool) -> str {
+    if dark { "Theme: Dark" } else { "Theme: Light" }
+}
+
+pub fn model_trigger_hint(s: State) -> str {
+    let request_id = selected_model_request_id(s)
+    if request_id == AUTO_MODEL_ID { return "hybrid" }
+    let formatted = format_model_label(request_id)
+    if s.catalog is .Some(catalog) {
+        for profile in catalog.models {
+            if profile.id == selected_model_request_id(s) {
+                return provider_label(profile.provider)
+            }
+        }
+    }
+    provider_label(formatted.provider)
+}
+
+pub fn model_is_server_default(s: State) -> bool {
+    s.catalog is .Some(catalog) && catalog.default_model_id == selected_model_request_id(s)
+}
+
+pub fn model_trigger_label(s: State) -> str {
+    let id = selected_model_request_id(s)
+    let formatted = format_model_label(id)
+    let hint = model_trigger_hint(s)
+    if model_is_server_default(s) {
+        "Choose model: ${formatted.title} · $hint · Server default"
+    } else {
+        "Choose model: ${formatted.title} · $hint"
+    }
+}
+
+pub fn model_fallback_text(s: State) -> str {
+    match s.model_fallback_notice {
+        .Some(notice) => notice.clone()
+        .None => ""
+    }
+}
+
+pub fn thread_has_project(thread: anvil.contracts.ThreadSummary) -> bool {
+    thread.project_id is .Some(_)
+}
+
+pub fn project_name(projects: Option<Vec<anvil.contracts.Project>>, project_id: str) -> str {
+    match projects {
+        .Some(list) => {
+            for p in list {
+                if p.id == project_id { return p.name.clone() }
+            }
+            project_id.clone()
+        }
+        .None => project_id.clone()
+    }
+}
+
+pub fn thread_status_parts(s: State, thread: anvil.contracts.ThreadSummary) -> str {
+    let active = s.selected_thread_id is .Some(id) && id == thread.id
+    let running = s.running_thread_ids.contains(thread.id.clone())
+    let awaiting = s.awaiting_approval_thread_ids.contains(thread.id.clone())
+    let empty = is_empty_thread(thread)
+    let out = ""
+    if active { out.push("Selected") }
+    if running {
+        if !out.is_empty() { out.push(" · ") }
+        out.push("Running")
+    }
+    if awaiting {
+        if !out.is_empty() { out.push(" · ") }
+        out.push("Awaiting approval")
+    }
+    if empty {
+        if !out.is_empty() { out.push(" · ") }
+        out.push("Empty")
+    }
+    if s.selected_project_id is .None && thread.project_id is .Some(_) {
+        if !out.is_empty() { out.push(" · ") }
+        out.push("Project")
+    }
+    out
+}
+
+pub fn thread_row_label(s: State, thread: anvil.contracts.ThreadSummary) -> str {
+    let status_text = thread_status_parts(s, thread)
+    if status_text.is_empty() { thread.title.clone() }
+    else { "${thread.title} — $status_text" }
+}
+
+// ---------------------------------------------------------------------------
+// Receivers, reducer and effect emission
+// ---------------------------------------------------------------------------
+
+fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    if a is .None && b is .None { return true }
+    if a is .Some(x) && b is .Some(y) { return x == y }
+    false
+}
+
+fn same_key(stored: anvil.contracts.RequestKey, msg: anvil.contracts.BackendMsg) -> bool {
+    stored.request_id == msg.key.request_id
+        && stored.operation == msg.key.operation
+        && stored.entity == msg.key.entity
+        && stored.scope.server == msg.key.scope.server
+        && stored.scope.generation == msg.key.scope.generation
+        && stored.scope.private == msg.key.scope.private
+        && opt_str_eq(stored.scope.project_id.clone(), msg.key.scope.project_id.clone())
+        && opt_str_eq(stored.scope.thread_id.clone(), msg.key.scope.thread_id.clone())
+}
+
+fn pending_ids(mut s: State) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    let keys = s.pending.keys_view()
+    for i in 0..keys.len() { ids.push(keys[i]) }
+    ids
+}
+
+priv fn cancel_all_pending(mut s: State, mut fx: Vec<anvil.contracts.Effect>) {
+    let ids = pending_ids(mut s)
+    for id in ids {
+        if s.pending.remove(id) is .Some(pending) {
+            fx.push(.Cancel(pending.key))
+        }
+    }
+}
+
+priv fn cancel_pending_snapshots(mut s: State, mut fx: Vec<anvil.contracts.Effect>) {
+    let ids = pending_ids(mut s)
+    for id in ids {
+        let is_snapshot = match s.pending.get_view(id) {
+            .Some(pending) => pending.kind == .Snapshot
+            .None => false
+        }
+        if is_snapshot {
+            if s.pending.remove(id) is .Some(pending) {
+                fx.push(.Cancel(pending.key))
+            }
+        }
+    }
+}
+
+priv fn dispatch_resource(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    kind: PendingKind,
+    scope_thread: Option<str>,
+    scope_project: Option<str>,
+    entity: str,
+    selection_seq: u64,
+    snapshot_token: u64,
+    mut fx: Vec<anvil.contracts.Effect>,
+) {
+    s.next_request_id = s.next_request_id + 1u64
+    s.next_order = s.next_order + 1u64
+    let rid = s.next_request_id
+    let order = s.next_order
+    let op = match kind {
+        .Health => anvil.contracts.Operation.Health
+        .Catalog => anvil.contracts.Operation.Models
+        .Projects => anvil.contracts.Operation.Projects
+        .Threads => anvil.contracts.Operation.Threads
+        .Snapshot => anvil.contracts.Operation.Snapshot
+    }
+    let operation_name: str = match kind {
+        .Health => "health".clone()
+        .Catalog => "models".clone()
+        .Projects => "projects".clone()
+        .Threads => "threads".clone()
+        .Snapshot => "snapshot".clone()
+    }
+    let scope = anvil.contracts.Scope {
+        server: frame.scope.server.clone(),
+        generation: frame.scope.generation,
+        project_id: scope_project.clone(),
+        thread_id: scope_thread.clone(),
+        private: frame.scope.private
+    }
+    let key = anvil.contracts.RequestKey {
+        scope: scope,
+        request_id: rid,
+        operation: operation_name,
+        entity: entity.clone()
+    }
+    let pending = PendingRequest {
+        key: key.clone(),
+        kind: kind,
+        selection_seq: selection_seq,
+        thread_id: scope_thread.clone(),
+        snapshot_token: snapshot_token,
+        order: order
+    }
+    s.pending.insert(rid, pending)
+    fx.push(.Dispatch(anvil.contracts.Command { key: key, owner: .Shell, op: op }))
+}
+
+priv fn dispatch_startup(mut s: State, frame: anvil.contracts.FrameContext, mut fx: Vec<anvil.contracts.Effect>) {
+    s.connection_status = .Connecting
+    s.connection_error = ""
+    s.health_status = .Loading
+    s.health_error = ""
+    s.catalog_status = .Loading
+    s.catalog_error = ""
+    s.projects_status = .Loading
+    s.projects_error = ""
+    s.threads_status = .Loading
+    s.threads_error = ""
+    dispatch_resource(mut s, frame, .Health, .None, .None, "", 0u64, 0u64, mut fx)
+    dispatch_resource(mut s, frame, .Catalog, .None, .None, "", s.selection_seq, 0u64, mut fx)
+    dispatch_resource(mut s, frame, .Projects, .None, .None, "", 0u64, 0u64, mut fx)
+    dispatch_resource(mut s, frame, .Threads, .None, .None, "", 0u64, 0u64, mut fx)
+}
+
+priv fn dispatch_snapshot(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, mut fx: Vec<anvil.contracts.Effect>) {
+    let project = s.selected_project_id.clone()
+    dispatch_resource(mut s, frame, .Snapshot, .Some(thread_id.clone()), project, thread_id, s.selection_seq, s.thread_selection_seq, mut fx)
+}
+
+priv fn dispatch_startup_once(mut s: State, frame: anvil.contracts.FrameContext, mut fx: Vec<anvil.contracts.Effect>) {
+    if s.started || s.suppressed { return }
+    s.started = true
+    dispatch_startup(mut s, frame, mut fx)
+}
+
+fn reset_server_state(mut s: State) {
+    s.health = .None
+    s.health_status = .Idle
+    s.health_error = ""
+    s.catalog = .None
+    s.catalog_status = .Idle
+    s.catalog_error = ""
+    s.projects = .None
+    s.projects_status = .Idle
+    s.projects_error = ""
+    s.threads = .None
+    s.threads_status = .Idle
+    s.threads_error = ""
+    s.selected_snapshot = .None
+    s.snapshot_status = .Idle
+    s.snapshot_error = ""
+    s.selected_project_id = .None
+    s.selected_thread_id = .None
+    s.selected_model = .None
+    s.selection_seq = 0u64
+    s.model_picker_open = false
+    s.model_filter = ""
+    s.model_fallback_notice = .None
+    s.snapshot_watermarks = Map.new<str, u64>()
+    s.scroll_states = Map.new<str, ScrollState>()
+    s.running_thread_ids = []
+    s.awaiting_approval_thread_ids = []
+}
+
+fn sync_frame_scope(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let fx: Vec<anvil.contracts.Effect> = []
+    let server = frame.scope.server.clone()
+    let gen = frame.scope.generation
+    if s.suppressed {
+        s.server = server
+        s.generation = gen
+        return fx
+    }
+    if s.server.is_empty() {
+        s.server = server
+        s.generation = gen
+        return fx
+    }
+    if s.server == server && s.generation == gen {
+        return fx
+    }
+    let server_changed = s.server != server
+    cancel_all_pending(mut s, mut fx)
+    if server_changed {
+        reset_server_state(mut s)
+    } else {
+        s.selected_snapshot = .None
+        s.snapshot_status = if s.selected_thread_id is .Some(_) { .Loading } else { .Idle }
+        s.snapshot_error = ""
+    }
+    s.server = server
+    s.generation = gen
+    if s.started {
+        dispatch_startup(mut s, frame, mut fx)
+        let selected_thread = s.selected_thread_id.clone()
+        if selected_thread is .Some(thread_id) {
+            s.thread_selection_seq = s.thread_selection_seq + 1u64
+            dispatch_snapshot(mut s, frame, thread_id.clone(), mut fx)
+        }
+    }
+    fx
+}
+
+pub fn ensure_started(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let fx: Vec<anvil.contracts.Effect> = []
+    dispatch_startup_once(mut s, frame, mut fx)
+    fx
+}
+
+fn retry_connection(mut s: State, frame: anvil.contracts.FrameContext, mut fx: Vec<anvil.contracts.Effect>) {
+    cancel_all_pending(mut s, mut fx)
+    s.pending = Map.new<u64, PendingRequest>()
+    s.suppressed = false
+    s.started = true
+    s.connection_status = .Connecting
+    s.connection_error = ""
+    s.health_status = .Loading
+    s.health_error = ""
+    s.catalog_status = .Loading
+    s.catalog_error = ""
+    s.projects_status = .Loading
+    s.projects_error = ""
+    s.threads_status = .Loading
+    s.threads_error = ""
+    let selected = s.selected_thread_id.clone()
+    if selected is .Some(thread_id) {
+        s.selected_snapshot = .None
+        s.snapshot_status = .Loading
+        s.snapshot_error = ""
+        s.thread_selection_seq = s.thread_selection_seq + 1u64
+        dispatch_snapshot(mut s, frame, thread_id.clone(), mut fx)
+    }
+    dispatch_startup(mut s, frame, mut fx)
+}
+
+fn select_thread_effects(mut s: State, frame: anvil.contracts.FrameContext, thread_id: str, mut fx: Vec<anvil.contracts.Effect>) {
+    if thread_id.trim().is_empty() { return }
+    let same = s.selected_thread_id is .Some(id) && id == thread_id
+    s.navigation_seq = s.navigation_seq + 1u64
+    s.selected_thread_id = .Some(thread_id.clone())
+    s.thread_selection_seq = s.thread_selection_seq + 1u64
+    cancel_pending_snapshots(mut s, mut fx)
+    if !same { s.selected_snapshot = .None }
+    s.snapshot_status = .Loading
+    s.snapshot_error = ""
+    let scope = timeline_scope(s)
+    mark_scope_entered(mut s, scope)
+    dispatch_snapshot(mut s, frame, thread_id, mut fx)
+}
+
+fn start_new_chat_effects(mut s: State, mut fx: Vec<anvil.contracts.Effect>) {
+    s.navigation_seq = s.navigation_seq + 1u64
+    s.selected_thread_id = .None
+    s.thread_selection_seq = s.thread_selection_seq + 1u64
+    cancel_pending_snapshots(mut s, mut fx)
+    s.selected_snapshot = .None
+    s.snapshot_status = .Idle
+    s.snapshot_error = ""
+    let scope = timeline_scope(s)
+    mark_scope_entered(mut s, scope)
+}
+
+pub fn apply_project_filter(mut s: State, project_id: Option<str>) {
+    s.navigation_seq = s.navigation_seq + 1u64
+    s.selected_project_id = project_id.clone()
+    let scope = timeline_scope(s)
+    mark_scope_entered(mut s, scope)
+}
+
+pub fn select_model_id(mut s: State, model_id: str) {
+    if model_id == AUTO_MODEL_ID {
+        s.selected_model = .Some(anvil.contracts.ModelSelection.Auto)
+    } else {
+        s.selected_model = .Some(anvil.contracts.ModelSelection.Provider(model_id.clone()))
+    }
+    s.selection_seq = s.selection_seq + 1u64
+    s.model_fallback_notice = .None
+    s.model_picker_open = false
+    s.model_filter = ""
+}
+
+fn toggle_model_picker(mut s: State, mut fx: Vec<anvil.contracts.Effect>) {
+    let opening = !s.model_picker_open
+    s.model_picker_open = opening
+    s.model_filter = ""
+    if opening { fx.push(.Focus(MODEL_SEARCH_KEY)) }
+    else { fx.push(.Focus(MODEL_PICKER_TRIGGER_KEY)) }
+}
+
+fn dismiss_model_picker(mut s: State, mut fx: Vec<anvil.contracts.Effect>) {
+    if !s.model_picker_open { return }
+    s.model_picker_open = false
+    s.model_filter = ""
+    fx.push(.Focus(MODEL_PICKER_TRIGGER_KEY))
+}
+
+pub fn set_local_date(mut s: State, date: LocalDate) { s.local_date = date }
+
+pub fn set_thread_running(mut s: State, thread_id: str, running: bool) {
+    let current = s.running_thread_ids.clone()
+    let out: Vec<str> = []
+    for id in current {
+        if id != thread_id { out.push(id.clone()) }
+    }
+    if running { out.push(thread_id.clone()) }
+    s.running_thread_ids = out
+}
+
+pub fn set_thread_awaiting_approval(mut s: State, thread_id: str, awaiting: bool) {
+    let current = s.awaiting_approval_thread_ids.clone()
+    let out: Vec<str> = []
+    for id in current {
+        if id != thread_id { out.push(id.clone()) }
+    }
+    if awaiting { out.push(thread_id.clone()) }
+    s.awaiting_approval_thread_ids = out
+}
+
+pub fn scroll_state(s: State, scope: str) -> ScrollState {
+    match s.scroll_states.lookup(scope) {
+        .Some(st) => st
+        .None => ScrollState {}
+    }
+}
+
+pub fn record_scroll_offset(mut s: State, scope: str, offset_y: f32) {
+    if !std.f32.is_finite(offset_y) { return }
+    let st = scroll_state(s, scope)
+    if st.restore_pending { return }
+    let next = ScrollState { offset_y: offset_y, ..st }
+    s.scroll_states.insert(scope.clone(), next)
+}
+
+pub fn set_scroll_at_bottom(mut s: State, scope: str, at_bottom: bool) {
+    let st = scroll_state(s, scope)
+    if st.restore_pending {
+        let next = ScrollState { at_bottom: at_bottom, ..st }
+        s.scroll_states.insert(scope.clone(), next)
+        return
+    }
+    let next = ScrollState { at_bottom: at_bottom, follow_bottom: at_bottom, ..st }
+    s.scroll_states.insert(scope.clone(), next)
+}
+
+pub fn mark_scope_entered(mut s: State, scope: str) {
+    let existing = s.scroll_states.lookup(scope)
+    if existing is .Some(st) {
+        let next = ScrollState { restore_pending: true, ..st }
+        s.scroll_states.insert(scope.clone(), next)
+    }
+}
+
+pub fn request_follow(mut s: State, scope: str) {
+    let st = scroll_state(s, scope)
+    let next = ScrollState { at_bottom: true, follow_bottom: true, restore_pending: false, ..st }
+    s.scroll_states.insert(scope.clone(), next)
+}
+
+pub fn take_scroll_restore(mut s: State, scope: str) -> Option<ScrollState> {
+    let existing = s.scroll_states.lookup(scope)
+    if existing is .Some(st) && st.restore_pending {
+        let next = ScrollState { restore_pending: false, ..st }
+        s.scroll_states.insert(scope.clone(), next)
+        return .Some(next)
+    }
+    .None
+}
+
+pub fn remove_scope_scroll(mut s: State, scope: str) {
+    let _ = s.scroll_states.remove(scope)
+}
+
+pub fn jump_to_latest(mut s: State) {
+    let scope = timeline_scope(s)
+    request_follow(mut s, scope)
+}
+
+fn parse_bool_text(value: str) -> bool {
+    value == "true" || value == "1"
+}
+
+fn parse_local_date(value: str) -> Option<LocalDate> {
+    let parts = value.split("|")
+    if parts.len() < 1u64 { return .None }
+    let date_part = parts[0].clone()
+    let date = date_part.split("-")
+    if date.len() != 3u64 { return .None }
+    let y = std.num.parse_i64(date[0].clone()) catch { _ => { return .None } }
+    let m = std.num.parse_u64(date[1].clone()) catch { _ => { return .None } }
+    let d = std.num.parse_u64(date[2].clone()) catch { _ => { return .None } }
+    if m < 1u64 || m > 12u64 || d < 1u64 || d > 31u64 { return .None }
+    let offset: i32 = 0i32
+    if parts.len() > 1u64 {
+        let off_raw = std.num.parse_i64(parts[1].clone()) catch { _ => { return .None } }
+        offset = off_raw.to_i32()
+    }
+    .Some(LocalDate { year: y.to_i32(), month: m.to_u8(), day: d.to_u8(), offset_minutes: offset })
+}
+
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let fx = sync_frame_scope(mut s, frame)
+    dispatch_startup_once(mut s, frame, mut fx)
+    let intent_copy = intent.clone()
+    match intent_copy {
+        .Navigate(panel) => {
+            if panel == .Shell { dispatch_startup_once(mut s, frame, mut fx) }
+        }
+        .Tick(_now) => {
+            dispatch_startup_once(mut s, frame, mut fx)
+        }
+        .SelectThread(thread_id) => {
+            select_thread_effects(mut s, frame, thread_id, mut fx)
+        }
+        .Submit(_request) => {}
+        .Steer(_request) => {}
+        .Stop(_turn_id) => {}
+        .Activate { owner, control, value } => {
+            if owner != .Shell { return fx }
+            if control == "retry-connection" {
+                retry_connection(mut s, frame, mut fx)
+            } else if control == "sidebar-toggle" {
+                s.sidebar_open = !s.sidebar_open
+            } else if control == "new-chat" {
+                start_new_chat_effects(mut s, mut fx)
+            } else if control == "project-filter" {
+                let selected: Option<str> = if value.trim().is_empty() { .None } else { .Some(value.clone()) }
+                apply_project_filter(mut s, selected)
+            } else if control == "select-thread" {
+                select_thread_effects(mut s, frame, value, mut fx)
+            } else if control == "model-picker-toggle" {
+                toggle_model_picker(mut s, mut fx)
+            } else if control == "model-picker-dismiss" {
+                dismiss_model_picker(mut s, mut fx)
+            } else if control == "model-search" {
+                s.model_filter = value.clone()
+            } else if control == "model-select" {
+                select_model_id(mut s, value)
+                fx.push(.Focus(MODEL_PICKER_TRIGGER_KEY))
+            } else if control == "theme-toggle" {
+                let next = !effective_dark(s, frame)
+                s.theme_override = .Some(next)
+            } else if control == "starter-prompt" {
+                fx.push(.Route(.Activate { owner: .Composer, control: COMPOSER_SET_DRAFT_CONTROL, value: value.clone() }))
+                fx.push(.Focus(COMPOSER_INPUT_KEY))
+            } else if control == "jump-latest" {
+                jump_to_latest(mut s)
+            } else if control == "scroll-offset" {
+                let offset = std.num.parse_f64(value) catch { _ => { return fx } }
+                let scope = timeline_scope(s)
+                record_scroll_offset(mut s, scope, offset.to_f32())
+            } else if control == "scroll-at-bottom" {
+                let scope = timeline_scope(s)
+                set_scroll_at_bottom(mut s, scope, parse_bool_text(value))
+            } else if control == "scope-entered" {
+                mark_scope_entered(mut s, value)
+            } else if control == "thread-running" {
+                set_thread_running(mut s, value, true)
+            } else if control == "thread-idle" {
+                set_thread_running(mut s, value, false)
+            } else if control == "thread-awaiting" {
+                set_thread_awaiting_approval(mut s, value, true)
+            } else if control == "thread-approval-resolved" {
+                set_thread_awaiting_approval(mut s, value, false)
+            } else if control == "local-date" {
+                if parse_local_date(value) is .Some(date) {
+                    s.local_date = date
+                }
+            }
+        }
+    }
+    fx
+}
+
+fn apply_resource_failure(mut s: State, kind: PendingKind, message: str) {
+    match kind {
+        .Health => {
+            s.health = .None
+            s.health_status = .Failed
+            s.health_error = message.clone()
+            s.connection_status = .Error
+            s.connection_error = message.clone()
+        }
+        .Catalog => {
+            s.catalog_status = .Failed
+            s.catalog_error = message.clone()
+        }
+        .Projects => {
+            s.projects_status = .Failed
+            s.projects_error = message.clone()
+        }
+        .Threads => {
+            s.threads_status = .Failed
+            s.threads_error = message.clone()
+        }
+        .Snapshot => {}
+    }
+}
+
+fn catalog_has_model(catalog: anvil.contracts.ModelCatalog, model_id: str) -> bool {
+    for profile in catalog.models {
+        if profile.id == model_id { return true }
+    }
+    false
+}
+
+fn apply_catalog_reply(mut s: State, catalog: anvil.contracts.ModelCatalog, captured_seq: u64) {
+    let current_seq = s.selection_seq
+    let default_id = catalog.default_model_id.clone()
+    if captured_seq == current_seq {
+        if current_seq == 0u64 && s.selected_model is .None {
+            s.selected_model = .Some(model_selection_from_wire(default_id))
+        } else {
+            let current_model = s.selected_model.clone()
+            match current_model {
+                .Some(.Provider(selected_id)) => {
+                    if !catalog_has_model(catalog, selected_id) {
+                        let valid_default = default_id == AUTO_MODEL_ID || catalog_has_model(catalog, default_id)
+                        let fallback = if valid_default {
+                            model_selection_from_wire(default_id)
+                        } else {
+                            anvil.contracts.ModelSelection.Auto
+                        }
+                        let fallback_wire = selection_request_id(.Some(fallback.clone()))
+                        let notice = "Model ${selected_id} is no longer available in the catalog; switched to ${fallback_wire}."
+                        s.selected_model = .Some(fallback)
+                        s.model_fallback_notice = .Some(notice)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    s.catalog = .Some(catalog.clone())
+    s.catalog_status = .Ready
+    s.catalog_error = ""
+}
+
+fn apply_projects_reply(mut s: State, projects: Vec<anvil.contracts.Project>) {
+    let missing_selected = false
+    let current_project = s.selected_project_id.clone()
+    match current_project {
+        .Some(id) => {
+            let found = false
+            for p in projects {
+                if p.id == id { found = true; break }
+            }
+            missing_selected = !found
+        }
+        .None => {}
+    }
+    s.projects = .Some(projects.clone())
+    s.projects_status = .Ready
+    s.projects_error = ""
+    if missing_selected { s.selected_project_id = .None }
+}
+
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let fx = sync_frame_scope(mut s, frame)
+    if msg.owner != .Shell { return fx }
+    let rid = msg.key.request_id
+    let matched = match s.pending.get_view(rid) {
+        .Some(pending) => same_key(pending.key.clone(), msg)
+        .None => false
+    }
+    if !matched { return fx }
+    let removed = s.pending.remove(rid)
+    let pending = match removed {
+        .Some(value) => value
+        .None => { return fx }
+    }
+    if pending.key.scope.server != frame.scope.server || pending.key.scope.generation != frame.scope.generation {
+        return fx
+    }
+    let reply = msg.reply.clone()
+    match reply {
+        .Failed(fault) => {
+            if pending.kind == .Snapshot {
+                let expected = pending.thread_id.clone()
+                let selected = s.selected_thread_id.clone()
+                if opt_str_eq(expected, selected) && pending.snapshot_token == s.thread_selection_seq {
+                    let tid = match pending.thread_id.clone() {
+                        .Some(t) => t
+                        .None => "".clone()
+                    }
+                    let watermark = match s.snapshot_watermarks.lookup(tid.clone()) {
+                        .Some(v) => v
+                        .None => 0u64
+                    }
+                    if pending.order >= watermark {
+                        s.snapshot_status = .Failed
+                        s.snapshot_error = fault.message.clone()
+                    }
+                }
+            } else {
+                apply_resource_failure(mut s, pending.kind, fault.message.clone())
+            }
+        }
+        .Health(health) => {
+            if pending.kind == .Health {
+                s.health = .Some(health)
+                s.health_status = .Ready
+                s.health_error = ""
+                s.connection_status = .Connected
+                s.connection_error = ""
+            }
+        }
+        .Models(catalog) => {
+            if pending.kind == .Catalog {
+                apply_catalog_reply(mut s, catalog, pending.selection_seq)
+            }
+        }
+        .Projects(response) => {
+            if pending.kind == .Projects {
+                apply_projects_reply(mut s, response.projects)
+            }
+        }
+        .Threads(response) => {
+            if pending.kind == .Threads {
+                s.threads = .Some(response.threads)
+                s.threads_status = .Ready
+                s.threads_error = ""
+            }
+        }
+        .Snapshot(snapshot) => {
+            if pending.kind == .Snapshot {
+                let selected = s.selected_thread_id.clone()
+                let pending_thread = pending.thread_id.clone()
+                let payload_thread = snapshot.thread.id.clone()
+                let matches = opt_str_eq(selected.clone(), pending_thread.clone())
+                    && pending.snapshot_token == s.thread_selection_seq
+                    && opt_str_eq(pending.key.scope.thread_id.clone(), .Some(payload_thread.clone()))
+                    && opt_str_eq(selected, .Some(payload_thread.clone()))
+                if matches {
+                    let tid = snapshot.thread.id.clone()
+                    let watermark = match s.snapshot_watermarks.lookup(tid.clone()) {
+                        .Some(v) => v
+                        .None => 0u64
+                    }
+                    if pending.order >= watermark {
+                        s.snapshot_watermarks.insert(tid, pending.order)
+                        s.selected_snapshot = .Some(snapshot)
+                        s.snapshot_status = .Ready
+                        s.snapshot_error = ""
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    fx
+}
+
+// ---------------------------------------------------------------------------
+// Focus routing helpers for the lead dispatcher
+// ---------------------------------------------------------------------------
+
+pub fn workspace_main_id() -> ui.Id {
+    ui.key(WORKSPACE_SHELL_KEY).child("workspace-main-column")
+}
+
+pub fn topbar_id() -> ui.Id {
+    workspace_main_id().child(TOPBAR_KEY)
+}
+
+pub fn model_picker_id() -> ui.Id {
+    workspace_main_id().child(MODEL_PICKER_KEY)
+}
+
+pub fn timeline_id() -> ui.Id {
+    workspace_main_id().child("shell-content").child(TIMELINE_MAIN_KEY)
+}
+
+pub fn focus_id(key: str) -> Option<ui.Id> {
+    if key == MODEL_PICKER_TRIGGER_KEY {
+        .Some(topbar_id().child("topbar-header").child(MODEL_PICKER_TRIGGER_KEY))
+    } else if key == MODEL_SEARCH_KEY {
+        .Some(model_picker_id().child(MODEL_SEARCH_KEY))
+    } else if key == SIDEBAR_TOGGLE_KEY {
+        .Some(topbar_id().child("topbar-header").child("topbar-primary").child(SIDEBAR_TOGGLE_KEY))
+    } else if key == THEME_TOGGLE_KEY {
+        .Some(topbar_id().child("topbar-header").child("topbar-primary").child(THEME_TOGGLE_KEY))
+    } else if key == RETRY_KEY {
+        .Some(topbar_id().child(STATUS_REGION_KEY).child(RETRY_KEY))
+    } else if key == COMPOSER_INPUT_KEY {
+        .Some(timeline_id().child(COMPOSER_REGION_KEY).child("shell-slot-composer").child(COMPOSER_INPUT_KEY))
+    } else {
+        .None
+    }
+}
+
+pub fn sidebar_toggle_label(s: State, frame: anvil.contracts.FrameContext) -> str {
+    if sidebar_effective_open(s, frame) { "Hide sidebar" } else { "Show sidebar" }
+}

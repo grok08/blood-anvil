@@ -1,0 +1,449 @@
+namespace anvil.tests.shell
+
+fn tl_thread(id: str, title: str, leaf: Option<str>) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone(),
+        user_id: "local",
+        project_id: .None,
+        title: title.clone(),
+        memory_mode: .Full,
+        active_leaf_turn_id: leaf.clone(),
+        created_at: "2026-12-16T10:00:00.000Z",
+        updated_at: "2026-12-16T10:00:00.000Z"
+    }
+}
+
+fn tl_item(id: str, turn_id: str, seq: u64, kind: anvil.contracts.TurnItemKind, text: str) -> anvil.contracts.TurnItemRecord {
+    anvil.contracts.TurnItemRecord {
+        id: id.clone(),
+        turn_id: turn_id.clone(),
+        seq: seq,
+        role: .Bubble,
+        kind: kind,
+        content: anvil.contracts.TurnItemContent { text: text.clone() },
+        created_at: "2026-12-16T10:00:00.000Z"
+    }
+}
+
+fn tl_turn(id: str, thread_id: str, parent: Option<str>, user: str, answer: str) -> anvil.contracts.TurnRecord {
+    anvil.contracts.TurnRecord {
+        id: id.clone(),
+        thread_id: thread_id.clone(),
+        parent_turn_id: parent.clone(),
+        client_message_id: "client-$id",
+        user_text: user.clone(),
+        status: .Completed,
+        route: .None,
+        model_id: "local-model",
+        usage: .None,
+        error: .None,
+        created_at: "2026-12-16T10:00:00.000Z",
+        completed_at: .Some("2026-12-16T10:00:05.000Z"),
+        sources: [],
+        items: [
+            tl_item("item-$id-user", id.clone(), 1u64, .UserMessage, user.clone()),
+            tl_item("item-$id-answer", id.clone(), 2u64, .AgentMessage, answer.clone())
+        ]
+    }
+}
+
+fn tl_long_snapshot(thread_id: str, title: str, count: u64) -> anvil.contracts.ThreadSnapshot {
+    let turns: Vec<anvil.contracts.TurnRecord> = []
+    let active: Vec<str> = []
+    for index in 1u64..=count {
+        let id = "turn-$thread_id-$index"
+        let parent: Option<str> = if index > 1u64 { .Some("turn-$thread_id-${index - 1u64}") } else { .None }
+        turns.push(tl_turn(
+            id.clone(),
+            thread_id.clone(),
+            parent,
+            "Question $index for $thread_id",
+            "Answer $index for $thread_id. This paragraph is long enough to wrap across multiple lines so the conversation grows taller than the viewport."
+        ))
+        active.push(id)
+    }
+    let leaf: Option<str> = if count > 0u64 { .Some("turn-$thread_id-$count") } else { .None }
+    anvil.contracts.ThreadSnapshot {
+        thread: tl_thread(thread_id.clone(), title.clone(), leaf),
+        turns: turns,
+        active_path_turn_ids: active
+    }
+}
+
+fn tl_base_state(selected: Option<str>, snapshot: Option<anvil.contracts.ThreadSnapshot>) -> anvil.shell.State {
+    let s = anvil.shell.scene_empty()
+    s.threads = .Some([])
+    s.threads_status = .Ready
+    s.projects = .Some([])
+    s.projects_status = .Ready
+    s.selected_thread_id = selected.clone()
+    s.selected_snapshot = snapshot.clone()
+    s.snapshot_status = if s.selected_snapshot is .Some(_) { .Ready } else { .Idle }
+    s
+}
+
+test "empty conversation starter prompt sets draft and focus intent without network" {
+    let s = tl_base_state(.None, .None)
+    s.threads = .Some([tl_thread("thread-draft", "Draft research outline", .None)])
+    let h = harness(s)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let scope = anvil.shell.timeline_scope(h.state)
+    let starter0 = starter_id_in_scope(scope.clone(), 0u64)
+    assert ui.Scene.rect_of(w, starter0) is .Some(_)
+    assert ui.Scene.rect_of(w, empty_title_id(scope.clone())) is .Some(_)
+    assert ui.Scene.rect_of(w, composer_region_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, composer_slot_id()) is .Some(_)
+    h.effects.clear()
+    click_id(mut w, mut h, mut sh, starter0)
+    assert dispatch_count(h.effects) == 0u64
+    let route_ok = false
+    let focus_ok = false
+    for effect in h.effects {
+        match effect {
+            .Route(.Activate { owner, control, value }) => {
+                if owner == .Composer && control == "set-draft" && value == anvil.shell.starter_prompt(0u64) {
+                    route_ok = true
+                }
+            }
+            .Focus(key) => {
+                if key == anvil.shell.COMPOSER_INPUT_KEY { focus_ok = true }
+            }
+            _ => {}
+        }
+    }
+    assert route_ok
+    assert focus_ok
+    assert_clean_layout(w)
+}
+
+test "loading failed and not-loaded conversation states render with anchored composer" {
+    let loading = tl_base_state(.Some("thread-loading"), .None)
+    loading.snapshot_status = .Loading
+    let h = harness(loading)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let scope = anvil.shell.timeline_scope(h.state)
+    assert ui.Scene.rect_of(w, loading_container_id(scope.clone()).child("snapshot-status")) is .Some(_)
+    assert ui.Scene.rect_of(w, timeline_content_id(scope.clone()).child("snapshot-title")) is .None
+    assert ui.Scene.rect_of(w, composer_slot_id()) is .Some(_)
+    assert_clean_layout(w)
+
+    let failed = tl_base_state(.Some("thread-loading"), .None)
+    failed.snapshot_status = .Failed
+    failed.snapshot_error = "connection refused"
+    let h2 = harness(failed)
+    let w2 = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh2 = ui.FakeShell {}
+    settle(mut w2, h2, mut sh2)
+    let scope2 = anvil.shell.timeline_scope(h2.state)
+    assert ui.Scene.rect_of(w2, error_container_id(scope2.clone()).child("snapshot-error")) is .Some(_)
+    assert ui.Scene.rect_of(w2, composer_slot_id()) is .Some(_)
+    assert_clean_layout(w2)
+
+    let idle = tl_base_state(.Some("thread-idle"), .None)
+    let h3 = harness(idle)
+    let w3 = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh3 = ui.FakeShell {}
+    settle(mut w3, h3, mut sh3)
+    let scope3 = anvil.shell.timeline_scope(h3.state)
+    assert ui.Scene.rect_of(w3, not_loaded_container_id(scope3.clone()).child("snapshot-status")) is .Some(_)
+    assert_clean_layout(w3)
+}
+
+test "active path resolves strictly in order, ignores off-path and reports missing ids" {
+    let summary = tl_thread("thread-missing", "Missing path conversation", .Some("turn-valid-2"))
+    let failed = tl_turn("turn-valid-2", "thread-missing", .Some("turn-valid-1"), "Second valid question", "Second valid answer")
+    failed.status = .Failed
+    failed.error = .Some(anvil.contracts.TurnError { code: "provider_error", message: "model failed to answer", retryable: true })
+    failed.items.push(tl_item("item-reasoning-note", "turn-valid-2", 3u64, .ReasoningSummary, "Reasoning note before failure"))
+    let snapshot = anvil.contracts.ThreadSnapshot {
+        thread: summary,
+        turns: [
+            tl_turn("turn-offpath", "thread-missing", .Some("turn-valid-1"), "Off-path hidden question", "Off-path hidden answer"),
+            failed,
+            tl_turn("turn-valid-1", "thread-missing", .None, "First valid question", "First valid answer")
+        ],
+        active_path_turn_ids: ["turn-valid-1".clone(), "turn-missing-id".clone(), "turn-valid-2".clone()]
+    }
+    let plan = anvil.shell.resolve_active_path(snapshot.clone())
+    assert plan.turn_indices.len() == 2u64
+    assert plan.missing_ids.len() == 1u64
+    assert plan.missing_ids[0u64] == "turn-missing-id"
+    assert anvil.shell.path_notice(1u64).contains("1 active-path turn could not be loaded")
+    assert anvil.shell.path_notice(2u64).contains("2 active-path turns could not be loaded")
+
+    let h = harness(tl_base_state(.Some("thread-missing"), .Some(snapshot)))
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let scope = anvil.shell.timeline_scope(h.state)
+    assert ui.Scene.rect_of(w, turn_id_in_scope(scope.clone(), "turn-valid-1")) is .Some(_)
+    assert ui.Scene.rect_of(w, turn_id_in_scope(scope.clone(), "turn-valid-2")) is .Some(_)
+    assert ui.Scene.rect_of(w, turn_id_in_scope(scope.clone(), "turn-offpath")) is .None
+    assert ui.Scene.rect_of(w, path_notice_id(scope.clone())) is .Some(_)
+    assert ui.Scene.rect_of(w, turn_error_id(scope.clone(), "turn-valid-2")) is .Some(_)
+    assert_clean_layout(w)
+}
+
+test "long conversation scrolls, preserves manual scrollback, and jump restores following" {
+    let snapshot = tl_long_snapshot("thread-long", "Long conversation", 16u64)
+    let h = harness(tl_base_state(.Some("thread-long"), .Some(snapshot)))
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let scope = anvil.shell.timeline_scope(h.state)
+    let scroll_id = timeline_scroll_id(scope.clone())
+    assert ui.Scene.rect_of(w, scroll_id) is .Some(_)
+    let .Some(scroll_rect) = ui.Scene.rect_of(w, scroll_id) else { assert false; return }
+    assert scroll_rect.h > 40.0
+    assert anvil.shell.scroll_state(h.state, scope.clone()).follow_bottom
+
+    // Wheeling up detaches following once the host reports bottom visibility.
+    let before = ui.Scene.scroll_of(w, scroll_id)
+    let cx = scroll_rect.x + scroll_rect.w * 0.5
+    let cy = scroll_rect.y + scroll_rect.h * 0.5
+    wheel_at(mut w, mut h, mut sh, cx, cy, 420.0)
+    let after = ui.Scene.scroll_of(w, scroll_id)
+    assert after > before
+    let frame = h.frame.clone()
+    let _ = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "scroll-at-bottom", value: "false" }, frame)
+    let _ = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "scroll-offset", value: "${after}" }, frame)
+    assert !anvil.shell.scroll_state(h.state, scope.clone()).follow_bottom
+    w.invalidate()
+    settle(mut w, h, mut sh)
+    assert ui.Scene.rect_of(w, jump_id()) is .Some(_)
+
+    // Appending a new turn while scrolled away keeps the reader's offset and jump control.
+    let appended = match h.state.selected_snapshot.clone() {
+        .Some(snap) => snap
+        .None => {
+            assert false
+            return
+        }
+    }
+    appended.turns.push(tl_turn("turn-thread-long-new", "thread-long", .None, "Question arriving while reading history", "New answer arriving while reading history"))
+    appended.active_path_turn_ids.push("turn-thread-long-new")
+    h.state.selected_snapshot = .Some(appended)
+    w.invalidate()
+    settle(mut w, h, mut sh)
+    assert ui.Scene.rect_of(w, turn_id_in_scope(scope.clone(), "turn-thread-long-new")) is .Some(_)
+    assert (ui.Scene.scroll_of(w, scroll_id) - after).abs() <= 1.5
+    assert !anvil.shell.scroll_state(h.state, scope.clone()).follow_bottom
+
+    // Jump to latest restores follow-at-bottom intent and hides the jump control.
+    click_id(mut w, mut h, mut sh, jump_id())
+    settle(mut w, h, mut sh)
+    assert anvil.shell.scroll_state(h.state, scope.clone()).follow_bottom
+    assert anvil.shell.scroll_state(h.state, scope.clone()).at_bottom
+    assert ui.Scene.rect_of(w, jump_id()) is .None
+    assert_clean_layout(w)
+}
+
+test "scroll positions and restore state stay independent across conversations" {
+    let snapshot_a = tl_long_snapshot("thread-a", "Alpha conversation", 14u64)
+    let snapshot_b = tl_long_snapshot("thread-b", "Beta conversation", 16u64)
+    let s = tl_base_state(.Some("thread-a"), .Some(snapshot_a.clone()))
+    s.threads = .Some([
+        tl_thread("thread-a", "Alpha conversation", .Some("turn-thread-a-14")),
+        tl_thread("thread-b", "Beta conversation", .Some("turn-thread-b-16"))
+    ])
+    s.running_thread_ids = []
+    s.awaiting_approval_thread_ids = []
+    let h = harness(s)
+    let frame = h.frame.clone()
+    let scope_a = anvil.shell.timeline_scope(h.state)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let key_a = timeline_scroll_id(scope_a.clone())
+    let .Some(rect_a) = ui.Scene.rect_of(w, key_a) else { assert false; return }
+    wheel_at(mut w, mut h, mut sh, rect_a.x + rect_a.w * 0.5, rect_a.y + rect_a.h * 0.5, 360.0)
+    let offset_a = ui.Scene.scroll_of(w, key_a)
+    assert offset_a > 0.0
+    let _ = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "scroll-offset", value: "${offset_a}" }, frame)
+    let _ = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "scroll-at-bottom", value: "false" }, frame)
+    assert !anvil.shell.scroll_state(h.state, scope_a.clone()).follow_bottom
+
+    // Switch to B; entering A's saved scope records restore pending on re-entry.
+    let _ = anvil.shell.update(mut h.state, .SelectThread("thread-b"), frame)
+    h.state.selected_snapshot = .Some(snapshot_b.clone())
+    h.state.snapshot_status = .Ready
+    let scope_b = anvil.shell.timeline_scope(h.state)
+    assert scope_b != scope_a
+    w.invalidate()
+    settle(mut w, h, mut sh)
+    let key_b = timeline_scroll_id(scope_b.clone())
+    assert anvil.shell.scroll_state(h.state, scope_a.clone()).follow_bottom == false
+    let .Some(rect_b) = ui.Scene.rect_of(w, key_b) else { assert false; return }
+    // B starts at its own native scroll position (zero / never scrolled).
+    assert ui.Scene.scroll_of(w, key_b) == 0.0
+    wheel_at(mut w, mut h, mut sh, rect_b.x + rect_b.w * 0.5, rect_b.y + rect_b.h * 0.5, 180.0)
+    let offset_b = ui.Scene.scroll_of(w, key_b)
+    assert offset_b > 0.0 && offset_b != offset_a
+    let _ = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "scroll-offset", value: "${offset_b}" }, frame)
+    let _ = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "scroll-at-bottom", value: "false" }, frame)
+    assert anvil.shell.scroll_state(h.state, scope_b.clone()).follow_bottom == false
+
+    // Switch back to A: its native offset is retained and restore pending can be consumed.
+    let _ = anvil.shell.update(mut h.state, .SelectThread("thread-a"), frame)
+    h.state.selected_snapshot = .Some(snapshot_a.clone())
+    h.state.snapshot_status = .Ready
+    let scope_a_now = anvil.shell.timeline_scope(h.state)
+    assert scope_a_now == scope_a
+    w.invalidate()
+    settle(mut w, h, mut sh)
+    let restored_native = ui.Scene.scroll_of(w, timeline_scroll_id(scope_a_now.clone()))
+    assert (restored_native - offset_a).abs() <= 2.0
+    let saved = anvil.shell.take_scroll_restore(mut h.state, scope_a_now.clone())
+    assert saved is .Some(_)
+    let .Some(saved_state) = saved else { assert false; return }
+    assert !saved_state.follow_bottom
+    assert !saved_state.restore_pending
+    assert (saved_state.offset_y - offset_a).abs() <= 0.5
+    assert anvil.shell.take_scroll_restore(mut h.state, scope_a_now.clone()) is .None
+    assert_clean_layout(w)
+}
+
+test "scroll reducer guards restore observations and removes scopes" {
+    let s = anvil.shell.initial()
+    let scope = "fixture|thread:t"
+    assert anvil.shell.scroll_state(s, scope).follow_bottom
+    anvil.shell.record_scroll_offset(mut s, scope, 120.0)
+    assert anvil.shell.scroll_state(s, scope).offset_y == 120.0
+    anvil.shell.set_scroll_at_bottom(mut s, scope, false)
+    assert !anvil.shell.scroll_state(s, scope).follow_bottom
+    assert !anvil.shell.scroll_state(s, scope).at_bottom
+    // Non-finite offsets are ignored.
+    anvil.shell.record_scroll_offset(mut s, scope, std.f32.NAN)
+    assert anvil.shell.scroll_state(s, scope).offset_y == 120.0
+    // Entering a scope marks restore pending; observations during restore are guarded.
+    anvil.shell.mark_scope_entered(mut s, scope)
+    assert anvil.shell.scroll_state(s, scope).restore_pending
+    anvil.shell.record_scroll_offset(mut s, scope, 999.0)
+    anvil.shell.set_scroll_at_bottom(mut s, scope, true)
+    assert anvil.shell.scroll_state(s, scope).offset_y == 120.0
+    assert !anvil.shell.scroll_state(s, scope).follow_bottom
+    let saved = anvil.shell.take_scroll_restore(mut s, scope)
+    assert saved is .Some(st) && st.offset_y == 120.0 && !st.restore_pending
+    // After restore, observations apply again and follow can be requested.
+    anvil.shell.set_scroll_at_bottom(mut s, scope, true)
+    assert anvil.shell.scroll_state(s, scope).follow_bottom
+    anvil.shell.set_scroll_at_bottom(mut s, scope, false)
+    anvil.shell.request_follow(mut s, scope)
+    let followed = anvil.shell.scroll_state(s, scope)
+    assert followed.follow_bottom && followed.at_bottom && !followed.restore_pending
+    anvil.shell.remove_scope_scroll(mut s, scope)
+    assert anvil.shell.scroll_state(s, scope).offset_y == 0.0
+    assert anvil.shell.scroll_state(s, scope).follow_bottom
+}
+
+test "stale snapshot history and wrong-thread snapshots are rejected" {
+    let thread_a = tl_thread("thread-a", "Alpha conversation", .Some("turn-a"))
+    let thread_b = tl_thread("thread-b", "Beta conversation", .Some("turn-b"))
+    let snap_a = anvil.contracts.ThreadSnapshot {
+        thread: thread_a.clone(),
+        turns: [tl_turn("turn-a", "thread-a", .None, "A question", "A answer")],
+        active_path_turn_ids: ["turn-a"]
+    }
+    let snap_b = anvil.contracts.ThreadSnapshot {
+        thread: thread_b.clone(),
+        turns: [tl_turn("turn-b", "thread-b", .None, "B question", "B answer")],
+        active_path_turn_ids: ["turn-b"]
+    }
+    let s = tl_base_state(.Some("thread-a"), .None)
+    s.threads = .Some([thread_a.clone(), thread_b.clone()])
+    s.suppressed = false
+    s.started = true
+    s.connection_status = .Connected
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    // First snapshot request for A accepted.
+    let fx = anvil.shell.update(mut s, .SelectThread("thread-a"), frame)
+    let .Some(cmd1) = find_command(fx, "snapshot") else { assert false; return }
+    let _ = anvil.shell.receive(mut s, reply_msg(cmd1, .Snapshot(snap_a.clone())), frame)
+    assert s.snapshot_status == .Ready
+    assert s.selected_snapshot is .Some(_)
+
+    // Refresh A with a newer order, then deliver an older-order reply which must be rejected.
+    let fx2 = anvil.shell.update(mut s, .SelectThread("thread-a"), frame)
+    let .Some(cmd2) = find_command(fx2.clone(), "snapshot") else { assert false; return }
+    let _ = anvil.shell.receive(mut s, reply_msg(cmd2.clone(), .Snapshot(snap_a.clone())), frame)
+    // A previously retired snapshot command from before the new refresh is stale.
+    let .Some(old_cmd) = find_command(fx, "snapshot") else { assert false; return }
+    let before = s.selected_snapshot.clone()
+    let _ = anvil.shell.receive(mut s, reply_msg(old_cmd, .Snapshot(snap_b.clone())), frame)
+    let .Some(before_snap) = before else { assert false; return }
+    let .Some(after_snap) = s.selected_snapshot.clone() else { assert false; return }
+    assert after_snap.thread.id == before_snap.thread.id
+    assert after_snap.turns.len() == before_snap.turns.len()
+
+    // Snapshot for the wrong thread id in the payload is ignored for selected thread.
+    let fx3 = anvil.shell.update(mut s, .SelectThread("thread-b"), frame)
+    let .Some(cmd3) = find_command(fx3, "snapshot") else { assert false; return }
+    let _ = anvil.shell.receive(mut s, reply_msg(cmd3.clone(), .Snapshot(snap_a.clone())), frame)
+    assert s.selected_snapshot is .None
+    assert s.snapshot_status == .Loading
+    let fx4 = anvil.shell.update(mut s, .SelectThread("thread-b"), frame)
+    let .Some(cmd4) = find_command(fx4, "snapshot") else { assert false; return }
+    let _ = anvil.shell.receive(mut s, reply_msg(cmd4, .Snapshot(snap_b.clone())), frame)
+    assert s.snapshot_status == .Ready
+    let .Some(vis) = s.selected_snapshot.clone() else { assert false; return }
+    assert vis.thread.id == "thread-b"
+}
+
+test "compact viewport bounds timeline and anchored composer without overflow" {
+    let snapshot = tl_long_snapshot("thread-compact", "Compact timeline", 14u64)
+    let h = harness_sized(tl_base_state(.Some("thread-compact"), .Some(snapshot)), 480.0, 400.0, false)
+    let w = open_scene(480.0, 400.0)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    let scope = anvil.shell.timeline_scope(h.state)
+    let scroll_id = timeline_scroll_id(scope.clone())
+    let .Some(scroll) = ui.Scene.rect_of(w, scroll_id) else { assert false; return }
+    let .Some(composer) = ui.Scene.rect_of(w, composer_region_id()) else { assert false; return }
+    let .Some(slot) = ui.Scene.rect_of(w, composer_slot_id()) else { assert false; return }
+    assert scroll.x >= -0.5 && scroll.x + scroll.w <= 480.5
+    assert scroll.y >= -0.5 && scroll.y + scroll.h <= 400.5
+    assert scroll.w > 0.0 && scroll.w <= 480.5
+    assert scroll.h > 40.0
+    assert scroll.y + scroll.h <= composer.y + 1.0
+    assert composer.x >= -0.5 && composer.x + composer.w <= 480.5
+    assert composer.y >= -0.5 && composer.y + composer.h <= 400.5
+    assert slot.w > 0.0 && slot.h > 0.0
+    assert_clean_layout(w)
+
+    // Jump control stays inside the compact viewport when following is detached.
+    let frame = h.frame.clone()
+    let _ = anvil.shell.update(mut h.state, .Activate { owner: .Shell, control: "scroll-at-bottom", value: "false" }, frame)
+    w.invalidate()
+    settle(mut w, h, mut sh)
+    let .Some(jump) = ui.Scene.rect_of(w, jump_id()) else { assert false; return }
+    assert jump.x >= -0.5 && jump.x + jump.w <= 480.5
+    assert jump.y >= -0.5 && jump.y + jump.h <= 400.5
+    assert_clean_layout(w)
+}
+
+test "timeline scene is zero-network, renders active path, slots, and both themes cleanly" {
+    for dark in [false, true] {
+        let h = harness_sized(anvil.shell.scene_timeline(), DEFAULT_W, DEFAULT_H, dark)
+        let frame = h.frame.clone()
+        let fx = anvil.shell.update(mut h.state, .Navigate(.Shell), frame)
+        assert fx.len() == 0u64
+        let scope = anvil.shell.timeline_scope(h.state)
+        let w = open_scene(DEFAULT_W, DEFAULT_H)
+        let sh = ui.FakeShell {}
+        settle(mut w, h, mut sh)
+        for id in ["turn-timeline-1", "turn-timeline-2", "turn-timeline-3", "turn-timeline-4"] {
+            assert ui.Scene.rect_of(w, turn_id_in_scope(scope.clone(), id)) is .Some(_)
+        }
+        assert ui.Scene.rect_of(w, turn_id_in_scope(scope.clone(), "turn-timeline-branch")) is .None
+        assert ui.Scene.rect_of(w, timeline_content_id(scope.clone()).child("snapshot-title")) is .Some(_)
+        assert ui.Scene.rect_of(w, composer_slot_id()) is .Some(_)
+        assert_clean_layout(w)
+        let nodes = w.node_count()
+        settle(mut w, h, mut sh)
+        assert w.node_count() == nodes
+    }
+}

@@ -1,0 +1,353 @@
+namespace anvil.tests.shell
+
+fn test_project(id: str, name: str) -> anvil.contracts.Project {
+    anvil.contracts.Project {
+        id: id.clone(),
+        user_id: "local",
+        name: name.clone(),
+        description: "",
+        custom_instructions: "",
+        created_at: "2026-12-01T00:00:00.000Z",
+        updated_at: "2026-12-01T00:00:00.000Z"
+    }
+}
+
+fn test_thread(id: str, title: str) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone(),
+        user_id: "local",
+        project_id: .None,
+        title: title.clone(),
+        memory_mode: .Full,
+        active_leaf_turn_id: .None,
+        created_at: "2026-12-16T10:00:00.000Z",
+        updated_at: "2026-12-16T10:00:00.000Z"
+    }
+}
+
+fn small_catalog(default_id: str) -> anvil.contracts.ModelCatalog {
+    let base = anvil.shell.models_catalog()
+    let models: Vec<anvil.contracts.ModelProfile> = []
+    for profile in base.models {
+        if profile.id == default_id || default_id == "auto" {
+            models.push(profile.clone())
+        }
+    }
+    if models.len() == 0u64 && default_id != "auto" {
+        for profile in base.models {
+            if profile.id == "opencode-go/glm-5" { models.push(profile.clone()) }
+        }
+    }
+    anvil.contracts.ModelCatalog {
+        default_model_id: default_id.clone(),
+        models: models,
+        skills: [],
+        quota: .None
+    }
+}
+
+test "first update dispatches startup once and shell renders before delayed replies" {
+    let s = anvil.shell.initial()
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let fx = anvil.shell.update(mut s, .Navigate(.Shell), frame)
+    assert fx.len() == 4u64
+    assert dispatch_count(fx) == 4u64
+    assert s.started
+    assert s.connection_status == .Connecting
+    assert s.health_status == .Loading
+    assert s.catalog_status == .Loading
+    assert s.projects_status == .Loading
+    assert s.threads_status == .Loading
+    assert s.health is .None
+    assert s.catalog is .None
+    assert s.pending.len() == 4u64
+    let .Some(health_cmd) = find_command(fx, "health") else { assert false; return }
+    assert health_cmd.owner == .Shell
+    assert health_cmd.key.scope.generation == 1u64
+    assert health_cmd.key.scope.server == anvil.contracts.default_server_url()
+    assert health_cmd.key.request_id == 1u64
+    assert health_cmd.op is .Health
+    let .Some(catalog_cmd) = find_command(fx, "models") else { assert false; return }
+    assert catalog_cmd.op is .Models
+    let .Some(projects_cmd) = find_command(fx, "projects") else { assert false; return }
+    assert projects_cmd.op is .Projects
+    let .Some(threads_cmd) = find_command(fx, "threads") else { assert false; return }
+    assert threads_cmd.op is .Threads
+
+    // Repeated intents never re-dispatch startup.
+    let fx2 = anvil.shell.update(mut s, .Tick(1.0), frame)
+    assert fx2.len() == 0u64
+    let fx3 = anvil.shell.update(mut s, .Navigate(.Shell), frame)
+    assert fx3.len() == 0u64
+}
+
+test "shell view renders before any reply and after gated startup replies" {
+    let h = harness(anvil.shell.scene_empty())
+    // scene_empty suppresses startup, so render its shell frame directly.
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    step_frame(mut w, h, mut sh)
+    assert w.node_count() > 20u64
+    assert ui.Scene.rect_of(w, sidebar_pane_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, model_trigger_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, theme_toggle_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, sidebar_toggle_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, status_region_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, retry_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, timeline_main_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, composer_region_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, composer_slot_id()) is .Some(_)
+    assert h.state.health_status == .Idle
+    assert h.state.pending.len() == 0u64
+    assert h.effects.len() == 0u64
+    assert_clean_layout(w)
+
+    // Live state: startup requested, replies are still delayed.
+    let live = anvil.shell.initial()
+    let h2 = harness(live)
+    let s = h2.state.clone()
+    let frame = h2.frame.clone()
+    let fx = anvil.shell.update(mut s, .Navigate(.Shell), frame)
+    h2.state = s
+    assert fx.len() == 4u64
+    let w2 = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh2 = ui.FakeShell {}
+    step_frame(mut w2, h2, mut sh2)
+    assert w2.node_count() > 20u64
+    assert ui.Scene.rect_of(w2, status_region_id()) is .Some(_)
+    assert h2.state.connection_status == .Connecting
+    assert h2.state.health_status == .Loading
+}
+
+test "catalog threads projects and health apply independently and one failure keeps completed data" {
+    let s = anvil.shell.initial()
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let fx = anvil.shell.update(mut s, .Navigate(.Shell), frame)
+    let .Some(health_cmd) = find_command(fx, "health") else { assert false; return }
+    let .Some(catalog_cmd) = find_command(fx, "models") else { assert false; return }
+    let .Some(projects_cmd) = find_command(fx, "projects") else { assert false; return }
+    let .Some(threads_cmd) = find_command(fx, "threads") else { assert false; return }
+
+    let _ = anvil.shell.receive(mut s, reply_msg(health_cmd, .Health(anvil.contracts.Health { ok: true, version: "2.0.0" })), frame)
+    let _ = anvil.shell.receive(mut s, reply_msg(catalog_cmd, .Models(small_catalog("catalog-default"))), frame)
+    let _ = anvil.shell.receive(mut s, reply_msg(projects_cmd, .Failed(anvil.contracts.Fault { kind: .Transport, message: "projects list failed" })), frame)
+    let _ = anvil.shell.receive(mut s, reply_msg(threads_cmd, .Threads(anvil.contracts.ThreadsResponse { threads: [test_thread("thread-ok", "Thread ok")] })), frame)
+
+    assert s.health is .Some(_)
+    assert s.health_status == .Ready
+    assert s.catalog is .Some(_)
+    assert s.catalog_status == .Ready
+    assert s.projects is .None
+    assert s.projects_status == .Failed
+    assert s.projects_error == "projects list failed"
+    assert s.threads is .Some(_)
+    assert s.threads_status == .Ready
+    assert s.connection_status == .Connected
+    assert s.pending.len() == 0u64
+    assert anvil.shell.health_label(s).contains("Health: Ready (v2.0.0")
+    assert anvil.shell.catalog_label(s).contains("Catalog: Ready (default catalog-default, 1 models)")
+    assert anvil.shell.projects_label(s).contains("Projects: Error")
+    assert anvil.shell.projects_label(s).contains("projects list failed")
+    assert anvil.shell.threads_label(s).contains("Threads: Ready (1 cached)")
+    assert !anvil.shell.projects_label(s).contains("Projects: Ready")
+    // Initial catalog reply seeds the server default when no selection exists.
+    assert anvil.shell.selected_model_request_id(s) == "catalog-default"
+}
+
+test "newer user model selection is preserved when older catalog reply arrives" {
+    let s = anvil.shell.initial()
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let fx = anvil.shell.update(mut s, .Navigate(.Shell), frame)
+    let .Some(catalog_cmd) = find_command(fx, "models") else { assert false; return }
+    let _ = anvil.shell.update(mut s, .Activate { owner: .Shell, control: "model-select", value: "user-selected" }, frame)
+    assert s.selection_seq == 1u64
+    assert anvil.shell.selected_model_request_id(s) == "user-selected"
+    let _ = anvil.shell.receive(mut s, reply_msg(catalog_cmd, .Models(small_catalog("server-default"))), frame)
+    assert s.catalog is .Some(_)
+    assert s.catalog_status == .Ready
+    assert anvil.shell.selected_model_request_id(s) == "user-selected"
+    assert s.selection_seq == 1u64
+    assert anvil.shell.selected_model_label(s).contains("Selected model: user-selected")
+}
+
+test "retry cancels pending requests, reconnects and ignores old replies" {
+    let s = anvil.shell.initial()
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let fx = anvil.shell.update(mut s, .Navigate(.Shell), frame)
+    let old = fx.clone()
+    let .Some(old_health) = find_command(old.clone(), "health") else { assert false; return }
+    let .Some(old_catalog) = find_command(old.clone(), "models") else { assert false; return }
+    let fx_retry = anvil.shell.update(mut s, .Activate { owner: .Shell, control: "retry-connection", value: "" }, frame)
+    assert cancel_count(fx_retry) == 4u64
+    assert dispatch_count(fx_retry) == 4u64
+    assert s.pending.len() == 4u64
+    assert s.connection_status == .Connecting
+    assert s.health_status == .Loading
+    let .Some(new_health) = find_command(fx_retry, "health") else { assert false; return }
+    assert new_health.key.request_id > old_health.key.request_id
+
+    // Late replies for the retired pending keys are ignored.
+    let fx_late = anvil.shell.receive(mut s, reply_msg(old_health, .Health(anvil.contracts.Health { ok: true, version: "old" })), frame)
+    assert fx_late.len() == 0u64
+    assert s.health is .None
+    assert s.health_status == .Loading
+    assert s.pending.len() == 4u64
+
+    let .Some(new_catalog) = find_command(fx_retry, "models") else { assert false; return }
+    let _ = anvil.shell.receive(mut s, reply_msg(old_catalog, .Models(small_catalog("old-default"))), frame)
+    assert s.catalog is .None
+    let _ = anvil.shell.receive(mut s, reply_msg(new_health, .Health(anvil.contracts.Health { ok: true, version: "new" })), frame)
+    let _ = anvil.shell.receive(mut s, reply_msg(new_catalog, .Models(small_catalog("new-default"))), frame)
+    assert s.health is .Some(_)
+    assert s.connection_status == .Connected
+    assert s.catalog is .Some(_)
+    assert s.pending.len() == 2u64
+}
+
+test "server or generation change retires cached state and rejects previous-server replies" {
+    let s = anvil.shell.initial()
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let fx = anvil.shell.update(mut s, .Navigate(.Shell), frame)
+    let .Some(old_health) = find_command(fx, "health") else { assert false; return }
+    // Complete one list so we can prove server-scoped state is cleared on endpoint change.
+    let .Some(old_threads) = find_command(fx, "threads") else { assert false; return }
+    let _ = anvil.shell.receive(mut s, reply_msg(old_threads, .Threads(anvil.contracts.ThreadsResponse { threads: [test_thread("old-thread", "Old")] })), frame)
+    assert s.threads is .Some(_)
+
+    let frame2 = anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope { server: "http://127.0.0.1:3002", generation: 2u64 },
+        now_seconds: 1.0,
+        width: DEFAULT_W,
+        height: DEFAULT_H,
+        dark: false
+    }
+    let fx2 = anvil.shell.update(mut s, .Tick(1.0), frame2)
+    assert cancel_count(fx2) == 3u64
+    assert dispatch_count(fx2) == 4u64
+    assert s.server == "http://127.0.0.1:3002"
+    assert s.generation == 2u64
+    assert s.threads is .None
+    assert s.health is .None
+    let .Some(old_gen_reply) = find_command(fx, "health") else { assert false; return }
+    let fx_stale = anvil.shell.receive(mut s, reply_msg(old_gen_reply, .Health(anvil.contracts.Health { ok: true, version: "old-gen" })), frame2)
+    assert fx_stale.len() == 0u64
+    assert s.health is .None
+    assert s.connection_status == .Connecting
+    let .Some(new_health_cmd) = find_command(fx2, "health") else { assert false; return }
+    assert new_health_cmd.key.scope.generation == 2u64
+    assert new_health_cmd.key.scope.server == "http://127.0.0.1:3002"
+
+    // A message whose key claims another server cannot touch the pending request either.
+    let forged = reply_msg(old_health, .Health(anvil.contracts.Health { ok: true, version: "forged" }))
+    forged.key.request_id = new_health_cmd.key.request_id
+    forged.key.scope.server = "http://127.0.0.1:3001"
+    let fx_forged = anvil.shell.receive(mut s, forged, frame2)
+    assert fx_forged.len() == 0u64
+    assert s.health is .None
+    assert s.pending.len() == 4u64
+    let _ = anvil.shell.receive(mut s, reply_msg(new_health_cmd, .Health(anvil.contracts.Health { ok: true, version: "new-gen" })), frame2)
+    assert s.health is .Some(_)
+    assert s.connection_status == .Connected
+}
+
+test "offline scene is zero-network, renders cached data and error, and retry re-issues startup" {
+    let s = anvil.shell.scene_offline()
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    let fx = anvil.shell.update(mut s, .Navigate(.Shell), frame)
+    assert fx.len() == 0u64
+    assert s.connection_status == .Offline
+    assert anvil.shell.connection_label(s) == "Connection: Offline"
+    assert anvil.shell.server_label(s) == "Server: http://127.0.0.1:3001"
+    assert anvil.shell.projects_label(s).contains("Projects: Error")
+    assert anvil.shell.projects_label(s).contains("connection refused")
+    assert anvil.shell.threads_label(s) == "Threads: Ready (1 cached)"
+    assert anvil.shell.catalog_label(s) == "Catalog: Ready (default local-cached-model, 1 models)"
+    assert anvil.shell.selected_model_request_id(s) == "local-cached-model"
+
+    let h = harness(s)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    assert w.node_count() > 20u64
+    assert ui.Scene.rect_of(w, retry_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, sidebar_pane_id()) is .Some(_)
+    assert_clean_layout(w)
+
+    // Clicking Retry leaves the suppressed scene state and issues startup requests.
+    click_id(mut w, mut h, mut sh, retry_id())
+    assert dispatch_count(h.effects) == 4u64
+    assert h.state.connection_status == .Connecting
+    assert !h.state.suppressed
+    assert h.state.pending.len() == 4u64
+}
+
+test "catalog refresh falls back to server default or Auto with explicit notice" {
+    let s = anvil.shell.scene_models()
+    s.model_picker_open = false
+    let frame = frame_for(DEFAULT_W, DEFAULT_H, false)
+    // Simulate a refresh by issuing a fresh catalog request through retry.
+    let fx = anvil.shell.update(mut s, .Activate { owner: .Shell, control: "retry-connection", value: "" }, frame)
+    let .Some(catalog_cmd) = find_command(fx, "models") else { assert false; return }
+    // Same default id must exist to be a valid fallback.
+    let refreshed = anvil.contracts.ModelCatalog {
+        default_model_id: "github-copilot/gpt-5.1",
+        models: [],
+        skills: [],
+        quota: .None
+    }
+    for profile in anvil.shell.models_catalog().models {
+        if profile.id != "opencode-go/deepseek-v4.1-flash" {
+            refreshed.models.push(profile.clone())
+        }
+    }
+    let _ = anvil.shell.receive(mut s, reply_msg(catalog_cmd, .Models(refreshed)), frame)
+    assert anvil.shell.selected_model_request_id(s) == "github-copilot/gpt-5.1"
+    let notice = anvil.shell.model_fallback_text(s)
+    assert notice.contains("opencode-go/deepseek-v4.1-flash")
+    assert notice.contains("github-copilot/gpt-5.1")
+    let trigger_label = anvil.shell.model_trigger_label(s)
+    assert trigger_label.contains("GPT 5.1")
+    assert trigger_label.contains("Server default")
+    // Explicit selection clears the fallback notice.
+    let _ = anvil.shell.update(mut s, .Activate { owner: .Shell, control: "model-select", value: "auto" }, frame)
+    assert anvil.shell.selected_model_request_id(s) == "auto"
+    assert s.model_fallback_notice is .None
+
+    // Missing server default falls back to Auto.
+    let s2 = anvil.shell.scene_models()
+    s2.model_picker_open = false
+    let fx2 = anvil.shell.update(mut s2, .Activate { owner: .Shell, control: "retry-connection", value: "" }, frame)
+    let .Some(catalog_cmd2) = find_command(fx2, "models") else { assert false; return }
+    let missing_default = anvil.contracts.ModelCatalog {
+        default_model_id: "missing-default",
+        models: [],
+        skills: [],
+        quota: .None
+    }
+    for profile in anvil.shell.models_catalog().models {
+        if profile.id == "opencode-go/glm-5" { missing_default.models.push(profile.clone()) }
+    }
+    let _ = anvil.shell.receive(mut s2, reply_msg(catalog_cmd2, .Models(missing_default)), frame)
+    assert anvil.shell.selected_model_request_id(s2) == "auto"
+    let notice2 = anvil.shell.model_fallback_text(s2)
+    assert notice2.contains("switched to auto")
+    assert notice2.contains("opencode-go/deepseek-v4.1-flash")
+}
+
+test "empty catalog renders Auto with an explicit empty state" {
+    let s = anvil.shell.scene_models()
+    let empty_catalog = anvil.contracts.ModelCatalog { default_model_id: "auto", models: [], skills: [], quota: .None }
+    s.catalog = .Some(empty_catalog)
+    s.selected_model = .Some(.Auto)
+    s.model_picker_open = true
+    let h = harness(s)
+    let w = open_scene(DEFAULT_W, DEFAULT_H)
+    let sh = ui.FakeShell {}
+    settle(mut w, h, mut sh)
+    assert anvil.shell.picker_option_keys(h.state).len() == 1u64
+    assert ui.Scene.rect_of(w, auto_option_id()) is .Some(_)
+    assert ui.Scene.rect_of(w, picker_list_id().child("model-picker-empty")) is .Some(_)
+    assert ui.Scene.rect_of(w, profile_option_id("opencode-go", "opencode-go/glm-5")) is .None
+    assert anvil.shell.selected_model_request_id(h.state) == "auto"
+    assert_clean_layout(w)
+}
