@@ -1,0 +1,318 @@
+namespace anvil.tests.files
+
+// Shared deterministic harness for the files-lane tests. Synthetic data only.
+
+pub const SERVER: str = "http://127.0.0.1:3001"
+
+pub struct ViewApp {
+    pub s: anvil.files.State
+    pub frame: anvil.contracts.FrameContext
+    pub effects: Vec<anvil.contracts.Effect> = []
+    pub actions: Vec<str> = []
+    pub clicks: u64 = 0
+}
+
+pub fn scope_with(
+    server: str,
+    generation: u64,
+    project_id: Option<str>,
+    thread_id: Option<str>,
+) -> anvil.contracts.Scope {
+    anvil.contracts.Scope {
+        server: server.clone()
+        generation: generation
+        project_id: project_id.clone()
+        thread_id: thread_id.clone()
+        private: false
+    }
+}
+
+pub fn frame_for(
+    server: str,
+    generation: u64,
+    project_id: Option<str>,
+    thread_id: Option<str>,
+    dark: bool,
+    width: f32,
+    height: f32,
+) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: scope_with(server, generation, project_id, thread_id)
+        now_seconds: 0.0
+        width: width
+        height: height
+        dark: dark
+    }
+}
+
+pub fn thread_frame(thread_id: Option<str>) -> anvil.contracts.FrameContext {
+    frame_for(SERVER, 1u64, .Some("project-1"), thread_id, false, 1024.0, 720.0)
+}
+
+pub fn new_state(frame: anvil.contracts.FrameContext) -> anvil.files.State {
+    let s = anvil.files.initial()
+    anvil.files.sync_context(mut s, frame)
+    s
+}
+
+pub fn record(
+    id: str,
+    filename: str,
+    thread_id: Option<str>,
+    turn_id: Option<str>,
+    size_bytes: u64,
+) -> anvil.contracts.AttachmentRecord {
+    anvil.contracts.AttachmentRecord {
+        id: id.clone()
+        thread_id: thread_id.clone()
+        turn_id: turn_id.clone()
+        filename: filename.clone()
+        mime_type: anvil.files.mime_for_filename(filename.clone())
+        size_bytes: size_bytes
+        kind: .Text
+        created_at: "2026-12-17T10:00:00.000Z"
+    }
+}
+
+pub fn incoming(
+    filename: str,
+    mime_type: str,
+    bytes: Vec<u8>,
+) -> anvil.files.IncomingFile {
+    anvil.files.IncomingFile {
+        path: filename.clone()
+        filename: filename.clone()
+        mime_type: mime_type.clone()
+        size_bytes: bytes.len()
+        bytes: bytes.clone()
+    }
+}
+
+pub fn text_incoming(filename: str, text: str) -> anvil.files.IncomingFile {
+    incoming(filename, anvil.files.mime_for_filename(filename.clone()), std.bytes.of_str(text))
+}
+
+pub fn commands(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Command> {
+    let out: Vec<anvil.contracts.Command> = []
+    for i in 0..effects.len() {
+        match move effects[i].clone() {
+            .Dispatch(command) => out.push(command)
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn reply_to(command: anvil.contracts.Command, reply: anvil.contracts.Reply) -> anvil.contracts.BackendMsg {
+    anvil.contracts.BackendMsg {
+        key: command.key.clone()
+        owner: command.owner
+        reply: reply.clone()
+    }
+}
+
+pub fn fault_http(status: u16, message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault {
+        kind: .Http
+        message: message.clone()
+        http_status: .Some(status)
+    }
+}
+
+pub fn fault_kind(kind: anvil.contracts.FaultKind, message: str) -> anvil.contracts.Fault {
+    anvil.contracts.Fault { kind: kind, message: message.clone() }
+}
+
+pub fn upload_parts(
+    command: anvil.contracts.Command,
+) -> Option<(anvil.contracts.RequestKey, str, str, Vec<u8>)> {
+    let key = command.key.clone()
+    match move command.op.clone() {
+        .Upload { filename, mime, bytes } => .Some((key, filename.clone(), mime.clone(), bytes.clone()))
+        _ => .None
+    }
+}
+
+pub fn upload_commands(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Command> {
+    let out: Vec<anvil.contracts.Command> = []
+    let found = commands(effects)
+    for i in 0..found.len() {
+        if found[i].op is .Upload { .. } { out.push(found[i].clone()) }
+    }
+    out
+}
+
+pub fn delete_commands(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Command> {
+    let out: Vec<anvil.contracts.Command> = []
+    let found = commands(effects)
+    for i in 0..found.len() {
+        if found[i].op is .DeleteAttachment { } { out.push(found[i].clone()) }
+    }
+    out
+}
+
+pub fn snapshot_commands(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Command> {
+    let out: Vec<anvil.contracts.Command> = []
+    let found = commands(effects)
+    for i in 0..found.len() {
+        if found[i].op is .Snapshot { } { out.push(found[i].clone()) }
+    }
+    out
+}
+
+pub fn download_commands(effects: Vec<anvil.contracts.Effect>) -> Vec<anvil.contracts.Command> {
+    let out: Vec<anvil.contracts.Command> = []
+    let found = commands(effects)
+    for i in 0..found.len() {
+        if found[i].op is .Download { } { out.push(found[i].clone()) }
+    }
+    out
+}
+
+pub fn complete_upload(
+    mut s: anvil.files.State,
+    frame: anvil.contracts.FrameContext,
+    command: anvil.contracts.Command,
+    attachment: anvil.contracts.AttachmentRecord,
+) {
+    let msg = reply_to(command, .Attachment(attachment.clone()))
+    let _ = anvil.files.receive(mut s, msg, frame)
+}
+
+pub fn find_entry(entries: Vec<anvil.files.StagedAttachment>, filename: str) -> Option<anvil.files.StagedAttachment> {
+    for i in 0..entries.len() {
+        if entries[i].filename == filename { return .Some(entries[i].clone()) }
+    }
+    .None
+}
+
+pub fn by_id(entries: Vec<anvil.files.StagedAttachment>, local_id: str) -> Option<anvil.files.StagedAttachment> {
+    for i in 0..entries.len() {
+        if entries[i].local_id == local_id { return .Some(entries[i].clone()) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// View harness
+// ---------------------------------------------------------------------------
+
+pub fn view_app(s: anvil.files.State, frame: anvil.contracts.FrameContext) -> ViewApp {
+    ViewApp { s: s.clone(), frame: frame.clone() }
+}
+
+pub fn view_draw(app: ViewApp, mut v: ui.View<anvil.contracts.Intent>) {
+    anvil.files.view(app.s.clone(), app.frame.clone(), mut v)
+}
+
+pub fn view_on(
+    mut app: ViewApp,
+    move intent: anvil.contracts.Intent,
+    move cmds: ui.Cmds<anvil.contracts.Intent>,
+) -> ui.Cmds<anvil.contracts.Intent> {
+    app.actions.push("activate".clone())
+    app.clicks += 1u64
+    let frame = app.frame.clone()
+    let effects = anvil.files.update(mut app.s, intent, frame)
+    for i in 0..effects.len() { app.effects.push(effects[i].clone()) }
+    move cmds
+}
+
+pub fn scene_step(
+    mut w: ui.Scene<anvil.contracts.Intent>,
+    app: ViewApp,
+    mut sh: ui.FakeShell,
+) {
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+}
+
+pub fn scene_open(
+    app: ViewApp,
+    width: f32,
+    height: f32,
+) -> (ui.Scene<anvil.contracts.Intent>, ui.FakeShell) {
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, width, height)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, view_draw)
+    (w, sh)
+}
+
+pub fn click_id(
+    mut w: ui.Scene<anvil.contracts.Intent>,
+    mut app: ViewApp,
+    id: ui.Id,
+) {
+    let .Some(rect) = w.rect_of(id) else { return }
+    let x = rect.x + rect.w * 0.5
+    let y = rect.y + rect.h * 0.5
+    w.input_with(mut app, .Move { x: x, y: y }, view_draw, view_on)
+    w.input_with(mut app, .Down { x: x, y: y }, view_draw, view_on)
+    w.input_with(mut app, .Up { x: x, y: y }, view_draw, view_on)
+}
+
+pub fn click_key(
+    mut w: ui.Scene<anvil.contracts.Intent>,
+    mut app: ViewApp,
+    id: ui.Id,
+) {
+    w.input_with(mut app, .Activate { id: id }, view_draw, view_on)
+}
+
+pub fn root_id() -> ui.Id { ui.Id.root().child("files-root") }
+
+pub fn attach_id() -> ui.Id {
+    root_id().child("files-actions").child(anvil.files.COMPOSER_ATTACH_KEY)
+}
+
+pub fn send_id() -> ui.Id {
+    root_id().child("files-actions").child(anvil.files.COMPOSER_SEND_KEY)
+}
+
+pub fn chip_id(local_id: str) -> ui.Id {
+    root_id()
+        .child(anvil.files.COMPOSER_ATTACHMENTS_KEY)
+        .child(anvil.files.composer_attachment_key(local_id))
+}
+
+pub fn chip_filename_id(local_id: str) -> ui.Id {
+    let key = anvil.files.composer_attachment_key(local_id)
+    chip_id(local_id).child("${key}-info").child("${key}-filename")
+}
+
+pub fn chip_status_id(local_id: str) -> ui.Id {
+    let key = anvil.files.composer_attachment_key(local_id)
+    chip_id(local_id).child("${key}-info").child("${key}status")
+}
+
+pub fn chip_retry_id(local_id: str) -> ui.Id {
+    chip_id(local_id).child(anvil.files.attachment_retry_key(local_id))
+}
+
+pub fn chip_remove_id(local_id: str) -> ui.Id {
+    chip_id(local_id).child(anvil.files.attachment_remove_key(local_id))
+}
+
+pub fn saved_row_id(turn_scope: str, id: str) -> ui.Id {
+    root_id()
+        .child("timeline-attachments-scene")
+        .child(anvil.files.saved_attachment_key(turn_scope, id))
+}
+
+pub fn saved_filename_id(turn_scope: str, id: str) -> ui.Id {
+    let row_key = anvil.files.saved_attachment_key(turn_scope, id)
+    saved_row_id(turn_scope, id).child("${row_key}-info").child("${row_key}-filename")
+}
+
+pub fn saved_meta_id(turn_scope: str, id: str) -> ui.Id {
+    let row_key = anvil.files.saved_attachment_key(turn_scope, id)
+    saved_row_id(turn_scope, id).child("${row_key}-info").child("${row_key}-meta")
+}
+
+pub fn saved_download_id(turn_scope: str, id: str) -> ui.Id {
+    saved_row_id(turn_scope, id).child(anvil.files.saved_attachment_download_key(turn_scope, id))
+}
+
+pub fn saved_status_id(turn_scope: str, id: str) -> ui.Id {
+    saved_row_id(turn_scope, id).child(anvil.files.saved_attachment_status_key(turn_scope, id))
+}

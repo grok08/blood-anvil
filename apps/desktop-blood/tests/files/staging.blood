@@ -1,0 +1,234 @@
+namespace anvil.tests.files
+
+// 07.03: chips, scoped submit blocking, retry and at-most-once unlinked cleanup.
+
+fn stage_one(
+    mut s: anvil.files.State,
+    frame: anvil.contracts.FrameContext,
+    filename: str,
+    text: str,
+) -> anvil.contracts.Command {
+    let effects = anvil.files.accept_candidates(mut s, frame, [
+        incoming(filename, anvil.files.mime_for_filename(filename.clone()), std.bytes.of_str(text))
+    ])
+    let commands = upload_commands(effects)
+    assert commands.len() == 1u64
+    commands[0].clone()
+}
+
+fn stage_ready(
+    mut s: anvil.files.State,
+    frame: anvil.contracts.FrameContext,
+    filename: str,
+    text: str,
+    record: anvil.contracts.AttachmentRecord,
+) -> (str, anvil.contracts.Command) {
+    let command = stage_one(mut s, frame, filename, text)
+    let entries = anvil.files.current_entries(s, frame)
+    let local_id = entries[entries.len() - 1u64].local_id.clone()
+    complete_upload(mut s, frame, command.clone(), record)
+    (local_id, command)
+}
+
+test "failed upload then retry succeeds with same chip identity" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let command = stage_one(mut s, frame, "retry.txt", "retry-bytes")
+    let failed = reply_to(command.clone(), .Failed(fault_http(500u16, "server error")))
+    let _ = anvil.files.receive(mut s, failed, frame)
+    let entries = anvil.files.current_entries(s, frame)
+    assert entries.len() == 1u64
+    assert entries[0].status == .Error
+    let .Some(message) = entries[0].error.clone() else { assert false; return }
+    assert message.contains("server")
+    let local_id = entries[0].local_id.clone()
+    // Retry keeps identity and re-sends the stored bytes.
+    let retry_effects = anvil.files.request_retry(mut s, frame, local_id.clone())
+    let retry_commands = upload_commands(retry_effects)
+    assert retry_commands.len() == 1u64
+    let .Some(parts) = upload_parts(retry_commands[0].clone()) else { assert false; return }
+    assert parts.1 == "retry.txt"
+    assert parts.3 == std.bytes.of_str("retry-bytes")
+    assert anvil.files.current_entries(s, frame)[0].status == .Uploading
+    complete_upload(mut s, frame, retry_commands[0].clone(), record("att-retry", "retry.txt", .Some("thread-a"), .None, 11u64))
+    let ready = anvil.files.current_entries(s, frame)
+    assert ready.len() == 1u64
+    assert ready[0].local_id == local_id
+    assert ready[0].status == .Ready
+    assert ready[0].error is .None && ready[0].delete_error is .None
+    assert ready[0].record is .Some(rec) && rec.id == "att-retry"
+}
+
+test "removing during upload cleans up delayed success once without resurrecting" {
+    let frame = thread_frame(.Some("thread-a"))
+    let frame_b = thread_frame(.Some("thread-b"))
+    let s = new_state(frame)
+    let command = stage_one(mut s, frame, "delayed.txt", "delayed-bytes")
+    let entries = anvil.files.current_entries(s, frame)
+    let local_id = entries[0].local_id.clone()
+    assert anvil.files.has_unresolved(s, frame)
+    assert !anvil.files.can_submit(s, frame)
+    let remove_effects = anvil.files.request_remove(mut s, frame, local_id.clone())
+    assert remove_effects.is_empty()
+    assert anvil.files.current_entries(s, frame).is_empty()
+    assert s.pending_deletes.is_empty()
+    // Delayed success now issues cleanup for the returned record exactly once.
+    let delayed = reply_to(command.clone(), .Attachment(record("att-delayed", "delayed.txt", .Some("thread-a"), .None, 13u64)))
+    let cleanup = anvil.files.receive(mut s, delayed, frame)
+    let deletes = delete_commands(cleanup)
+    assert deletes.len() == 1u64
+    assert deletes[0].key.entity == "att-delayed"
+    assert s.cleanup_issued.contains("att-delayed")
+    let ack = reply_to(deletes[0].clone(), .Flag(true))
+    let _ = anvil.files.receive(mut s, ack, frame)
+    assert s.pending_deletes.is_empty() && s.pending_uploads.is_empty()
+    assert anvil.files.current_entries(s, frame).is_empty()
+    // Switching away and back never revives it or re-issues cleanup.
+    assert anvil.files.current_entries(s, frame_b).is_empty()
+    assert anvil.files.current_entries(s, frame).is_empty()
+    let second = anvil.files.request_remove(mut s, frame, local_id)
+    assert second.is_empty()
+    assert s.cleanup_issued.contains("att-delayed")
+}
+
+test "linked record is never deleted" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let (local_id, _command) = stage_ready(
+        mut s,
+        frame,
+        "linked.txt",
+        "linked-bytes",
+        record("att-linked", "linked.txt", .Some("thread-a"), .Some("turn-1"), 12u64),
+    )
+    let entries = anvil.files.current_entries(s, frame)
+    assert anvil.files.is_linked(entries[0].clone())
+    let effects = anvil.files.request_remove(mut s, frame, local_id.clone())
+    assert effects.is_empty()
+    assert anvil.files.current_entries(s, frame).len() == 1u64
+    let entry = anvil.files.current_entries(s, frame)[0].clone()
+    assert entry.status == .Ready
+    assert entry.delete_error is .Some(message) && message.contains("linked")
+    assert s.cleanup_issued.is_empty()
+}
+
+test "linked file 409 keeps chip and cleanup is issued once" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let (local_id, _command) = stage_ready(
+        mut s,
+        frame,
+        "conflict.txt",
+        "conflict-bytes",
+        record("att-conflict", "conflict.txt", .Some("thread-a"), .None, 14u64),
+    )
+    let delete_effects = anvil.files.request_remove(mut s, frame, local_id.clone())
+    let deletes = delete_commands(delete_effects)
+    assert deletes.len() == 1u64
+    assert anvil.files.current_entries(s, frame)[0].removing
+    let conflict = reply_to(deletes[0].clone(), .Failed(fault_http(409u16, "linked")))
+    let _ = anvil.files.receive(mut s, conflict, frame)
+    let entry = anvil.files.current_entries(s, frame)[0].clone()
+    assert entry.status == .Ready
+    assert !entry.removing
+    assert entry.delete_error is .Some(message) && message.contains("linked")
+    assert entry.record is .Some(_)
+    let second = anvil.files.request_remove(mut s, frame, local_id)
+    assert second.is_empty()
+    assert s.cleanup_issued.contains("att-conflict")
+}
+
+test "deletion failure keeps chip and cleanup is issued once" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let (local_id, _command) = stage_ready(
+        mut s,
+        frame,
+        "keepme.txt",
+        "keep-bytes",
+        record("att-keep", "keepme.txt", .Some("thread-a"), .None, 10u64),
+    )
+    let delete_effects = anvil.files.request_remove(mut s, frame, local_id.clone())
+    let deletes = delete_commands(delete_effects)
+    assert deletes.len() == 1u64
+    let failed = reply_to(deletes[0].clone(), .Failed(fault_http(500u16, "boom")))
+    let _ = anvil.files.receive(mut s, failed, frame)
+    let entry = anvil.files.current_entries(s, frame)[0].clone()
+    assert entry.status == .Ready
+    assert !entry.removing
+    assert entry.delete_error is .Some(message) && message.contains("Could not remove")
+    let second = anvil.files.request_remove(mut s, frame, local_id)
+    assert second.is_empty()
+    assert s.cleanup_issued.contains("att-keep")
+}
+
+test "ready unlinked remove issues cleanup once and retires chip on success" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let (local_id, _command) = stage_ready(
+        mut s,
+        frame,
+        "ready.txt",
+        "ready-bytes",
+        record("att-ready", "ready.txt", .Some("thread-a"), .None, 11u64),
+    )
+    let first = anvil.files.request_remove(mut s, frame, local_id.clone())
+    let deletes = delete_commands(first)
+    assert deletes.len() == 1u64
+    assert anvil.files.current_entries(s, frame)[0].removing
+    let second = anvil.files.request_remove(mut s, frame, local_id.clone())
+    assert second.is_empty()
+    let ack = reply_to(deletes[0].clone(), .Flag(true))
+    let _ = anvil.files.receive(mut s, ack, frame)
+    assert anvil.files.current_entries(s, frame).is_empty()
+    assert s.pending_deletes.is_empty()
+    assert s.cleanup_issued.contains("att-ready")
+}
+
+test "switching threads keeps queue scoped and submit gate scoped" {
+    let frame_a = thread_frame(.Some("thread-a"))
+    let frame_b = thread_frame(.Some("thread-b"))
+    let s = new_state(frame_a)
+    let command = stage_one(mut s, frame_a, "scoped.txt", "scoped-bytes")
+    assert !anvil.files.can_submit(s, frame_a)
+    assert anvil.files.current_entries(s, frame_b).is_empty()
+    assert anvil.files.can_submit(s, frame_b)
+    // A's unresolved upload must not block B; late success stays in A.
+    complete_upload(mut s, frame_a, command.clone(), record("att-scoped", "scoped.txt", .Some("thread-a"), .None, 12u64))
+    assert anvil.files.current_entries(s, frame_b).is_empty()
+    let a_entries = anvil.files.current_entries(s, frame_a)
+    assert a_entries.len() == 1u64 && a_entries[0].status == .Ready
+    assert anvil.files.can_submit(s, frame_a)
+    let remove = anvil.files.request_remove(mut s, frame_a, a_entries[0].local_id.clone())
+    let deletes = delete_commands(remove)
+    assert deletes.len() == 1u64
+    let ack = reply_to(deletes[0].clone(), .Flag(true))
+    let _ = anvil.files.receive(mut s, ack, frame_a)
+    assert anvil.files.current_entries(s, frame_a).is_empty()
+}
+
+test "staging scene renders linked, failed and actionable chip states" {
+    let frame = anvil.files.scene_frame(false, 1024.0, 720.0)
+    let app = view_app(anvil.files.scene_staging(), frame)
+    let (w, _sh) = scene_open(app, 1024.0, 720.0)
+    for id in ["local-att-1", "local-att-2", "local-att-3", "local-att-4"] {
+        assert w.rect_of(chip_id(id)) is .Some(_)
+        assert w.rect_of(chip_remove_id(id)) is .Some(_)
+    }
+    assert w.rect_of(chip_retry_id("local-att-4")) is .Some(_)
+    assert w.rect_of(chip_retry_id("local-att-1")) is .None
+    assert w.a11y.speak(chip_retry_id("local-att-4")).contains("Retry")
+    let linked_remove = w.a11y.speak(chip_remove_id("local-att-2"))
+    assert linked_remove.contains("dimmed")
+    assert w.a11y.speak(chip_status_id("local-att-2")).contains("Already linked")
+    assert w.a11y.speak(chip_status_id("local-att-1")).contains("Could not remove")
+    assert w.a11y.speak(send_id()).contains("dimmed")
+    // Clicking Retry on the failed chip dispatches a fresh upload command.
+    let app2 = view_app(anvil.files.scene_staging(), frame)
+    let (w2, _sh2) = scene_open(app2, 1024.0, 720.0)
+    click_key(mut w2, mut app2, chip_retry_id("local-att-4"))
+    // The scene failed chip has no stored bytes, so retry stays a failed chip
+    // with an explicit error instead of inventing bytes.
+    let entry = by_id(anvil.files.current_entries(app2.s, frame), "local-att-4")
+    assert entry is .Some(e) && e.status == .Error
+}

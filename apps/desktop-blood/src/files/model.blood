@@ -1,0 +1,555 @@
+namespace anvil.files
+
+// Files lane: attachment staging, upload/removal, submission snapshots and
+// explicit downloads for 07.02-07.04. Pure state and helpers live here; the
+// dispatcher lives in update.blood and the native Blood view in view.blood.
+
+@derive(Copy, Eq)
+pub enum AttachmentStageStatus { Uploading, Ready, Error }
+
+@derive(Copy, Eq)
+pub enum SubmissionKind { Start, Steer }
+
+pub struct StagedAttachment {
+    pub local_id: str
+    pub draft_key: str
+    pub thread_id: Option<str> = .None
+    pub filename: str
+    pub mime_type: str = "application/octet-stream"
+    pub size_bytes: u64 = 0
+    pub status: AttachmentStageStatus = .Uploading
+    pub record: Option<anvil.contracts.AttachmentRecord> = .None
+    pub error: Option<str> = .None
+    pub removing: bool = false
+    pub delete_error: Option<str> = .None
+}
+
+pub struct AttachmentSubmissionSnapshot {
+    pub local_ids: Vec<str> = []
+    pub records: Vec<anvil.contracts.AttachmentRecord> = []
+}
+
+/// One file offered by the native picker, the drop target, or a deterministic
+/// test double. `missing`, `is_dir`, `not_file` and `read_error` let validation
+/// reject a path before any upload command is dispatched.
+pub struct IncomingFile {
+    pub path: str = ""
+    pub filename: str = ""
+    pub mime_type: str = ""
+    pub size_bytes: u64 = 0
+    pub bytes: Vec<u8> = []
+    pub missing: bool = false
+    pub is_dir: bool = false
+    pub not_file: bool = false
+    pub read_error: Option<str> = .None
+}
+
+pub struct UploadTarget {
+    pub local_id: str
+    pub draft_key: str
+}
+
+pub struct DeleteTarget {
+    pub local_id: Option<str> = .None
+    pub draft_key: Option<str> = .None
+    pub attachment_id: str
+}
+
+pub struct PendingSubmission {
+    pub client_message_id: str
+    pub draft_key: str
+    pub target_thread_id: Option<str> = .None
+    pub local_ids: Vec<str> = []
+    pub records: Vec<anvil.contracts.AttachmentRecord> = []
+    pub kind: SubmissionKind = .Start
+}
+
+pub struct ReconcileWatch {
+    pub draft_key: str
+    pub thread_id: Option<str> = .None
+    pub local_ids: Vec<str> = []
+    pub client_message_id: str
+    pub kind: SubmissionKind = .Start
+}
+
+pub struct AcceptedNotice {
+    pub draft_key: str
+    pub client_message_id: str
+    pub local_ids: Vec<str> = []
+}
+
+/// One stored attachment row shown in the deterministic `attachments` scene.
+/// Production turns pass their saved records to `saved_attachment_list`.
+pub struct SavedAttachmentRow {
+    pub turn_scope: str
+    pub record: anvil.contracts.AttachmentRecord
+}
+
+pub struct State {
+    pub generation: u64 = 0
+    pub server: str = ""
+    pub staged: Map<str, Vec<StagedAttachment>> = Map.new()
+    pub next_local_attachment_id: u64 = 0
+    pub next_request_id: u64 = 1
+    pub next_client_message_id: u64 = 1
+    pub pending_uploads: Map<u64, UploadTarget> = Map.new()
+    pub upload_bytes: Map<str, Vec<u8>> = Map.new()
+    pub pending_deletes: Map<u64, DeleteTarget> = Map.new()
+    pub cleanup_issued: Set<str> = Set.new()
+    pub cleanup_failures: Map<str, str> = Map.new()
+    pub pending_downloads: Map<u64, str> = Map.new()
+    pub downloaded: Map<str, Vec<u8>> = Map.new()
+    pub downloaded_sizes: Map<str, u64> = Map.new()
+    pub download_errors: Map<str, str> = Map.new()
+    pub pending_submissions: Map<str, PendingSubmission> = Map.new()
+    pub pending_requests: Map<u64, str> = Map.new()
+    pub pending_reconciles: Map<str, ReconcileWatch> = Map.new()
+    pub pending_snapshots: Map<u64, str> = Map.new()
+    pub send_errors: Map<str, str> = Map.new()
+    pub accepted_notice: Option<AcceptedNotice> = .None
+    pub drop_hover: bool = false
+    pub scene_saved: Vec<SavedAttachmentRow> = []
+    pub scene_send_control: bool = false
+}
+
+pub fn initial() -> State { State {} }
+
+/// Stable draft-scope key captured before any asynchronous read. Thread and
+/// project keep attachment queues isolated; generation changes are rejected
+/// separately by the reply router.
+pub fn draft_key(scope: anvil.contracts.Scope) -> str {
+    let thread_part = match scope.thread_id {
+        .Some(id) => "thread:${id}"
+        .None => "new".clone()
+    }
+    let project_part = match scope.project_id {
+        .Some(id) => "project:${id}"
+        .None => "global".clone()
+    }
+    "${scope.server}|${thread_part}|${project_part}"
+}
+
+pub fn frame_key(frame: anvil.contracts.FrameContext) -> str {
+    draft_key(frame.scope)
+}
+
+pub fn AttachmentSubmissionSnapshot.ids(s: AttachmentSubmissionSnapshot) -> Vec<str> {
+    let out: Vec<str> = []
+    for record in s.records { out.push(record.id.clone()) }
+    out
+}
+
+pub fn is_linked(entry: StagedAttachment) -> bool {
+    if entry.record is .Some(record) { record.turn_id.is_some() } else { false }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024u64 { return "${bytes} B" }
+    if bytes < 1048576u64 {
+        let tenths = bytes * 10u64 / 1024u64
+        return "${tenths / 10u64}.${tenths % 10u64} KB"
+    }
+    let tenths = bytes * 10u64 / 1048576u64
+    "${tenths / 10u64}.${tenths % 10u64} MB"
+}
+
+pub fn status_label(entry: StagedAttachment) -> str {
+    if entry.removing { return "Removing…".clone() }
+    if entry.delete_error is .Some(message) { return message.clone() }
+    match entry.status {
+        .Uploading => "Uploading…".clone()
+        .Error => match entry.error {
+            .Some(message) => message.clone()
+            .None => "Upload failed".clone()
+        }
+        .Ready => {
+            let size = match entry.record {
+                .Some(record) => record.size_bytes
+                .None => entry.size_bytes
+            }
+            format_bytes(size)
+        }
+    }
+}
+
+pub fn filename_for_path(path: str) -> str {
+    let n = path.len()
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        let b = std.text.byte(path, i)
+        if b == '/' || b == '\\' { start = i + 1u64 }
+        i += 1u64
+    }
+    if start >= n { return path.clone() }
+    let tail: view str = path[start..n]
+    tail.to_owned()
+}
+
+priv fn extension_lower(filename: str) -> str {
+    let n = filename.len()
+    let last = n
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if std.text.byte(filename, i) == '.' {
+            last = i
+            break
+        }
+    }
+    if last >= n { return "" }
+    let out = ""
+    let j = last + 1u64
+    while j < n {
+        let b = std.text.byte(filename, j)
+        let c: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        out.push_byte(c)
+        j += 1u64
+    }
+    out
+}
+
+pub fn mime_for_filename(filename: str) -> str {
+    match extension_lower(filename) {
+        "png" => "image/png".clone()
+        "jpg" | "jpeg" => "image/jpeg".clone()
+        "gif" => "image/gif".clone()
+        "webp" => "image/webp".clone()
+        "bmp" => "image/bmp".clone()
+        "svg" => "image/svg+xml".clone()
+        "txt" | "log" | "md" => "text/plain".clone()
+        "csv" => "text/csv".clone()
+        "json" => "application/json".clone()
+        "pdf" => "application/pdf".clone()
+        _ => "application/octet-stream".clone()
+    }
+}
+
+pub fn snapshot_ready(
+    entries: Vec<StagedAttachment>,
+    target_thread_id: Option<str>,
+) -> AttachmentSubmissionSnapshot {
+    let snap = AttachmentSubmissionSnapshot {}
+    for entry in entries {
+        if snap.records.len() >= anvil.contracts.MAX_ATTACHMENTS_PER_TURN { break }
+        if entry.status != .Ready || entry.removing { continue }
+        if entry.record is .None { continue }
+        let record = match entry.record {
+            .Some(record) => record.clone()
+            .None => continue
+        }
+        if record.turn_id.is_some() { continue }
+        let owned = match record.thread_id {
+            .None => true
+            .Some(owner) => match target_thread_id {
+                .Some(target) => owner == target.clone()
+                .None => false
+            }
+        }
+        if !owned || record.id.trim().len() == 0u64 { continue }
+        let duplicate = false
+        for sent in snap.records {
+            if sent.id == record.id { duplicate = true }
+        }
+        if duplicate { continue }
+        snap.local_ids.push(entry.local_id.clone())
+        snap.records.push(record)
+    }
+    snap
+}
+
+pub fn entries_for_key(s: State, key: str) -> Vec<StagedAttachment> {
+    match s.staged.lookup(key) {
+        .Some(entries) => entries.clone()
+        .None => []
+    }
+}
+
+pub fn entries_for_scope(s: State, scope: anvil.contracts.Scope) -> Vec<StagedAttachment> {
+    entries_for_key(s, draft_key(scope))
+}
+
+pub fn current_entries(s: State, frame: anvil.contracts.FrameContext) -> Vec<StagedAttachment> {
+    entries_for_key(s, frame_key(frame))
+}
+
+pub fn staged_attachments_for_current_scope(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<StagedAttachment> {
+    current_entries(s, frame)
+}
+
+pub fn has_uploading_for_key(s: State, key: str) -> bool {
+    for entry in entries_for_key(s, key) {
+        if entry.status == .Uploading { return true }
+    }
+    false
+}
+
+pub fn has_unresolved_for_key(s: State, key: str) -> bool {
+    for entry in entries_for_key(s, key) {
+        if entry.status == .Uploading || entry.removing { return true }
+    }
+    false
+}
+
+pub fn has_uploading(s: State, frame: anvil.contracts.FrameContext) -> bool {
+    has_uploading_for_key(s, frame_key(frame))
+}
+
+pub fn has_unresolved(s: State, frame: anvil.contracts.FrameContext) -> bool {
+    has_unresolved_for_key(s, frame_key(frame))
+}
+
+pub fn is_reconcile_blocked(s: State, frame: anvil.contracts.FrameContext) -> bool {
+    s.pending_reconciles.contains(frame_key(frame))
+}
+
+pub fn can_submit(s: State, frame: anvil.contracts.FrameContext) -> bool {
+    let key = frame_key(frame)
+    !has_unresolved_for_key(s, key.clone()) && !s.pending_reconciles.contains(key)
+}
+
+pub fn send_error_for_key(s: State, key: str) -> Option<str> {
+    s.send_errors.lookup(key)
+}
+
+pub fn send_error(s: State, frame: anvil.contracts.FrameContext) -> Option<str> {
+    send_error_for_key(s, frame_key(frame))
+}
+
+pub fn snapshot_for_key(
+    s: State,
+    key: str,
+    target_thread_id: Option<str>,
+) -> AttachmentSubmissionSnapshot {
+    snapshot_ready(entries_for_key(s, key), target_thread_id)
+}
+
+pub fn current_snapshot(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+) -> AttachmentSubmissionSnapshot {
+    snapshot_for_key(s, frame_key(frame), frame.scope.thread_id.clone())
+}
+
+pub fn download_pending(s: State, attachment_id: str) -> bool {
+    let found = false
+    s.pending_downloads.for_each { _id, id =>
+        if id == attachment_id { found = true }
+    }
+    found
+}
+
+pub fn take_accepted_notice(mut s: State) -> Option<AcceptedNotice> {
+    let notice = s.accepted_notice.clone()
+    s.accepted_notice = .None
+    notice
+}
+
+// ---------------------------------------------------------------------------
+// Control keys and element keys (shared with composer/lead integration).
+// ---------------------------------------------------------------------------
+
+pub const COMPOSER_ATTACH_KEY: str = "composer-attach"
+pub const COMPOSER_SEND_KEY: str = "timeline-send"
+pub const COMPOSER_ATTACHMENTS_KEY: str = "composer-attachments"
+pub const COMPOSER_ATTACHMENT_KEY_PREFIX: str = "composer-attachment-"
+pub const ATTACHMENT_REMOVE_KEY_PREFIX: str = "composer-attachment-remove-"
+pub const ATTACHMENT_RETRY_KEY_PREFIX: str = "composer-attachment-retry-"
+
+pub const CONTROL_ATTACH: str = "attach"
+pub const CONTROL_REMOVE: str = "remove"
+pub const CONTROL_RETRY: str = "retry"
+pub const CONTROL_DOWNLOAD: str = "download"
+pub const CONTROL_CANCEL_UPLOAD: str = "cancel-upload"
+pub const CONTROL_DROP_HOVER: str = "drop-hover"
+
+pub fn composer_attachment_key(local_id: str) -> str {
+    "${COMPOSER_ATTACHMENT_KEY_PREFIX}${local_id}"
+}
+
+pub fn attachment_remove_key(local_id: str) -> str {
+    "${ATTACHMENT_REMOVE_KEY_PREFIX}${local_id}"
+}
+
+pub fn attachment_retry_key(local_id: str) -> str {
+    "${ATTACHMENT_RETRY_KEY_PREFIX}${local_id}"
+}
+
+pub fn saved_attachment_key(turn_scope: str, attachment_id: str) -> str {
+    "timeline-attachment-${turn_scope}-${attachment_id}"
+}
+
+pub fn saved_attachment_download_key(turn_scope: str, attachment_id: str) -> str {
+    "timeline-attachment-download-${turn_scope}-${attachment_id}"
+}
+
+pub fn saved_attachment_status_key(turn_scope: str, attachment_id: str) -> str {
+    "timeline-attachment-status-${turn_scope}-${attachment_id}"
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic scene constructors (registered by the lead's scene registry).
+// ---------------------------------------------------------------------------
+
+pub fn scene_scope() -> anvil.contracts.Scope {
+    anvil.contracts.Scope {
+        server: anvil.contracts.default_server_url()
+        generation: 1u64
+        project_id: .Some("project-1")
+        thread_id: .Some("thread-upload")
+        private: false
+    }
+}
+
+pub fn scene_frame(dark: bool, width: f32, height: f32) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: scene_scope()
+        now_seconds: 0.0
+        width: width
+        height: height
+        dark: dark
+    }
+}
+
+priv fn scene_record(
+    id: str,
+    filename: str,
+    mime_type: str,
+    size_bytes: u64,
+    kind: anvil.contracts.AttachmentKind,
+) -> anvil.contracts.AttachmentRecord {
+    anvil.contracts.AttachmentRecord {
+        id: id.clone()
+        thread_id: .Some("thread-upload")
+        turn_id: .None
+        filename: filename.clone()
+        mime_type: mime_type.clone()
+        size_bytes: size_bytes
+        kind: kind
+        created_at: "2026-12-17T10:00:00.000Z"
+    }
+}
+
+pub fn scene_upload() -> State {
+    let scope = scene_scope()
+    let key = draft_key(scope)
+    let record_one = scene_record("att-upload-1", "notes.txt", "text/plain", 12u64, .Text)
+    let record_two = scene_record("att-upload-2", "notes.txt", "text/plain", 34u64, .Text)
+    let entries: Vec<StagedAttachment> = [
+        StagedAttachment {
+            local_id: "local-att-1"
+            draft_key: key.clone()
+            thread_id: .Some("thread-upload")
+            filename: "notes.txt"
+            mime_type: "text/plain"
+            size_bytes: 12u64
+            status: .Ready
+            record: .Some(record_one)
+        }
+        StagedAttachment {
+            local_id: "local-att-2"
+            draft_key: key.clone()
+            thread_id: .Some("thread-upload")
+            filename: "notes.txt"
+            mime_type: "text/plain"
+            size_bytes: 34u64
+            status: .Ready
+            record: .Some(record_two)
+        }
+        StagedAttachment {
+            local_id: "local-att-3"
+            draft_key: key.clone()
+            thread_id: .Some("thread-upload")
+            filename: "café-data.csv"
+            mime_type: "text/csv"
+            size_bytes: 2048u64
+            status: .Uploading
+        }
+        StagedAttachment {
+            local_id: "local-att-4"
+            draft_key: key.clone()
+            thread_id: .Some("thread-upload")
+            filename: "big.bin"
+            mime_type: "application/octet-stream"
+            size_bytes: 0u64
+            status: .Error
+            error: .Some("big.bin exceeds the 20 MiB limit")
+        }
+    ]
+    let staged: Map<str, Vec<StagedAttachment>> = Map.new()
+    staged.insert(key, entries)
+    State {
+        generation: 1u64
+        server: anvil.contracts.default_server_url()
+        staged: staged
+        next_local_attachment_id: 4u64
+        scene_send_control: true
+    }
+}
+
+pub fn scene_staging() -> State {
+    let s = scene_upload()
+    let key = draft_key(scene_scope())
+    let entries = entries_for_key(s, key.clone())
+    let updated_entries: Vec<StagedAttachment> = []
+    for i in 0..entries.len() {
+        let e = entries[i].clone()
+        if i == 1u64 {
+            let record = match e.record.clone() {
+                .Some(record) => record.clone()
+                .None => scene_record("att-linked", "notes.txt", "text/plain", 34u64, .Text)
+            }
+            record.turn_id = .Some("turn-upload-1")
+            updated_entries.push(StagedAttachment {
+                record: .Some(record)
+                delete_error: .Some("Already linked to a turn; it cannot be removed".clone())
+                ..e
+            })
+        } else if i == 0u64 {
+            updated_entries.push(StagedAttachment {
+                delete_error: .Some("Could not remove: connection dropped".clone())
+                ..e
+            })
+        } else {
+            updated_entries.push(e)
+        }
+    }
+    s.staged.insert(key, updated_entries)
+    s
+}
+
+pub fn scene_attachments() -> State {
+    let s = scene_upload()
+    s.scene_saved = [
+        SavedAttachmentRow {
+            turn_scope: "turn-upload-1"
+            record: anvil.contracts.AttachmentRecord {
+                id: "att-saved-notes"
+                thread_id: .Some("thread-upload")
+                turn_id: .Some("turn-upload-1")
+                filename: "notes.txt"
+                mime_type: "text/plain"
+                size_bytes: 12u64
+                kind: .Text
+                created_at: "2026-12-17T10:00:05.000Z"
+            }
+        }
+        SavedAttachmentRow {
+            turn_scope: "turn-upload-1"
+            record: anvil.contracts.AttachmentRecord {
+                id: "att-saved-budget"
+                thread_id: .Some("thread-upload")
+                turn_id: .Some("turn-upload-1")
+                filename: "budget.csv"
+                mime_type: "text/csv"
+                size_bytes: 2048u64
+                kind: .Csv
+                created_at: "2026-12-17T10:00:05.000Z"
+            }
+        }
+    ]
+    s
+}

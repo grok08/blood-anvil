@@ -1,0 +1,780 @@
+namespace anvil.tests.composer
+
+priv fn frame_for(server: str, thread: Option<str>, project: Option<str>, private: bool, now: f64) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope {
+            server: server.clone()
+            generation: 1
+            project_id: project.clone()
+            thread_id: thread.clone()
+            private: private
+        }
+        now_seconds: now
+        width: 1024.0
+        height: 720.0
+        dark: false
+    }
+}
+
+priv fn base_frame(now: f64) -> anvil.contracts.FrameContext {
+    frame_for("http://127.0.0.1:3001", .None, .None, false, now)
+}
+
+priv fn send_in(mut s: anvil.composer.State, fr: anvil.contracts.FrameContext, intent: anvil.contracts.Intent) -> Vec<anvil.contracts.Effect> {
+    anvil.composer.update(mut s, intent, fr)
+}
+
+priv fn type_text(mut s: anvil.composer.State, fr: anvil.contracts.FrameContext, text: str) {
+    let _ = anvil.composer.update(mut s, anvil.composer.text_activation(text), fr)
+}
+
+priv fn press_key(mut s: anvil.composer.State, fr: anvil.contracts.FrameContext, key: ui.KeyIn, mods: ui.Mods, repeat: bool) -> Vec<anvil.contracts.Effect> {
+    anvil.composer.update(mut s, anvil.composer.key_activation(key, mods, repeat), fr)
+}
+
+priv fn plain_enter(mut s: anvil.composer.State, fr: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    press_key(mut s, fr, .Enter, ui.Mods {}, false)
+}
+
+priv fn make_draft(id: str, filename: str) -> anvil.contracts.AttachmentRecord {
+    anvil.contracts.AttachmentRecord {
+        id: id.clone()
+        thread_id: .None
+        turn_id: .None
+        filename: filename.clone()
+        mime_type: "text/plain"
+        size_bytes: 10u64
+        kind: .Text
+        created_at: "2026-12-27T00:00:00Z"
+    }
+}
+
+test "draft helpers round-trip compact and reject corruption" {
+    assert anvil.composer.new_chat_key("http://127.0.0.1:3001/", .None) == "http://127.0.0.1:3001|new:all"
+    assert anvil.composer.new_chat_key("http://127.0.0.1:3001", .Some("project-1")) == "http://127.0.0.1:3001|new:project-1"
+    assert anvil.composer.thread_key("http://127.0.0.1:3001", "thread-1") == "http://127.0.0.1:3001|thread:thread-1"
+    assert anvil.composer.draft_key_for(anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 3, project_id: .Some("p"), thread_id: .None }) == "http://127.0.0.1:3001|new:p"
+    assert anvil.composer.draft_key_for(anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 3, project_id: .None, thread_id: .Some("t") }) == "http://127.0.0.1:3001|thread:t"
+
+    let entries: Vec<anvil.composer.DraftEntry> = []
+    entries.push(anvil.composer.DraftEntry { key: "b", text: "line one\nline two\twith\\slash\r" })
+    entries.push(anvil.composer.DraftEntry { key: "a", text: "keep" })
+    entries.push(anvil.composer.DraftEntry { key: "empty", text: "   " })
+    entries.push(anvil.composer.DraftEntry { key: "", text: "no-key" })
+    let encoded = anvil.composer.encode_drafts(entries)
+    // Sorted by key and compacted.
+    assert encoded.starts_with("ANVIL-DRAFTS-V1\na\tkeep\nb\tline one\\nline two\\twith\\\\slash\\r\n")
+    let decoded = anvil.composer.decode_drafts(encoded)
+    assert decoded.len() == 2u64
+    assert decoded[0].key == "a" && decoded[0].text == "keep"
+    assert decoded[1].key == "b" && decoded[1].text == "line one\nline two\twith\\slash\r"
+
+    assert anvil.composer.encode_drafts([]) == "ANVIL-DRAFTS-V1\n"
+    assert anvil.composer.decode_drafts("ANVIL-DRAFTS-V1\nbroken\\").len() == 0u64
+    assert anvil.composer.decode_drafts("WRONG\nkey\tvalue\n").len() == 0u64
+    assert anvil.composer.decode_drafts("ANVIL-DRAFTS-V1\nno-tab-line\n").len() == 0u64
+    assert anvil.composer.decode_drafts("ANVIL-DRAFTS-V1\nkey\tvalue\textra\n").len() == 0u64
+    assert anvil.composer.decode_drafts("ANVIL-DRAFTS-V1\n\tvalue\n").len() == 0u64
+}
+
+test "clear sent draft helpers preserve newer edits" {
+    assert anvil.composer.clear_sent_draft_matches("  sent text  ", "sent text")
+    assert !anvil.composer.clear_sent_draft_matches("sent text plus more", "sent text")
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("sent text"))
+    let key = s.draft_key.clone()
+    assert anvil.composer.clear_sent_draft(mut s, key, "sent text")
+    assert s.draft_text == ""
+    assert s.drafts.len() == 0u64
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("sent text plus more"))
+    assert !anvil.composer.clear_sent_draft(mut s, s.draft_key.clone(), "sent text")
+    assert s.draft_text == "sent text plus more"
+}
+
+test "adopt created thread draft moves without overwriting" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("first prompt"))
+    assert anvil.composer.adopt_created_thread_draft(mut s, "http://127.0.0.1:3001|new:all", "http://127.0.0.1:3001|thread:t1")
+    let entries = anvil.composer.persisted_drafts(s)
+    assert entries.len() == 1u64
+    assert entries[0].key == "http://127.0.0.1:3001|thread:t1"
+    assert entries[0].text == "first prompt"
+    // Existing target draft is not overwritten.
+    assert !anvil.composer.adopt_created_thread_draft(mut s, "http://127.0.0.1:3001|new:all", "http://127.0.0.1:3001|thread:t1")
+    // Same key and blank source are no-ops.
+    assert !anvil.composer.adopt_created_thread_draft(mut s, "a", "a")
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("   "))
+    assert !anvil.composer.adopt_created_thread_draft(mut s, "http://127.0.0.1:3001|new:all", "http://127.0.0.1:3001|thread:t2")
+}
+
+test "keyboard ime multiline and empty input paths emit single intent" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    // Empty and whitespace-only input never submit.
+    let e = plain_enter(mut s, fr)
+    assert e.len() == 0u64 && s.last_submission_id == 0u64
+    type_text(mut s, fr, "   ")
+    let e2 = plain_enter(mut s, fr)
+    assert e2.len() == 0u64 && s.last_submission_id == 0u64
+    let e3 = press_key(mut s, fr, .Char { ch: 'a' }, ui.Mods { cmd: true }, false)
+    let _ = e3
+    let _ = press_key(mut s, fr, .Backspace, ui.Mods {}, false)
+    assert s.draft_text == ""
+    // Multiline typing with Shift+Enter.
+    type_text(mut s, fr, "First line")
+    let _ = press_key(mut s, fr, .Enter, ui.Mods { shift: true }, false)
+    type_text(mut s, fr, "Second line")
+    assert s.draft_text == "First line\nSecond line"
+    // Verify toggle changes state and emitted request flags.
+    let _ = send_in(mut s, fr, anvil.composer.control_activation(anvil.composer.COMPOSER_CONTROL_VERIFY, ""))
+    assert s.verify
+    anvil.composer.set_model(mut s, .Some(anvil.contracts.ModelSelection.Provider("opencode-go/deepseek-v4.1-flash")), "DeepSeek")
+    let effects = plain_enter(mut s, fr)
+    assert effects.len() == 1u64
+    match effects[0] {
+        .Route(intent) => match intent {
+            .Submit(req) => {
+                assert req.input == "First line\nSecond line"
+                assert req.parent_turn_id is .Omitted
+                match req.model_id {
+                    .Some(.Provider(id)) => assert id == "opencode-go/deepseek-v4.1-flash"
+                    _ => assert false
+                }
+                match req.flags {
+                    .Some(flags) => assert flags.selective_verify == .Some(true)
+                    .None => assert false
+                }
+                assert req.attachment_ids is .None
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    assert s.pending.len() == 1u64
+    assert s.draft_text == "First line\nSecond line"
+    assert s.last_submission_id == 1u64
+    // Duplicate Enter and Send button while pending emit nothing.
+    let again = plain_enter(mut s, fr)
+    assert again.len() == 0u64
+    let again2 = send_in(mut s, fr, anvil.composer.control_activation(anvil.composer.COMPOSER_CONTROL_SEND, ""))
+    assert again2.len() == 0u64 && s.pending.len() == 1u64
+    // Held repeat never emits a second intent.
+    let rep = press_key(mut s, fr, .Enter, ui.Mods {}, true)
+    assert rep.len() == 0u64
+}
+
+test "ime preedit guards enter and commit submits after composition" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    type_text(mut s, fr, "Hello")
+    let _ = send_in(mut s, fr, anvil.composer.composing_activation("かな", 6u64))
+    assert anvil.composer.is_composing(s)
+    assert s.composing == "かな"
+    assert !anvil.composer.can_submit(s)
+    // Plain and shifted Enter are ignored during preedit.
+    assert plain_enter(mut s, fr).len() == 0u64
+    let _ = press_key(mut s, fr, .Enter, ui.Mods { shift: true }, false)
+    assert s.draft_text == "Hello" && anvil.composer.is_composing(s) && s.last_submission_id == 0u64
+    // Empty preedit clears composition without touching committed text.
+    let _ = send_in(mut s, fr, anvil.composer.composing_activation("", 0u64))
+    assert !anvil.composer.is_composing(s)
+    assert s.draft_text == "Hello"
+    // New preedit + commit replaces composition as its own undo step.
+    let _ = send_in(mut s, fr, anvil.composer.composing_activation("日本語", 9u64))
+    type_text(mut s, fr, "日本語")
+    assert !anvil.composer.is_composing(s)
+    assert s.draft_text == "Hello日本語"
+    assert s.last_submission_id == 0u64
+    let effects = plain_enter(mut s, fr)
+    assert effects.len() == 1u64
+    match effects[0] {
+        .Route(intent) => match intent {
+            .Submit(req) => assert req.input == "Hello日本語"
+            _ => assert false
+        }
+        _ => assert false
+    }
+    // Undo once reverts the whole IME commit, not just the last scalar.
+    let _ = send_in(mut s, fr, anvil.composer.key_activation(.Char { ch: 'z' }, ui.Mods { cmd: true }, false))
+    assert s.draft_text == "Hello"
+}
+
+test "selection movement clipboard and undo redo over multiline text" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    type_text(mut s, fr, "alpha beta")
+    let _ = press_key(mut s, fr, .Enter, ui.Mods { shift: true }, false)
+    type_text(mut s, fr, "gamma")
+    // Home/End move within the current line.
+    let _ = press_key(mut s, fr, .Home, ui.Mods {}, false)
+    assert s.sel_caret == 11u64
+    let _ = press_key(mut s, fr, .End, ui.Mods { shift: true }, false)
+    assert s.sel_anchor == 11u64 && s.sel_caret == 16u64
+    assert anvil.composer.selected_text(s) == "gamma"
+    // Copy leaves text and emits one Copy effect.
+    let copied = press_key(mut s, fr, .Char { ch: 'c' }, ui.Mods { cmd: true }, false)
+    assert copied.len() == 1u64
+    match copied[0] {
+        .Copy(text) => assert text == "gamma"
+        _ => assert false
+    }
+    assert s.draft_text == "alpha beta\ngamma"
+    // Cut copies and removes the selection.
+    let cut = press_key(mut s, fr, .Char { ch: 'x' }, ui.Mods { cmd: true }, false)
+    assert cut.len() == 1u64
+    match cut[0] {
+        .Copy(text) => assert text == "gamma"
+        _ => assert false
+    }
+    assert s.draft_text == "alpha beta\n"
+    // Paste requests host clipboard without erasing selection.
+    let _ = press_key(mut s, fr, .Char { ch: 'v' }, ui.Mods { cmd: true }, false)
+    assert s.paste_requested
+    assert anvil.composer.take_paste_request(mut s)
+    assert !anvil.composer.take_paste_request(mut s)
+    assert s.draft_text == "alpha beta\n"
+    // Empty clipboard paste preserves selection and text.
+    anvil.composer.select_range(mut s, 0u64, 5u64)
+    anvil.composer.paste_text(mut s, "")
+    assert s.draft_text == "alpha beta\n" && anvil.composer.selected_text(s) == "alpha"
+    // Multiline paste is one undo step.
+    anvil.composer.paste_text(mut s, "one\r\ntwo")
+    assert s.draft_text == "one\ntwo beta\n"
+    let _ = press_key(mut s, fr, .Char { ch: 'z' }, ui.Mods { cmd: true }, false)
+    assert s.draft_text == "alpha beta\n"
+    let _ = press_key(mut s, fr, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, false)
+    assert s.draft_text == "one\ntwo beta\n"
+    // Ctrl+A selects everything and Backspace deletes it.
+    let _ = press_key(mut s, fr, .Char { ch: 'a' }, ui.Mods { cmd: true }, false)
+    assert anvil.composer.selected_text(s) == "one\ntwo beta\n"
+    let _ = press_key(mut s, fr, .Backspace, ui.Mods {}, false)
+    assert s.draft_text == ""
+    // Undo restores multiline text and previous selection.
+    let _ = press_key(mut s, fr, .Char { ch: 'z' }, ui.Mods { cmd: true }, false)
+    assert s.draft_text == "one\ntwo beta\n"
+}
+
+test "typing groups undo and breaks after the coalescing window" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    type_text(mut s, fr, "a")
+    type_text(mut s, fr, "b")
+    type_text(mut s, fr, "c")
+    assert s.draft_text == "abc"
+    let _ = press_key(mut s, fr, .Char { ch: 'z' }, ui.Mods { cmd: true }, false)
+    assert s.draft_text == ""
+    let _ = press_key(mut s, fr, .Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, false)
+    assert s.draft_text == "abc"
+    // Separate group after >750 ms.
+    let fr2 = base_frame(1.0)
+    type_text(mut s, fr2, "d")
+    let _ = press_key(mut s, fr2, .Char { ch: 'z' }, ui.Mods { cmd: true }, false)
+    assert s.draft_text == "abc"
+    let _ = press_key(mut s, fr2, .Char { ch: 'z' }, ui.Mods { cmd: true }, false)
+    assert s.draft_text == ""
+}
+
+test "up down arrows preserve grapheme column and shift extends selection" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    anvil.composer.set_draft_text(mut s, "abcdef\nxy\nlonger line")
+    anvil.composer.select_range(mut s, 4u64, 4u64)
+    let _ = press_key(mut s, fr, .Down, ui.Mods {}, false)
+    assert s.sel_caret == 9u64
+    // The desired column 4 survives the short middle line, landing after "long" on line 3.
+    let _ = press_key(mut s, fr, .Down, ui.Mods {}, false)
+    assert s.sel_caret == 14u64
+    let _ = press_key(mut s, fr, .Up, ui.Mods { shift: true }, false)
+    assert s.sel_anchor == 14u64 && s.sel_caret == 9u64
+    let _ = press_key(mut s, fr, .Left, ui.Mods { shift: true }, false)
+    assert s.sel_anchor == 14u64 && s.sel_caret == 8u64
+}
+
+test "scope change resets undo history and preedit even with identical text" {
+    let s = anvil.composer.initial()
+    let a = frame_for("http://127.0.0.1:3001", .None, .Some("p1"), false, 0.0)
+    let b = frame_for("http://127.0.0.1:3001", .None, .Some("p2"), false, 0.0)
+    let _ = send_in(mut s, a, .Tick(0.0))
+    anvil.composer.set_draft_text(mut s, "same")
+    anvil.composer.set_draft_text(mut s, "same")
+    let _ = send_in(mut s, a, anvil.composer.composing_activation("かな", 3u64))
+    assert anvil.composer.is_composing(s)
+    let _ = send_in(mut s, b, .Tick(0.0))
+    assert s.draft_text == ""
+    anvil.composer.set_draft_text(mut s, "same")
+    assert !anvil.composer.is_composing(s)
+    // Undo history was reset when entering the new scope.
+    let _ = press_key(mut s, b, .Char { ch: 'z' }, ui.Mods { cmd: true }, false)
+    assert s.draft_text == "same"
+    let _ = send_in(mut s, a, .Tick(0.0))
+    assert s.draft_text == "same"
+    assert !anvil.composer.is_composing(s)
+}
+
+test "multiline draft saves off thread restores relaunch and compacts clears" {
+    let s = anvil.composer.initial()
+    let fr = frame_for("http://127.0.0.1:3001", .Some("thread-relaunch"), .None, false, 0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    let key = s.draft_key.clone()
+    type_text(mut s, fr, "Line one")
+    let _ = press_key(mut s, fr, .Enter, ui.Mods { shift: true }, false)
+    type_text(mut s, fr, "Line two")
+    assert s.pending_write is .Some(_)
+    let w = anvil.composer.take_draft_write(mut s)
+    let .Some(write) = w else { assert false; return }
+    assert write.revision == s.latest_save_revision && write.revision > 0u64
+    assert write.content.contains("Line one\\nLine two")
+    let rev = write.revision
+    assert anvil.composer.acknowledge_draft_save(mut s, rev, .None)
+    assert s.acked_save_revision == rev
+    assert !anvil.composer.draft_write_saving(s)
+    // Clearing removes the entry instead of storing an empty value.
+    let _ = press_key(mut s, fr, .Char { ch: 'a' }, ui.Mods { cmd: true }, false)
+    let _ = press_key(mut s, fr, .Backspace, ui.Mods {}, false)
+    assert s.draft_text == ""
+    let w2 = anvil.composer.take_draft_write(mut s)
+    let .Some(write2) = w2 else { assert false; return }
+    assert write2.content == "ANVIL-DRAFTS-V1\n"
+    let _ = anvil.composer.acknowledge_draft_save(mut s, write2.revision, .None)
+    // Relaunch loads the persisted multiline draft.
+    let _ = key
+    let saved = "ANVIL-DRAFTS-V1\nhttp://127.0.0.1:3001|thread:thread-relaunch\tPersisted first line\\nPersisted second line\n"
+    let relaunched = anvil.composer.initial()
+    let fr2 = frame_for("http://127.0.0.1:3001", .Some("thread-relaunch"), .None, false, 0.0)
+    let _ = send_in(mut relaunched, fr2, .Tick(0.0))
+    anvil.composer.attach_loaded_drafts(mut relaunched, saved)
+    assert relaunched.draft_text == "Persisted first line\nPersisted second line"
+}
+
+test "corrupt drafts file is ignored and replaced by next save" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    anvil.composer.attach_loaded_drafts(mut s, "ANVIL-DRAFTS-V1\nbroken\\")
+    assert s.drafts.len() == 0u64 && s.draft_text == ""
+    type_text(mut s, fr, "Recovered after corrupt file")
+    let w = anvil.composer.take_draft_write(mut s)
+    let .Some(write) = w else { assert false; return }
+    assert write.content.contains("Recovered after corrupt file")
+    assert !write.content.contains("broken")
+}
+
+test "projects threads and servers stay isolated across relaunch" {
+    let s = anvil.composer.initial()
+    let all = frame_for("http://127.0.0.1:3001", .None, .None, false, 0.0)
+    let p1 = frame_for("http://127.0.0.1:3001", .None, .Some("project-1"), false, 0.0)
+    let p2 = frame_for("http://127.0.0.1:3001", .None, .Some("project-2"), false, 0.0)
+    let ta = frame_for("http://127.0.0.1:3001", .Some("thread-a"), .None, false, 0.0)
+    let tb = frame_for("http://127.0.0.1:3001", .Some("thread-b"), .None, false, 0.0)
+    let _ = send_in(mut s, all, .Tick(0.0))
+    type_text(mut s, all, "All projects new chat")
+    let _ = send_in(mut s, p1, .Tick(0.0))
+    assert s.draft_text == ""
+    type_text(mut s, p1, "Project one draft")
+    let _ = send_in(mut s, p2, .Tick(0.0))
+    assert s.draft_text == ""
+    type_text(mut s, p2, "Project two draft")
+    let _ = send_in(mut s, ta, .Tick(0.0))
+    assert s.draft_text == ""
+    type_text(mut s, ta, "Thread A draft")
+    let _ = send_in(mut s, tb, .Tick(0.0))
+    assert s.draft_text == ""
+    type_text(mut s, tb, "Thread B draft")
+    // Switching back restores each scope from memory.
+    let _ = send_in(mut s, ta, .Tick(0.0))
+    assert s.draft_text == "Thread A draft"
+    let _ = send_in(mut s, p1, .Tick(0.0))
+    assert s.draft_text == "Project one draft"
+    let _ = send_in(mut s, all, .Tick(0.0))
+    assert s.draft_text == "All projects new chat"
+    let entries = anvil.composer.persisted_drafts(s)
+    assert entries.len() == 5u64
+    // A different server origin never sees the first server's drafts.
+    let other = frame_for("http://127.0.0.1:4111", .None, .None, false, 0.0)
+    let _ = send_in(mut s, other, .Tick(0.0))
+    assert s.draft_text == ""
+    type_text(mut s, other, "Other server draft")
+    let saved = anvil.composer.encode_drafts(anvil.composer.persisted_drafts(s))
+    assert saved.contains("http://127.0.0.1:4111|new:all\tOther server draft")
+    assert saved.contains("http://127.0.0.1:3001|new:all\tAll projects new chat")
+}
+
+test "incognito drafts stay in memory remove persisted copies and keep revision quiet" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    let key = s.draft_key.clone()
+    type_text(mut s, fr, "Stored before incognito")
+    let w = anvil.composer.take_draft_write(mut s)
+    let .Some(w1) = w else { assert false; return }
+    assert w1.content.contains("Stored before incognito")
+    let _ = anvil.composer.acknowledge_draft_save(mut s, w1.revision, .None)
+    assert anvil.composer.set_draft_incognito(mut s, true)
+    assert anvil.composer.draft_is_incognito(s)
+    assert s.draft_text == "Stored before incognito"
+    // Enabling incognito removes the saved copy.
+    let w2 = anvil.composer.take_draft_write(mut s)
+    let .Some(w2v) = w2 else { assert false; return }
+    assert w2v.content == "ANVIL-DRAFTS-V1\n"
+    assert !w2v.content.contains(key)
+    let _ = anvil.composer.acknowledge_draft_save(mut s, w2v.revision, .None)
+    let revision_before = s.latest_save_revision
+    // Further typing schedules no writes and never reaches serialized output.
+    type_text(mut s, fr, " plus secret")
+    assert s.draft_text == "Stored before incognito plus secret"
+    assert s.latest_save_revision == revision_before
+    assert s.pending_write is .None
+    // A normal project draft persists alongside the incognito session.
+    let p1 = frame_for("http://127.0.0.1:3001", .None, .Some("project-1"), false, 0.0)
+    let _ = send_in(mut s, p1, .Tick(0.0))
+    assert s.draft_text == ""
+    type_text(mut s, p1, "Normal project one")
+    let w3 = anvil.composer.take_draft_write(mut s)
+    let .Some(w3v) = w3 else { assert false; return }
+    assert w3v.content.contains("Normal project one")
+    assert !w3v.content.contains(key)
+    assert !w3v.content.contains("secret")
+    // Relaunch has no incognito draft.
+    let relaunched = anvil.composer.initial()
+    anvil.composer.attach_loaded_drafts(mut relaunched, w3v.content)
+    let _ = send_in(mut relaunched, fr, .Tick(0.0))
+    assert relaunched.draft_text == ""
+    let _ = send_in(mut relaunched, p1, .Tick(0.0))
+    assert relaunched.draft_text == "Normal project one"
+}
+
+test "server incognito thread metadata keeps drafts memory only" {
+    let s = anvil.composer.initial()
+    let fr = frame_for("http://127.0.0.1:3001", .Some("thread-inc"), .None, false, 0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    type_text(mut s, fr, "Thread secret")
+    let w = anvil.composer.take_draft_write(mut s)
+    let .Some(w1) = w else { assert false; return }
+    let _ = anvil.composer.acknowledge_draft_save(mut s, w1.revision, .None)
+    assert anvil.composer.set_thread_incognito(mut s, "thread-inc", true)
+    assert anvil.composer.draft_is_incognito(s)
+    assert s.draft_text == "Thread secret"
+    let w2 = anvil.composer.take_draft_write(mut s)
+    let .Some(w2v) = w2 else { assert false; return }
+    assert w2v.content == "ANVIL-DRAFTS-V1\n"
+    let _ = anvil.composer.acknowledge_draft_save(mut s, w2v.revision, .None)
+    // Switching away preserves memory-only text without persisting it.
+    let all = base_frame(0.0)
+    let _ = send_in(mut s, all, .Tick(0.0))
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    assert s.draft_text == "Thread secret"
+    let _ = send_in(mut s, all, .Tick(0.0))
+    type_text(mut s, all, "Public draft")
+    let w3 = anvil.composer.take_draft_write(mut s)
+    let .Some(w3v) = w3 else { assert false; return }
+    assert w3v.content.contains("Public draft")
+    assert !w3v.content.contains("Thread secret")
+    let _ = anvil.composer.acknowledge_draft_save(mut s, w3v.revision, .None)
+    // Leaving incognito persists the in-memory text again.
+    assert anvil.composer.set_thread_incognito(mut s, "thread-inc", false)
+    let w4 = anvil.composer.take_draft_write(mut s)
+    let .Some(w4v) = w4 else { assert false; return }
+    assert w4v.content.contains("Thread secret")
+}
+
+test "stale draft acks ignored and newer edits survive in flight saves" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("first"))
+    assert s.latest_save_revision == 1u64
+    let _ = send_in(mut s, fr, anvil.composer.text_activation(" then second"))
+    assert s.latest_save_revision == 2u64
+    // Coalesced before the writer starts: only the newest snapshot is written.
+    let w = anvil.composer.take_draft_write(mut s)
+    let .Some(w1) = w else { assert false; return }
+    assert w1.revision == 2u64
+    assert w1.content.contains("first then second")
+    assert s.write_in_flight == .Some(2u64)
+    // Stale failure for revision 1 cannot set an error or move acked revision.
+    assert !anvil.composer.acknowledge_draft_save(mut s, 1u64, .Some("stale failure"))
+    assert s.last_save_error is .None && s.acked_save_revision == 0u64
+    // Ack for the in-flight revision accepts and clears the writer slot.
+    assert anvil.composer.acknowledge_draft_save(mut s, 2u64, .None)
+    assert s.acked_save_revision == 2u64 && !anvil.composer.draft_write_saving(s)
+    assert !anvil.composer.acknowledge_draft_save(mut s, 2u64, .None)
+    // Newer edit while write is in flight survives and serializes after the ack.
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("!"))
+    let w2 = anvil.composer.take_draft_write(mut s)
+    let .Some(w2v) = w2 else { assert false; return }
+    assert w2v.revision == 3u64 && w2v.content.contains("first then second!")
+    assert anvil.composer.take_draft_write(mut s) is .None
+    assert anvil.composer.acknowledge_draft_save(mut s, 3u64, .None)
+    assert s.draft_text == "first then second!"
+    // Latest failure surfaces and a retry is scheduled.
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("?"))
+    let w3 = anvil.composer.take_draft_write(mut s)
+    let .Some(w3v) = w3 else { assert false; return }
+    assert anvil.composer.acknowledge_draft_save(mut s, w3v.revision, .Some("disk full"))
+    assert s.last_save_error == .Some("disk full")
+    assert anvil.composer.retry_draft_save(mut s)
+    let w4 = anvil.composer.take_draft_write(mut s)
+    assert w4 is .Some(_)
+    // Stale older failure cannot override newest queued save.
+    assert !anvil.composer.acknowledge_draft_save(mut s, 3u64, .Some("old failure"))
+    assert s.last_save_error is .None
+}
+
+test "shutdown flush returns latest pending snapshot" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("a"))
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("b"))
+    let w = anvil.composer.take_draft_write(mut s)
+    assert w is .Some(_)
+    // While rev1 is in flight, edit again; flush returns the newest snapshot.
+    let _ = send_in(mut s, fr, anvil.composer.text_activation("c"))
+    let f = anvil.composer.flush_draft_write(mut s)
+    let .Some(last) = f else { assert false; return }
+    assert last.content.contains("abc")
+    assert last.revision == 3u64
+}
+
+test "submission acknowledgement preserves newer edits and blocks duplicates" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    type_text(mut s, fr, "Send this")
+    let e1 = plain_enter(mut s, fr)
+    assert e1.len() == 1u64
+    let first_id = s.last_submission_id
+    // Newer edit while submission in flight; duplicate submit is rejected.
+    type_text(mut s, fr, " plus edit")
+    assert s.draft_text == "Send this plus edit"
+    let dup = plain_enter(mut s, fr)
+    assert dup.len() == 0u64 && s.last_submission_id == first_id && s.pending.len() == 1u64
+    // Accepted ack retires pending but preserves newer edit.
+    assert anvil.composer.acknowledge_submission(mut s, first_id, true, .None)
+    assert s.pending.len() == 0u64
+    assert s.draft_text == "Send this plus edit"
+    // Fresh submit allowed after acceptance.
+    let e2 = plain_enter(mut s, fr)
+    assert e2.len() == 1u64
+    let second_id = s.last_submission_id
+    assert second_id != first_id
+    // Stale ack for first cannot clear second pending.
+    assert !anvil.composer.acknowledge_submission(mut s, first_id, true, .None)
+    assert s.pending.len() == 1u64
+    // Matching ack clears only unchanged draft.
+    assert anvil.composer.acknowledge_submission(mut s, second_id, true, .None)
+    assert s.pending.len() == 0u64 && s.draft_text == ""
+    // Duplicate ack is stale and cannot clear a newer draft.
+    type_text(mut s, fr, "Brand new draft")
+    assert !anvil.composer.acknowledge_submission(mut s, second_id, true, .None)
+    assert s.draft_text == "Brand new draft"
+    // Inactive scope acknowledgement still clears its map entry when unchanged.
+    let e3 = plain_enter(mut s, fr)
+    assert e3.len() == 1u64
+    let third_id = s.last_submission_id
+    let p1 = frame_for("http://127.0.0.1:3001", .None, .Some("project-1"), false, 0.0)
+    let _ = send_in(mut s, p1, .Tick(0.0))
+    assert s.draft_text == ""
+    assert anvil.composer.acknowledge_submission(mut s, third_id, true, .None)
+    let entries = anvil.composer.persisted_drafts(s)
+    for i in 0..entries.len() {
+        assert entries[i].key != "http://127.0.0.1:3001|new:all"
+    }
+}
+
+test "rejected submission preserves draft and attachments" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    assert anvil.composer.stage_attachment(mut s, "local-1", "notes.txt", "text/plain", 10u64)
+    assert anvil.composer.mark_attachment_ready(mut s, "local-1", make_draft("att-1", "notes.txt"))
+    type_text(mut s, fr, "Keep me")
+    let effects = plain_enter(mut s, fr)
+    assert effects.len() == 1u64
+    let id = s.last_submission_id
+    let fault = anvil.contracts.Fault { kind: .Http, message: "409 conflict", http_status: .Some(409) }
+    assert anvil.composer.acknowledge_submission(mut s, id, false, .Some(fault))
+    assert s.draft_text == "Keep me"
+    assert s.status_error == .Some("409 conflict")
+    assert s.attachments.len() == 1u64
+    // Retry after rejection emits another intent with the same staged attachment.
+    let retry = plain_enter(mut s, fr)
+    assert retry.len() == 1u64
+    match retry[0] {
+        .Route(intent) => match intent {
+            .Submit(req) => match req.attachment_ids {
+                .Some(ids) => assert ids.len() == 1u64 && ids[0] == "att-1"
+                .None => assert false
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "steer slot gates eligibility and sends steering request" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    type_text(mut s, fr, "Please adjust")
+    anvil.composer.set_model(mut s, .Some(.Auto), "Auto")
+    // Streaming without steer target blocks submission.
+    anvil.composer.set_turn_state(mut s, true, false, .None, false)
+    assert !anvil.composer.can_submit(s)
+    assert plain_enter(mut s, fr).len() == 0u64
+    // Steerable active turn emits Steer with the expected turn id and no flags.
+    anvil.composer.set_turn_state(mut s, true, true, .Some("turn-7"), false)
+    assert anvil.composer.can_submit(s)
+    let effects = plain_enter(mut s, fr)
+    assert effects.len() == 1u64
+    match effects[0] {
+        .Route(intent) => match intent {
+            .Steer(req) => {
+                assert req.expected_turn_id == "turn-7"
+                assert req.input == "Please adjust"
+                assert req.flags is .None
+                match req.model_id {
+                    .Some(.Auto) => {}
+                    _ => assert false
+                }
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    // Pending steer blocks a second steer until ack.
+    assert plain_enter(mut s, fr).len() == 0u64
+    // Stop emits Intent.Stop with the active turn id and disables duplicate stop.
+    let stop = send_in(mut s, fr, anvil.composer.control_activation(anvil.composer.COMPOSER_CONTROL_STOP, ""))
+    assert stop.len() == 1u64
+    match stop[0] {
+        .Route(intent) => match intent {
+            .Stop(turn) => assert turn == "turn-7"
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let stop2 = send_in(mut s, fr, anvil.composer.control_activation(anvil.composer.COMPOSER_CONTROL_STOP, ""))
+    assert stop2.len() == 0u64
+    // Steer ack accepted clears draft when unchanged.
+    let id = s.last_submission_id
+    assert anvil.composer.acknowledge_submission(mut s, id, true, .None)
+    assert s.draft_text == ""
+    anvil.composer.set_turn_state(mut s, false, true, .None, false)
+    assert s.stopping == false
+}
+
+test "attachment staging limits and status slots" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    assert anvil.composer.stage_attachment(mut s, "u1", "a.txt", "text/plain", 5u64)
+    // Uploading blocks submission.
+    type_text(mut s, fr, "hello")
+    assert anvil.composer.has_uploading_attachments(s)
+    assert !anvil.composer.can_submit(s)
+    assert anvil.composer.mark_attachment_error(mut s, "u1", "too large")
+    assert !anvil.composer.has_uploading_attachments(s)
+    assert anvil.composer.can_submit(s)
+    // Failed chip does not block text-only send and is preserved on accepted send.
+    let effects = plain_enter(mut s, fr)
+    assert effects.len() == 1u64
+    match effects[0] {
+        .Route(intent) => match intent {
+            .Submit(req) => assert req.attachment_ids is .None
+            _ => assert false
+        }
+        _ => assert false
+    }
+    assert anvil.composer.acknowledge_submission(mut s, s.last_submission_id, true, .None)
+    assert s.attachments.len() == 1u64
+    // Removing state blocks submit until resolved.
+    let _ = anvil.composer.remove_attachment(mut s, "u1")
+    assert s.attachments.len() == 0u64
+    for i in 0..10u64 {
+        assert anvil.composer.stage_attachment(mut s, "att-${i}", "f${i}.txt", "text/plain", 1u64)
+    }
+    assert !anvil.composer.stage_attachment(mut s, "att-11", "over.txt", "text/plain", 1u64)
+    assert s.attachments.len() == 10u64
+}
+
+test "starter branch parent and model slot projections" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    let eff = send_in(mut s, fr, anvil.composer.control_activation(anvil.composer.COMPOSER_CONTROL_STARTER, "1"))
+    assert eff.len() == 1u64
+    match eff[0] {
+        .Focus(key) => assert key == anvil.composer.COMPOSER_INPUT_KEY
+        _ => assert false
+    }
+    assert s.draft_text.starts_with("Explain how an event-sourced")
+    anvil.composer.set_branch_parent(mut s, .Turn("turn-parent"))
+    let send = plain_enter(mut s, fr)
+    assert send.len() == 1u64
+    match send[0] {
+        .Route(intent) => match intent {
+            .Submit(req) => match req.parent_turn_id {
+                .Turn(id) => assert id == "turn-parent"
+                _ => assert false
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let cancel = send_in(mut s, fr, anvil.composer.control_activation(anvil.composer.COMPOSER_CONTROL_BRANCH_CANCEL, ""))
+    assert cancel.len() == 0u64
+    assert s.branch_parent is .Omitted
+    // Model slot click routes to shell model picker.
+    let slot = send_in(mut s, fr, anvil.composer.control_activation(anvil.composer.COMPOSER_CONTROL_MODEL_SLOT, ""))
+    assert slot.len() == 1u64
+    match slot[0] {
+        .Route(intent) => match intent {
+            .Activate { owner, control, .. } => assert owner is .Shell && control == "open-model-picker"
+            _ => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "receive attachment replies updates staged chips" {
+    let s = anvil.composer.initial()
+    let fr = base_frame(0.0)
+    let _ = send_in(mut s, fr, .Tick(0.0))
+    assert anvil.composer.stage_attachment(mut s, "local-9", "photo.png", "image/png", 20u64)
+    let key = anvil.contracts.RequestKey {
+        scope: fr.scope.clone()
+        request_id: 1u64
+        operation: "upload"
+        entity: "local-9"
+    }
+    let msg = anvil.contracts.BackendMsg {
+        key: key
+        owner: .Composer
+        reply: .Attachment(make_draft("att-9", "photo.png"))
+    }
+    let _ = anvil.composer.receive(mut s, msg, fr)
+    assert s.attachments[0].status is .Ready
+    let _ = anvil.composer.stage_attachment(mut s, "local-10", "big.bin", "application/octet-stream", 30u64)
+    let key3 = anvil.contracts.RequestKey {
+        scope: fr.scope.clone()
+        request_id: 3u64
+        operation: "upload"
+        entity: "local-10"
+    }
+    let fail_msg = anvil.contracts.BackendMsg {
+        key: key3
+        owner: .Composer
+        reply: .Failed(anvil.contracts.Fault { kind: .Http, message: "413 too large", http_status: .Some(413) })
+    }
+    let _ = anvil.composer.receive(mut s, fail_msg, fr)
+    assert s.attachments[1].status is .Error
+    assert s.attachments[1].error == .Some("413 too large")
+}

@@ -1,0 +1,403 @@
+namespace anvil.tests.files
+
+// 07.04: frozen submission snapshots, rejection preservation, uncertain-result
+// reconciliation, ownership/ten-ID limits, explicit downloads and saved rows.
+
+fn thread_summary(id: str) -> anvil.contracts.ThreadSummary {
+    anvil.contracts.ThreadSummary {
+        id: id.clone()
+        user_id: "local"
+        project_id: .Some("project-1")
+        title: "Attachment review ${id}"
+        memory_mode: .Full
+        active_leaf_turn_id: .None
+        created_at: "2026-12-17T09:00:00.000Z"
+        updated_at: "2026-12-17T10:00:00.000Z"
+    }
+}
+
+fn snapshot_with_turn(
+    thread_id: str,
+    turn_id: str,
+    client_message_id: str,
+    prompt: str,
+    attachments: Vec<anvil.contracts.AttachmentRecord>,
+) -> anvil.contracts.ThreadSnapshot {
+    let turn = anvil.contracts.TurnRecord {
+        id: turn_id.clone()
+        thread_id: thread_id.clone()
+        parent_turn_id: .None
+        client_message_id: client_message_id.clone()
+        user_text: prompt.clone()
+        status: .Completed
+        route: .None
+        model_id: "opencode-go/deepseek-v4.1-flash"
+        usage: .None
+        error: .None
+        created_at: "2026-12-17T10:00:00.000Z"
+        completed_at: .Some("2026-12-17T10:00:01.000Z")
+        items: []
+        sources: []
+        attachments: attachments.clone()
+    }
+    anvil.contracts.ThreadSnapshot {
+        thread: thread_summary(thread_id)
+        turns: [turn]
+        active_path_turn_ids: [turn_id.clone()]
+    }
+}
+
+fn start_request(input: str) -> anvil.contracts.StartTurnRequest {
+    anvil.contracts.StartTurnRequest { input: input.clone() }
+}
+
+fn steer_request(expected: str, input: str) -> anvil.contracts.SteerTurnRequest {
+    anvil.contracts.SteerTurnRequest { expected_turn_id: expected.clone(), input: input.clone() }
+}
+
+fn stage_ready_file(
+    mut s: anvil.files.State,
+    frame: anvil.contracts.FrameContext,
+    filename: str,
+    text: str,
+    rec: anvil.contracts.AttachmentRecord,
+) -> str {
+    let effects = anvil.files.accept_candidates(mut s, frame, [
+        incoming(filename, anvil.files.mime_for_filename(filename.clone()), std.bytes.of_str(text))
+    ])
+    let commands = upload_commands(effects)
+    assert commands.len() == 1u64
+    let entries = anvil.files.current_entries(s, frame)
+    let local_id = entries[entries.len() - 1u64].local_id.clone()
+    complete_upload(mut s, frame, commands[0].clone(), rec)
+    local_id
+}
+
+test "new chat sends frozen snapshot once and accepted chips are consumed" {
+    let frame = thread_frame(.None)
+    let s = new_state(frame)
+    let local_id = stage_ready_file(
+        mut s,
+        frame,
+        "notes.txt",
+        "hello notes",
+        record("att-new", "notes.txt", .None, .None, 11u64),
+    )
+    assert anvil.files.can_submit(s, frame)
+    let prepared = anvil.files.prepare_submission(mut s, frame, start_request("Summarize the notes."))
+    let .Some(enriched) = prepared else { assert false; return }
+    assert enriched.attachment_ids is .Some(ids) && ids.len() == 1u64 && ids[0] == "att-new"
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    assert s.pending_submissions.len() == 1u64
+    let consumed = anvil.files.on_submission_accepted(mut s, frame, cid.clone())
+    assert consumed.is_empty()
+    assert anvil.files.current_entries(s, frame).is_empty()
+    assert s.pending_reconciles.is_empty()
+    let .Some(notice) = anvil.files.take_accepted_notice(mut s) else { assert false; return }
+    assert notice.client_message_id == cid
+    assert notice.local_ids.contains(local_id)
+    // A second acceptance notice for the same id changes nothing.
+    let again = anvil.files.on_submission_accepted(mut s, frame, cid)
+    assert again.is_empty()
+    assert anvil.files.current_entries(s, frame).is_empty()
+}
+
+test "steer 409 preserves chips and reports a definite rejection" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let local_id = stage_ready_file(
+        mut s,
+        frame,
+        "steer-notes.txt",
+        "steer bytes",
+        record("att-steer", "steer-notes.txt", .Some("thread-a"), .None, 11u64),
+    )
+    let prepared = anvil.files.prepare_steer(mut s, frame, steer_request("turn-running-1", "Steer with the file."))
+    let .Some(enriched) = prepared else { assert false; return }
+    assert enriched.attachment_ids is .Some(ids) && ids.len() == 1u64 && ids[0] == "att-steer"
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    let effects = anvil.files.on_submission_rejected(mut s, frame, cid, fault_http(409u16, "conflict"))
+    assert effects.is_empty()
+    assert s.pending_reconciles.is_empty()
+    let entries = anvil.files.current_entries(s, frame)
+    assert entries.len() == 1u64
+    assert entries[0].local_id == local_id
+    assert entries[0].status == .Ready
+    assert anvil.files.send_error(s, frame) is .Some(message) && message.contains("Could not send")
+    assert anvil.files.can_submit(s, frame)
+    assert s.cleanup_issued.is_empty()
+}
+
+test "upload during a pending send is not swept into the frozen snapshot" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let _first = stage_ready_file(
+        mut s,
+        frame,
+        "first.txt",
+        "first-bytes",
+        record("att-first", "first.txt", .Some("thread-a"), .None, 11u64),
+    )
+    let prepared = anvil.files.prepare_submission(mut s, frame, start_request("Compare these."))
+    let .Some(enriched) = prepared else { assert false; return }
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    let second_local = stage_ready_file(
+        mut s,
+        frame,
+        "second.txt",
+        "second-bytes!",
+        record("att-second", "second.txt", .Some("thread-a"), .None, 13u64),
+    )
+    let _ = anvil.files.on_submission_accepted(mut s, frame, cid)
+    let entries = anvil.files.current_entries(s, frame)
+    assert entries.len() == 1u64
+    assert entries[0].local_id == second_local
+    assert entries[0].filename == "second.txt"
+    assert entries[0].status == .Ready
+}
+
+test "switched thread acceptance consumes origin scope only" {
+    let frame_a = thread_frame(.Some("thread-a"))
+    let frame_b = thread_frame(.Some("thread-b"))
+    let s = new_state(frame_a)
+    stage_ready_file(
+        mut s,
+        frame_a,
+        "switched.txt",
+        "switched-bytes",
+        record("att-switched", "switched.txt", .Some("thread-a"), .None, 14u64),
+    )
+    let prepared = anvil.files.prepare_submission(mut s, frame_a, start_request("In A."))
+    let .Some(enriched) = prepared else { assert false; return }
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    stage_ready_file(
+        mut s,
+        frame_b,
+        "in-b.txt",
+        "b-bytes",
+        record("att-b", "in-b.txt", .Some("thread-b"), .None, 7u64),
+    )
+    let _ = anvil.files.on_submission_accepted(mut s, frame_b, cid)
+    assert anvil.files.current_entries(s, frame_a).is_empty()
+    let b_entries = anvil.files.current_entries(s, frame_b)
+    assert b_entries.len() == 1u64 && b_entries[0].filename == "in-b.txt"
+}
+
+test "lost response after acceptance reconciles from a fresh snapshot before reuse" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    stage_ready_file(
+        mut s,
+        frame,
+        "lost.txt",
+        "lost-bytes!!",
+        record("att-lost", "lost.txt", .Some("thread-a"), .None, 12u64),
+    )
+    let prepared = anvil.files.prepare_submission(mut s, frame, start_request("Summarize the lost file."))
+    let .Some(enriched) = prepared else { assert false; return }
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    let effects = anvil.files.on_submission_rejected(mut s, frame, cid.clone(), fault_kind(.Protocol, "expected event stream"))
+    let snapshots = snapshot_commands(effects)
+    assert snapshots.len() == 1u64
+    assert anvil.files.is_reconcile_blocked(s, frame)
+    assert !anvil.files.can_submit(s, frame)
+    assert anvil.files.current_entries(s, frame).len() == 1u64
+    let saved = record("att-lost", "lost.txt", .Some("thread-a"), .Some("turn-lost-1"), 12u64)
+    let proving = snapshot_with_turn("thread-a", "turn-lost-1", cid.clone(), "Summarize the lost file.", [saved])
+    let msg = reply_to(snapshots[0].clone(), .Snapshot(proving.clone()))
+    let _ = anvil.files.receive(mut s, msg, frame)
+    assert anvil.files.current_entries(s, frame).is_empty()
+    assert !anvil.files.is_reconcile_blocked(s, frame)
+    assert anvil.files.can_submit(s, frame)
+    let .Some(notice) = anvil.files.take_accepted_notice(mut s) else { assert false; return }
+    assert notice.client_message_id == cid
+    // Duplicate snapshot replies are ignored and never double-consume.
+    let duplicate = reply_to(snapshots[0].clone(), .Snapshot(proving))
+    let _ = anvil.files.receive(mut s, duplicate, frame)
+    assert anvil.files.current_entries(s, frame).is_empty()
+}
+
+test "reselection snapshot proves ambiguous acceptance without reuse" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    stage_ready_file(
+        mut s,
+        frame,
+        "reload.txt",
+        "reload-bytes!",
+        record("att-reload", "reload.txt", .Some("thread-a"), .None, 13u64),
+    )
+    let prepared = anvil.files.prepare_submission(mut s, frame, start_request("Summarize the reloaded file."))
+    let .Some(enriched) = prepared else { assert false; return }
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    let effects = anvil.files.on_submission_rejected(mut s, frame, cid.clone(), fault_kind(.Protocol, "expected event stream"))
+    assert snapshot_commands(effects).len() == 1u64
+    assert anvil.files.is_reconcile_blocked(s, frame)
+    let saved = record("att-reload", "reload.txt", .Some("thread-a"), .Some("turn-reload-1"), 13u64)
+    let proving = snapshot_with_turn("thread-a", "turn-reload-1", cid.clone(), "Summarize the reloaded file.", [saved])
+    let _ = anvil.files.observe_snapshot(mut s, frame, proving)
+    assert anvil.files.current_entries(s, frame).is_empty()
+    assert !anvil.files.is_reconcile_blocked(s, frame)
+    assert anvil.files.can_submit(s, frame)
+    let .Some(notice) = anvil.files.take_accepted_notice(mut s) else { assert false; return }
+    assert notice.client_message_id == cid
+}
+
+test "deleted attachment rejection preserves chips without reconciliation" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    stage_ready_file(
+        mut s,
+        frame,
+        "gone.txt",
+        "gone-bytes!!",
+        record("att-gone", "gone.txt", .Some("thread-a"), .None, 12u64),
+    )
+    let prepared = anvil.files.prepare_submission(mut s, frame, start_request("Use the deleted file."))
+    let .Some(enriched) = prepared else { assert false; return }
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    let effects = anvil.files.on_submission_rejected(mut s, frame, cid, fault_http(400u16, "invalid attachment"))
+    assert effects.is_empty()
+    assert !anvil.files.is_reconcile_blocked(s, frame)
+    let entries = anvil.files.current_entries(s, frame)
+    assert entries.len() == 1u64 && entries[0].status == .Ready
+    assert anvil.files.send_error(s, frame) is .Some(_)
+    assert anvil.files.can_submit(s, frame)
+}
+
+test "accepted attachment is never reused by the next message" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    stage_ready_file(
+        mut s,
+        frame,
+        "once.txt",
+        "once-bytes!!",
+        record("att-once", "once.txt", .Some("thread-a"), .None, 12u64),
+    )
+    let first = anvil.files.prepare_submission(mut s, frame, start_request("First use."))
+    let .Some(enriched) = first else { assert false; return }
+    assert enriched.attachment_ids is .Some(ids) && ids[0] == "att-once"
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    let _ = anvil.files.on_submission_accepted(mut s, frame, cid)
+    assert anvil.files.current_entries(s, frame).is_empty()
+    let second = anvil.files.prepare_submission(mut s, frame, start_request("Second use."))
+    let .Some(enriched2) = second else { assert false; return }
+    assert enriched2.attachment_ids is .None
+}
+
+test "snapshot never exceeds ten ids and extra chip stays staged" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let files: Vec<anvil.files.IncomingFile> = []
+    for i in 0..11u64 {
+        let name = "cap-${i}.txt"
+        files.push(incoming(name, "text/plain", std.bytes.of_str("cap-bytes")))
+    }
+    let effects = anvil.files.accept_candidates(mut s, frame, files)
+    let commands = upload_commands(effects)
+    assert commands.len() == 11u64
+    for i in 0..commands.len() {
+        let name = "cap-${i}.txt"
+        let id = "att-cap-${i}"
+        complete_upload(mut s, frame, commands[i].clone(), record(id.clone(), name, .Some("thread-a"), .None, 9u64))
+    }
+    let ready_count = anvil.files.current_entries(s, frame).len()
+    assert ready_count == 11u64
+    let prepared = anvil.files.prepare_submission(mut s, frame, start_request("Too many files."))
+    let .Some(enriched) = prepared else { assert false; return }
+    let .Some(sent) = enriched.attachment_ids.clone() else { assert false; return }
+    assert sent.len() == 10u64
+    let .Some(cid) = enriched.client_message_id.clone() else { assert false; return }
+    let _ = anvil.files.on_submission_accepted(mut s, frame, cid)
+    let remaining = anvil.files.current_entries(s, frame)
+    assert remaining.len() == 1u64
+    let .Some(rec) = remaining[0].record.clone() else { assert false; return }
+    assert !sent.contains(rec.id.clone())
+    assert remaining[0].status == .Ready
+}
+
+priv fn stage_entry(
+    local_id: str,
+    status: anvil.files.AttachmentStageStatus,
+    rec: Option<anvil.contracts.AttachmentRecord>,
+) -> anvil.files.StagedAttachment {
+    anvil.files.StagedAttachment {
+        local_id: local_id.clone()
+        draft_key: "scope"
+        filename: "file.txt"
+        status: status
+        record: rec.clone()
+    }
+}
+
+test "snapshot respects thread ownership, links, duplicates and new-chat scope" {
+    let entries: Vec<anvil.files.StagedAttachment> = [
+        stage_entry("ok-unassigned", .Ready, .Some(record("att-1", "att-1.txt", .None, .None, 1u64)))
+        stage_entry("ok-owned", .Ready, .Some(record("att-2", "att-2.txt", .Some("thread-a"), .None, 1u64)))
+        stage_entry("other-thread", .Ready, .Some(record("att-3", "att-3.txt", .Some("thread-b"), .None, 1u64)))
+        stage_entry("linked", .Ready, .Some(record("att-4", "att-4.txt", .Some("thread-a"), .Some("turn-1"), 1u64)))
+        stage_entry("uploading", .Uploading, .None)
+        stage_entry("failed", .Error, .Some(record("att-5", "att-5.txt", .None, .None, 1u64)))
+        stage_entry("duplicate-id", .Ready, .Some(record("att-1", "att-1.txt", .None, .None, 1u64)))
+    ]
+    let snap = anvil.files.snapshot_ready(entries.clone(), .Some("thread-a"))
+    let ids = snap.ids()
+    assert ids.contains("att-1") && ids.contains("att-2")
+    assert !ids.contains("att-3") && !ids.contains("att-4") && !ids.contains("att-5")
+    let new_chat = anvil.files.snapshot_ready(entries, .None)
+    assert new_chat.ids().contains("att-1")
+    assert !new_chat.ids().contains("att-2")
+}
+
+test "explicit download fetches bytes and missing content is reported" {
+    let frame = anvil.files.scene_frame(false, 1024.0, 720.0)
+    let s = anvil.files.scene_attachments()
+    assert s.downloaded.is_empty() && s.pending_downloads.is_empty()
+    let effects = anvil.files.request_download(mut s, frame, "att-saved-notes")
+    let downloads = download_commands(effects)
+    assert downloads.len() == 1u64
+    assert downloads[0].key.entity == "att-saved-notes"
+    assert anvil.files.download_pending(s, "att-saved-notes")
+    let msg = reply_to(downloads[0].clone(), .Download { mime: "text/plain", bytes: std.bytes.of_str("kept-bytes") })
+    let _ = anvil.files.receive(mut s, msg, frame)
+    assert !anvil.files.download_pending(s, "att-saved-notes")
+    let .Some(bytes) = s.downloaded.lookup("att-saved-notes") else { assert false; return }
+    assert bytes == std.bytes.of_str("kept-bytes")
+    // Second explicit press on an already-downloaded row does not refetch.
+    assert anvil.files.request_download(mut s, frame, "att-saved-notes").is_empty()
+
+    let missing_effects = anvil.files.request_download(mut s, frame, "att-missing")
+    let missing_cmds = download_commands(missing_effects)
+    assert missing_cmds.len() == 1u64
+    let failed = reply_to(missing_cmds[0].clone(), .Failed(fault_http(404u16, "not found")))
+    let _ = anvil.files.receive(mut s, failed, frame)
+    assert s.download_errors.lookup("att-missing") is .Some(message) && message == "Attachment content is missing"
+}
+
+test "attachments scene renders stored metadata once and keeps staged chips" {
+    let frame = anvil.files.scene_frame(false, 1024.0, 720.0)
+    let app = view_app(anvil.files.scene_attachments(), frame)
+    let (w, _sh) = scene_open(app, 1024.0, 720.0)
+    for id in ["att-saved-notes", "att-saved-budget"] {
+        let row = saved_row_id("turn-upload-1", id)
+        assert w.rect_of(row) is .Some(_)
+        let name_speak = w.a11y.speak(saved_filename_id("turn-upload-1", id))
+        assert name_speak.contains("notes") || name_speak.contains("budget")
+        let download = saved_download_id("turn-upload-1", id)
+        assert w.rect_of(download) is .Some(_)
+        assert w.a11y.speak(download).contains("Download")
+    }
+    assert w.a11y.speak(saved_meta_id("turn-upload-1", "att-saved-notes")).contains("12 B")
+    assert w.a11y.speak(saved_filename_id("turn-upload-1", "att-saved-budget")).contains("budget.csv")
+    // No bytes fetched by rendering; the next-message staged chips remain.
+    let scene = anvil.files.scene_attachments()
+    assert anvil.files.current_entries(scene, frame).len() == 4u64
+    assert !anvil.files.download_pending(scene, "att-saved-notes")
+    // Clicking Download emits the explicit Dispatch and marks the row pending.
+    let app2 = view_app(anvil.files.scene_attachments(), frame)
+    let (w2, _sh2) = scene_open(app2, 1024.0, 720.0)
+    click_key(mut w2, mut app2, saved_download_id("turn-upload-1", "att-saved-notes"))
+    assert download_commands(app2.effects.clone()).len() == 1u64
+    assert anvil.files.download_pending(app2.s, "att-saved-notes")
+}

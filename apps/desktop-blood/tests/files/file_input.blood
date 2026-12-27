@@ -1,0 +1,214 @@
+namespace anvil.tests.files
+
+// 07.02: native picker/drop share one staging path, validation, worker upload
+// commands, delayed results and the deterministic upload scene.
+
+test "picker and drop share one staging path and dispatch upload commands" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let effects = anvil.files.accept_candidates(mut s, frame, [
+        incoming("picked.txt", "text/plain", std.bytes.of_str("picked-bytes"))
+        incoming("dropped.csv", "text/csv", std.bytes.of_str("a,b\n1,2\n"))
+    ])
+    let commands = upload_commands(effects)
+    assert commands.len() == 2u64
+    let entries = anvil.files.current_entries(s, frame)
+    assert entries.len() == 2u64
+    assert entries[0].local_id != entries[1].local_id
+    assert entries[0].status == .Uploading
+    assert entries[1].status == .Uploading
+    assert entries[0].draft_key == entries[1].draft_key
+    assert entries[0].draft_key == anvil.files.frame_key(frame)
+    let key = anvil.files.frame_key(frame)
+    assert key.contains("thread-a")
+
+    let .Some(parts0) = upload_parts(commands[0].clone()) else { assert false; return }
+    assert parts0.0.scope.thread_id is .Some("thread-a")
+    assert parts0.1 == "picked.txt"
+    assert parts0.2 == "text/plain"
+    assert parts0.3 == std.bytes.of_str("picked-bytes")
+    let .Some(parts1) = upload_parts(commands[1].clone()) else { assert false; return }
+    assert parts1.1 == "dropped.csv"
+    assert parts1.2 == "text/csv"
+    assert parts1.3 == std.bytes.of_str("a,b\n1,2\n")
+
+    complete_upload(mut s, frame, commands[0].clone(), record("att-picked", "picked.txt", .Some("thread-a"), .None, 12u64))
+    complete_upload(mut s, frame, commands[1].clone(), record("att-dropped", "dropped.csv", .Some("thread-a"), .None, 8u64))
+    let ready = anvil.files.current_entries(s, frame)
+    assert ready[0].status == .Ready
+    assert ready[1].status == .Ready
+    let .Some(rec0) = ready[0].record.clone() else { assert false; return }
+    assert rec0.id == "att-picked"
+}
+
+test "picker cancellation is a no-op" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let effects = anvil.files.accept_candidates(mut s, frame, [])
+    assert effects.is_empty()
+    let attach = anvil.files.update(mut s, anvil.contracts.Intent.Activate {
+        owner: .Files
+        control: anvil.files.CONTROL_ATTACH
+        value: ""
+    }, frame)
+    assert attach.is_empty()
+    assert anvil.files.current_entries(s, frame).is_empty()
+    assert s.pending_uploads.is_empty()
+}
+
+test "duplicate filenames get distinct local ids and uploads" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let effects = anvil.files.accept_candidates(mut s, frame, [
+        incoming("notes.txt", "text/plain", std.bytes.of_str("first"))
+        incoming("notes.txt", "text/plain", std.bytes.of_str("second!"))
+    ])
+    let commands = upload_commands(effects)
+    assert commands.len() == 2u64
+    let entries = anvil.files.current_entries(s, frame)
+    assert entries.len() == 2u64
+    assert entries[0].local_id != entries[1].local_id
+    assert entries[0].filename == "notes.txt" && entries[1].filename == "notes.txt"
+    let payloads: Vec<Vec<u8>> = []
+    for command in commands {
+        let .Some(parts) = upload_parts(command.clone()) else { assert false; return }
+        payloads.push(parts.3)
+    }
+    assert payloads.contains(std.bytes.of_str("first"))
+    assert payloads.contains(std.bytes.of_str("second!"))
+}
+
+test "directory unavailable and oversize candidates are rejected before send" {
+    let frame = thread_frame(.Some("thread-a"))
+    let s = new_state(frame)
+    let folder = anvil.files.IncomingFile { filename: "a-folder", is_dir: true }
+    let missing = anvil.files.IncomingFile { filename: "missing.txt", missing: true }
+    let oversize = anvil.files.IncomingFile {
+        filename: "big.bin"
+        size_bytes: anvil.contracts.MAX_ATTACHMENT_BYTES + 1u64
+    }
+    let good = incoming("good.txt", "text/plain", std.bytes.of_str("good"))
+    let effects = anvil.files.accept_candidates(mut s, frame, [folder, missing, oversize, good])
+    let commands = upload_commands(effects)
+    assert commands.len() == 1u64
+    let .Some(parts) = upload_parts(commands[0].clone()) else { assert false; return }
+    assert parts.1 == "good.txt"
+    let entries = anvil.files.current_entries(s, frame)
+    assert entries.len() == 4u64
+    let folder_entry = find_entry(entries.clone(), "a-folder")
+    let missing_entry = find_entry(entries.clone(), "missing.txt")
+    let big_entry = find_entry(entries.clone(), "big.bin")
+    let good_entry = find_entry(entries.clone(), "good.txt")
+    assert folder_entry is .Some(f) && f.status == .Error && f.error is .Some(m) && m.contains("folder")
+    assert missing_entry is .Some(m) && m.status == .Error && m.error is .Some(t) && t.contains("unavailable")
+    assert big_entry is .Some(b) && b.status == .Error && b.error is .Some(t) && t.contains("20 MiB")
+    assert good_entry is .Some(g) && g.status == .Uploading
+    assert s.pending_uploads.len() == 1u64
+}
+
+test "native path intake reads fixture bytes and rejects bad paths" {
+    provide { std.sys.Host } {
+        let frame = thread_frame(.Some("thread-a"))
+        let s = new_state(frame)
+        let effects = anvil.files.accept_paths(mut s, frame, [
+            "fixtures/files/picked.txt"
+            "fixtures/files/does-not-exist.txt"
+            "fixtures/files"
+        ])
+        let commands = upload_commands(effects)
+        assert commands.len() == 1u64
+        let .Some(parts) = upload_parts(commands[0].clone()) else { assert false; return }
+        assert parts.1 == "picked.txt"
+        assert parts.2 == "text/plain"
+        assert parts.3 == std.bytes.of_str("picked-bytes")
+        let entries = anvil.files.current_entries(s, frame)
+        assert entries.len() == 3u64
+        let missing = find_entry(entries.clone(), "does-not-exist.txt")
+        let folder = find_entry(entries.clone(), "files")
+        assert missing is .Some(m) && m.status == .Error && m.error is .Some(t) && t.contains("unavailable")
+        assert folder is .Some(f) && f.status == .Error && f.error is .Some(t) && t.contains("folder")
+    }
+}
+
+test "late upload result after switching thread stays in original scope" {
+    let frame_a = thread_frame(.Some("thread-a"))
+    let frame_b = thread_frame(.Some("thread-b"))
+    let s = new_state(frame_a)
+    let effects = anvil.files.accept_candidates(mut s, frame_a, [
+        incoming("late.txt", "text/plain", std.bytes.of_str("late-bytes"))
+    ])
+    let commands = upload_commands(effects)
+    assert commands.len() == 1u64
+    assert anvil.files.current_entries(s, frame_b).is_empty()
+    complete_upload(mut s, frame_b, commands[0].clone(), record("att-late", "late.txt", .Some("thread-a"), .None, 10u64))
+    assert anvil.files.current_entries(s, frame_b).is_empty()
+    let a_entries = anvil.files.current_entries(s, frame_a)
+    assert a_entries.len() == 1u64
+    assert a_entries[0].status == .Ready
+    assert a_entries[0].record is .Some(r) && r.id == "att-late"
+}
+
+test "reconnect interrupts in-flight upload and ignores stale reply" {
+    let frame = thread_frame(.Some("thread-a"))
+    let frame2 = frame_for(SERVER, 2u64, .Some("project-1"), .Some("thread-a"), false, 1024.0, 720.0)
+    let s = new_state(frame)
+    let effects = anvil.files.accept_candidates(mut s, frame, [
+        incoming("interrupted.txt", "text/plain", std.bytes.of_str("interrupted-bytes"))
+    ])
+    let commands = upload_commands(effects)
+    assert commands.len() == 1u64
+    assert anvil.files.current_entries(s, frame)[0].status == .Uploading
+    anvil.files.sync_context(mut s, frame2)
+    let entries = anvil.files.current_entries(s, frame2)
+    assert entries.len() == 1u64
+    assert entries[0].status == .Error
+    assert entries[0].error is .Some(message) && message.contains("interrupted")
+    assert s.pending_uploads.is_empty()
+    // Stale generation reply must not mark the entry ready.
+    complete_upload(mut s, frame2, commands[0].clone(), record("att-stale", "interrupted.txt", .Some("thread-a"), .None, 17u64))
+    let after = anvil.files.current_entries(s, frame2)
+    assert after[0].status == .Error
+    assert after[0].record is .None
+}
+
+test "upload scene renders attach control and progress chips" {
+    let frame = anvil.files.scene_frame(false, 1024.0, 720.0)
+    let app = view_app(anvil.files.scene_upload(), frame)
+    let (w, sh) = scene_open(app, 1024.0, 720.0)
+    let _ = sh
+    let attach = attach_id()
+    assert w.rect_of(attach) is .Some(_)
+    assert w.a11y.speak(attach).contains("Attach files")
+    let entries = anvil.files.scene_upload()
+    let staged = anvil.files.current_entries(entries, frame)
+    assert staged.len() == 4u64
+    let cafe = by_id(staged, "local-att-3")
+    assert cafe is .Some(entry) && entry.filename == "café-data.csv"
+    for id in ["local-att-1", "local-att-2", "local-att-3", "local-att-4"] {
+        let chip = chip_id(id)
+        assert w.rect_of(chip) is .Some(_)
+    }
+    let status3 = chip_status_id("local-att-3")
+    assert w.a11y.speak(status3).contains("Uploading")
+    let status4 = chip_status_id("local-att-4")
+    assert w.a11y.speak(status4).contains("20 MiB")
+    assert w.a11y.speak(chip_filename_id("local-att-1")).contains("notes.txt")
+    // Access.speak ASCII-folds non-ASCII bytes, so verify the visible name
+    // through its ASCII suffix and the exact filename in state above.
+    assert w.a11y.speak(chip_filename_id("local-att-3")).contains("data.csv")
+    assert w.a11y.speak(send_id()).contains("dimmed")
+    // Compact dark scene still lays out the keys within the viewport.
+    let dark_frame = anvil.files.scene_frame(true, 720.0, 640.0)
+    let dark_app = view_app(anvil.files.scene_upload(), dark_frame)
+    let (dw, _dsh) = scene_open(dark_app, 720.0, 640.0)
+    for id in ["local-att-1", "local-att-2", "local-att-3", "local-att-4"] {
+        let .Some(r) = dw.rect_of(chip_id(id)) else { assert false; return }
+        assert r.x >= 0.0 && r.w > 0.0 && r.x + r.w <= 720.5
+    }
+}
+
+test "remove and retry keys are stable" {
+    assert anvil.files.composer_attachment_key("local-att-9") == "composer-attachment-local-att-9"
+    assert anvil.files.attachment_remove_key("local-att-9") == "composer-attachment-remove-local-att-9"
+    assert anvil.files.attachment_retry_key("local-att-9") == "composer-attachment-retry-local-att-9"
+}

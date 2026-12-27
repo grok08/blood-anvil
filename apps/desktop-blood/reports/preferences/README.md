@@ -89,9 +89,9 @@ Control key strings accepted by `Intent.Activate { owner: .Preferences, control,
 - `apps/desktop-blood/src/preferences/shortcuts.blood` — central shortcut registry, platform chords, ui adapter, focus/overlay stack, quick-switcher operations.
 - `apps/desktop-blood/src/preferences/state.blood` — `State`, `initial`, `update`, `receive`, controls, server scoping, drafts, scenes.
 - `apps/desktop-blood/src/preferences/view.blood` — settings/switcher view, controls, `focus_target_id`, `view_preferences_controls`.
-- `apps/desktop-blood/tests/preferences/preferences_test.blood` — codec/file/validation/store/state/server tests (10 tests).
-- `apps/desktop-blood/tests/preferences/shortcuts_test.blood` — registry/chord/focus/switcher/escape tests (8 tests).
-- `apps/desktop-blood/tests/preferences/view_test.blood` — headless Scene view/layout/control/focus/IME tests (8 tests).
+- `apps/desktop-blood/tests/preferences/preferences_test.blood` — codec/file/validation/store/state/server tests (11 tests).
+- `apps/desktop-blood/tests/preferences/shortcuts_test.blood` — registry/chord/focus/switcher/escape tests (9 tests).
+- `apps/desktop-blood/tests/preferences/view_test.blood` — headless Scene view/layout/control/focus/IME tests (6 tests).
 - `apps/desktop-blood/reports/preferences/README.md` — this report.
 
 No shared manifests, contracts, entry points, scene registry, scripts, or other lanes were changed.
@@ -112,7 +112,11 @@ No shared manifests, contracts, entry points, scene registry, scripts, or other 
   - `Isolation preferences [preferences] test tests/preferences`
   - `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (exit 0)
   - Snapshot/evidence: `target/blood-check/runs/lane-324ccc232a434575a78e66bfa182e658/` (compiler.log, verification.txt).
-- Isolated source check (`./scripts/blood/run.ps1 check src/preferences`): see final command result appended by lead replay; source compiles cleanly in the lane snapshot.
+- Isolated source check (`./scripts/blood/run.ps1 check src/preferences`):
+  - preflight: `Verified standalone blood-anvil on blood/implementation at 51b0c64`
+  - `Isolation preferences [preferences] check`
+  - `ok: check` (exit 0)
+  - Snapshot: `target/blood-check/runs/lane-76daecdf9a184023a3569a08ea7ea40a/`.
 - Failures fixed during the lane run:
   1. `load_preferences_file` oversized-file warning: `read_regular_bounded` errored instead of returning bounded bytes; added `lstat` size check before reading so oversized files surface `too large` safely (test `preferences_test.blood:418`).
   2. View focus test after dispatch did not commit pending `Effect.Focus`; test now settles the view after dispatch (`settle_view`) so pending focus is applied (test `view_test.blood:268`).

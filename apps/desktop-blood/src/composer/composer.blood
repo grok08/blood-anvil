@@ -1,0 +1,2469 @@
+namespace anvil.composer
+
+// Composer lane (behavioral ID 03.01): native multiline editor, IME, selection,
+// clipboard intent, undo/redo, scoped persistent drafts, recovery, incognito
+// memory-only drafts, attachment/steering/model slots and accessibility.
+//
+// Public entry surface (contract revision 2):
+//   initial() -> State
+//   update(mut s: State, intent: anvil.contracts.Intent, frame: FrameContext) -> Vec<Effect>
+//   receive(mut s: State, msg: BackendMsg, frame: FrameContext) -> Vec<Effect>
+//   view(s: State, frame: FrameContext, mut v: ui.View<anvil.contracts.Intent>)
+//
+// The lead drives persistence off the UI thread through the typed draft-write
+// projection: poll `take_draft_write(s)`, write `DraftWrite.content` atomically to
+// `<app data>/drafts.v1`, then call `acknowledge_draft_save(s, w.revision, error)`.
+// Before the first frame call `attach_loaded_drafts(s, raw_file_text)`. On shutdown
+// call `flush_draft_write(s)` for the latest snapshot.
+
+pub const COMPOSER_INPUT_KEY: str = "timeline-composer-input"
+pub const COMPOSER_REGION_KEY: str = "timeline-composer"
+pub const COMPOSER_VERIFY_KEY: str = "composer-verify"
+pub const COMPOSER_SEND_KEY: str = "timeline-send"
+pub const COMPOSER_STOP_KEY: str = "composer-stop"
+pub const COMPOSER_NOTE_KEY: str = "timeline-composer-note"
+pub const COMPOSER_ATTACH_KEY: str = "composer-attach"
+pub const COMPOSER_MODEL_SLOT_KEY: str = "composer-model-slot"
+pub const COMPOSER_ATTACHMENTS_KEY: str = "composer-attachments"
+pub const DRAFTS_HEADER: str = "ANVIL-DRAFTS-V1"
+pub const DRAFTS_FILE_NAME: str = "drafts.v1"
+pub const MAX_DRAFTS_FILE_BYTES: u64 = 4_194_304
+pub const MAX_UNDO_ENTRIES: u64 = 64
+pub const MAX_UNDO_BYTES: u64 = 1_048_576
+pub const MAX_ATTACHMENTS_PER_SCOPE: u64 = 10
+pub const COMPOSER_CONTROL_INPUT: str = "composer-input"
+pub const COMPOSER_CONTROL_VERIFY: str = "composer-verify"
+pub const COMPOSER_CONTROL_SEND: str = "composer-send"
+pub const COMPOSER_CONTROL_STOP: str = "composer-stop"
+pub const COMPOSER_CONTROL_ATTACH: str = "composer-attach"
+pub const COMPOSER_CONTROL_ATTACH_REMOVE: str = "composer-attachment-remove"
+pub const COMPOSER_CONTROL_STARTER: str = "composer-starter"
+pub const COMPOSER_CONTROL_MODEL_SLOT: str = "composer-model-slot"
+pub const COMPOSER_CONTROL_BRANCH_CANCEL: str = "composer-branch-cancel"
+
+@derive(Eq, Copy, Show)
+pub enum AttachmentStageStatus {
+    Uploading
+    Ready
+    Error
+}
+
+@derive(Eq, Copy, Show)
+pub enum SubmissionKind {
+    Start
+    Steer
+}
+
+@derive(Eq, Copy)
+enum EditGroup {
+    Separate
+    Typing
+    Backspace
+    Delete
+}
+
+@derive(Eq)
+pub struct DraftEntry {
+    pub key: str
+    pub text: str
+    pub incognito: bool = false
+}
+
+pub struct UndoEntry {
+    pub text: str
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+}
+
+pub struct DraftWrite {
+    pub revision: u64
+    pub content: str
+}
+
+pub struct StagedAttachment {
+    pub local_id: str
+    pub draft_key: str
+    pub filename: str
+    pub mime_type: str
+    pub size_bytes: u64
+    pub status: AttachmentStageStatus = .Uploading
+    pub record: Option<anvil.contracts.AttachmentRecord> = .None
+    pub error: Option<str> = .None
+    pub removing: bool = false
+}
+
+pub struct PendingSubmission {
+    pub id: u64
+    pub kind: SubmissionKind
+    pub draft_key: str
+    pub prompt: str
+    pub model: Option<anvil.contracts.ModelSelection> = .None
+    pub verify: bool = false
+    pub attachment_ids: Vec<str> = []
+    pub attachment_local_ids: Vec<str> = []
+    pub turn_id: Option<str> = .None
+}
+
+pub struct State {
+    pub scope: anvil.contracts.Scope = anvil.contracts.Scope {
+        server: ""
+        generation: 0
+        project_id: .None
+        thread_id: .None
+        private: false
+    }
+    pub has_scope: bool = false
+    pub draft_key: str = ""
+    pub draft_text: str = ""
+    pub sel_anchor: u64 = 0
+    pub sel_caret: u64 = 0
+    pub composing: str = ""
+    pub composing_caret: u64 = 0
+    pub ended_preedit: bool = false
+    pub preferred_col: Option<u64> = .None
+    pub focused: bool = false
+    pub drafts: Vec<DraftEntry> = []
+    pub local_incognito_keys: Vec<str> = []
+    pub server_incognito_keys: Vec<str> = []
+    pub now_seconds: f64 = 0.0
+    pub verify: bool = false
+    pub model: Option<anvil.contracts.ModelSelection> = .None
+    pub model_label: str = "Default model"
+    pub read_only_memory: Option<bool> = .None
+    pub branch_parent: anvil.contracts.ParentTurnId = .Omitted
+    pub attachments: Vec<StagedAttachment> = []
+    pub attachment_drop_hover: bool = false
+    pub streaming: bool = false
+    pub steer_ready: bool = true
+    pub active_turn_id: Option<str> = .None
+    pub stopping: bool = false
+    pub reconcile_blocked: bool = false
+    pub pending: Vec<PendingSubmission> = []
+    pub next_submission_id: u64 = 0
+    pub last_submission_id: u64 = 0
+    pub status_error: Option<str> = .None
+    pub next_save_revision: u64 = 0
+    pub latest_save_revision: u64 = 0
+    pub acked_save_revision: u64 = 0
+    pub last_scheduled_content: str = ""
+    pub pending_write: Option<DraftWrite> = .None
+    pub write_in_flight: Option<u64> = .None
+    pub last_save_error: Option<str> = .None
+    pub persistence_enabled: bool = true
+    pub paste_requested: bool = false
+    pub pointer_down: bool = false
+    priv undo: std.VecDeque<UndoEntry> = std.VecDeque.new<UndoEntry>()
+    priv redo: std.VecDeque<UndoEntry> = std.VecDeque.new<UndoEntry>()
+    priv undo_bytes: u64 = 0
+    priv redo_bytes: u64 = 0
+    priv edit_group: EditGroup = .Separate
+    priv last_edit_seconds: f64 = 0.0
+}
+
+pub fn initial() -> State {
+    State {}
+}
+
+pub fn starter_prompt(index: u64) -> Option<str> {
+    match index {
+        0u64 => .Some("What changed in the Bun test runner recently? Summarize the most useful changes and cite the official docs.")
+        1u64 => .Some("Explain how an event-sourced turn engine works, using a small concrete example and plain language.")
+        2u64 => .Some("Compare SQLite and Postgres for a local-first desktop app. Give a short table and a clear recommendation.")
+        3u64 => .Some("Rewrite these rough notes as a concise project update with a clear next step: we shipped the new composer, fixed the draft bug, and still need to test mobile.")
+        _ => .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small pure utilities and encoding helpers
+// ---------------------------------------------------------------------------
+
+pub fn normalize_server(server: str) -> str {
+    let s = server.trim().clone()
+    let out = s
+    while out.ends_with("/") {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+pub fn new_chat_key(server: str, project_id: Option<str>) -> str {
+    let srv = normalize_server(server)
+    match project_id {
+        .Some(id) => if id.trim().is_empty() { "${srv}|new:all" } else { "${srv}|new:${id}" }
+        .None => "${srv}|new:all"
+    }
+}
+
+pub fn thread_key(server: str, thread_id: str) -> str {
+    let srv = normalize_server(server)
+    "${srv}|thread:${thread_id}"
+}
+
+pub fn draft_key_for(scope: anvil.contracts.Scope) -> str {
+    match scope.thread_id {
+        .Some(id) => if id.trim().is_empty() { new_chat_key(scope.server, scope.project_id) } else { thread_key(scope.server, id) }
+        .None => new_chat_key(scope.server, scope.project_id)
+    }
+}
+
+pub fn current_key(s: State) -> str {
+    s.draft_key.clone()
+}
+
+fn hex_digit(n: u8) -> u32 {
+    if n < 10u8 { ('0' + n).to_u32() } else { ('a' + (n - 10u8)).to_u32() }
+}
+
+pub fn hex_encode(s: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, s.len * 2u64)
+    for i in 0..s.len {
+        let b = s.byte(i)
+        out.push_char(std.text.Char(hex_digit(b >> 4)))
+        out.push_char(std.text.Char(hex_digit(b & 15u8)))
+    }
+    out
+}
+
+fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10u8 }
+    else { 255u8 }
+}
+
+pub fn hex_decode(s: str) -> Option<str> {
+    if s.len() % 2u64 != 0u64 { return .None }
+    let bytes: Vec<u8> = []
+    let i: u64 = 0u64
+    while i + 1u64 < s.len() {
+        let hi = hex_value(s.byte(i))
+        let lo = hex_value(s.byte(i + 1u64))
+        if hi == 255u8 || lo == 255u8 { return .None }
+        bytes.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    let text = std.text.from_utf8(bytes) ?? ""
+    .Some(move text)
+}
+
+pub fn mods_bits(m: ui.Mods) -> u64 {
+    let bits: u64 = 0u64
+    if m.shift { bits |= 1u64 }
+    if m.opt { bits |= 2u64 }
+    if m.ctrl { bits |= 4u64 }
+    if m.cmd { bits |= 8u64 }
+    bits
+}
+
+pub fn bits_mods(bits: u64) -> ui.Mods {
+    ui.Mods {
+        shift: (bits & 1u64) != 0u64
+        opt: (bits & 2u64) != 0u64
+        ctrl: (bits & 4u64) != 0u64
+        cmd: (bits & 8u64) != 0u64
+    }
+}
+
+fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    std.num.parse_u64(text) ?? fallback
+}
+
+// ---------------------------------------------------------------------------
+// Draft file format: versioned, escaped, compacting, corrupt-safe
+// ---------------------------------------------------------------------------
+
+fn escape_field(value: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, value.len)
+    let i: u64 = 0u64
+    while i < value.len {
+        let d = std.text.decode_char(value, i)
+        let step = if d.len == 0u64 { 1u64 } else { d.len }
+        let end = if i + step > value.len { value.len } else { i + step }
+        let c = d.c
+        if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else { out.push(value[i..end]) }
+        i = end
+    }
+    out
+}
+
+fn unescape_field(raw: str) -> Option<str> {
+    let out: str = ""
+    std.text.reserve(mut out, raw.len)
+    let i: u64 = 0u64
+    while i < raw.len {
+        let c = raw.byte(i)
+        if c == '\\' {
+            i += 1u64
+            if i >= raw.len { return .None }
+            let n = raw.byte(i)
+            if n == '\\' { out.push("\\") }
+            else if n == 'n' { out.push("\n") }
+            else if n == 'r' { out.push("\r") }
+            else if n == 't' { out.push("\t") }
+            else { return .None }
+            i += 1u64
+        } else if c == '\t' || c == '\r' || c == '\n' {
+            return .None
+        } else {
+            let d = std.text.decode_char(raw, i)
+            let step = if d.len == 0u64 { 1u64 } else { d.len }
+            let end = if i + step > raw.len { raw.len } else { i + step }
+            out.push(raw[i..end])
+            i = end
+        }
+    }
+    .Some(move out)
+}
+
+pub fn compact_drafts(entries: Vec<DraftEntry>) -> Vec<DraftEntry> {
+    let out: Vec<DraftEntry> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if !e.key.is_empty() && !e.text.trim().is_empty() {
+            if !has_entry(out, e.key) {
+                out.push(DraftEntry { key: e.key.clone(), text: e.text.clone(), incognito: e.incognito })
+            }
+        }
+    }
+    out
+}
+
+fn has_entry(entries: Vec<DraftEntry>, key: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return true }
+    }
+    false
+}
+
+fn find_entry(entries: Vec<DraftEntry>, key: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Encodes compacted entries sorted by key into the versioned line format.
+pub fn encode_drafts(entries: Vec<DraftEntry>) -> str {
+    let compacted = compact_drafts(entries)
+    let keys: Vec<str> = []
+    let by_key: Vec<str> = []
+    for i in 0..compacted.len() {
+        let k = compacted[i].key
+        if !has_str(keys, k) {
+            keys.push(k.clone())
+            by_key.push(compacted[i].text.clone())
+        }
+    }
+    // Insertion sort keys keeping parallel texts (draft counts are small).
+    let i: u64 = 1u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        let t = by_key[i].clone()
+        let j = i
+        while j > 0u64 && str_less(k, keys[j - 1u64]) {
+            keys[j] = keys[j - 1u64].clone()
+            by_key[j] = by_key[j - 1u64].clone()
+            j -= 1u64
+        }
+        keys[j] = k
+        by_key[j] = t
+        i += 1u64
+    }
+    let out: str = ""
+    out.push(DRAFTS_HEADER)
+    out.push("\n")
+    for ix in 0..keys.len() {
+        out.push(escape_field(keys[ix]))
+        out.push("\t")
+        out.push(escape_field(by_key[ix]))
+        out.push("\n")
+    }
+    out
+}
+
+fn has_str(xs: Vec<str>, value: str) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == value { return true }
+    }
+    false
+}
+
+fn str_less(a: str, b: str) -> bool {
+    let n = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y { return x < y }
+    }
+    a.len < b.len
+}
+
+/// Decodes the drafts file. Any corrupt header, line or escape yields an empty list.
+pub fn decode_drafts(raw: str) -> Vec<DraftEntry> {
+    let out: Vec<DraftEntry> = []
+    let lines = raw.split("\n")
+    if lines.len() == 0u64 { return out }
+    let header = lines[0]
+    if header.trim() != DRAFTS_HEADER { return out }
+    let ix: u64 = 1u64
+    while ix < lines.len() {
+        let line = lines[ix]
+        ix += 1u64
+        if !line.is_empty() {
+            let parts = line.split("\t")
+            if parts.len() != 2u64 { return [] }
+            let key_raw = parts[0]
+            if key_raw.is_empty() { return [] }
+            let key = unescape_field(key_raw) ?? return []
+            let value = unescape_field(parts[1]) ?? return []
+            if !key.is_empty() && !value.trim().is_empty() {
+                if !has_entry(out, key) {
+                    out.push(DraftEntry { key: key.clone(), text: value.clone(), incognito: false })
+                }
+            }
+        }
+    }
+    compact_drafts(out)
+}
+
+pub fn is_draft_corrupt_or_oversize(raw: str) -> bool {
+    raw.len > MAX_DRAFTS_FILE_BYTES || decode_drafts(raw).is_empty() && raw != "${DRAFTS_HEADER}\n"
+}
+
+// ---------------------------------------------------------------------------
+// Editor core (pure multiline editing over UTF-8 byte offsets)
+// ---------------------------------------------------------------------------
+
+pub fn is_composing(s: State) -> bool {
+    s.composing.len() > 0
+}
+
+pub fn sel_start(s: State) -> u64 {
+    if s.sel_anchor < s.sel_caret { s.sel_anchor } else { s.sel_caret }
+}
+
+pub fn sel_end(s: State) -> u64 {
+    if s.sel_anchor > s.sel_caret { s.sel_anchor } else { s.sel_caret }
+}
+
+pub fn selected_text(s: State) -> str {
+    let lo = sel_start(s)
+    let hi = sel_end(s)
+    if hi <= lo || hi > s.draft_text.len { return "" }
+    s.draft_text[lo..hi].clone()
+}
+
+pub fn select_all(mut s: State) {
+    clear_preedit_state(mut s)
+    let len = s.draft_text.len
+    s.sel_anchor = 0u64
+    s.sel_caret = len
+    s.preferred_col = .None
+    s.edit_group = .Separate
+}
+
+pub fn select_range(mut s: State, anchor: u64, caret: u64) {
+    clear_preedit_state(mut s)
+    s.edit_group = .Separate
+    s.preferred_col = .None
+    s.sel_anchor = snap_pos(s.draft_text, anchor)
+    s.sel_caret = snap_pos(s.draft_text, caret)
+}
+
+fn snap_pos(text: str, at: u64) -> u64 {
+    let n = text.len
+    let pos = if at > n { n } else { at }
+    ui.edit_snap(text, 0u64, n, pos)
+}
+
+fn clear_preedit_state(mut s: State) {
+    s.composing = ""
+    s.composing_caret = 0u64
+    s.ended_preedit = false
+}
+
+fn remember_undo(mut s: State) {
+    if s.draft_text.len > MAX_UNDO_BYTES {
+        s.undo.clear()
+        s.undo_bytes = 0u64
+        return
+    }
+    while s.undo.len() >= MAX_UNDO_ENTRIES || s.undo_bytes + s.draft_text.len > MAX_UNDO_BYTES {
+        let .Some(oldest) = s.undo.pop_front() else { break }
+        s.undo_bytes -= oldest.text.len
+    }
+    s.undo.push_back(UndoEntry { text: s.draft_text.clone(), anchor: s.sel_anchor, caret: s.sel_caret })
+    s.undo_bytes += s.draft_text.len
+}
+
+fn splice_text(base: str, lo: u64, hi: u64, insert: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, base.len - (hi - lo) + insert.len)
+    out.push(base[0..lo])
+    out.push(insert)
+    out.push(base[hi..base.len])
+    out
+}
+
+fn normalize_multiline(raw: str) -> str {
+    let out: str = ""
+    std.text.reserve(mut out, raw.len)
+    let i: u64 = 0u64
+    let cr = false
+    while i < raw.len {
+        let c = std.text.decode_char(raw, i)
+        i += c.len
+        if c.c == '\n' && cr {
+            cr = false
+            continue
+        }
+        cr = c.c == '\r'
+        if c.c == '\r' || c.c == '\n' {
+            if c.c == '\r' { out.push("\n") } else { out.push("\n") }
+        } else if c.c == '\t' || (c.c >= 32u32 && c.c != 127u32) {
+            let start = i - c.len
+            out.push(raw[start..i])
+        }
+    }
+    out
+}
+
+fn editor_apply(mut s: State, lo: u64, hi: u64, insert: str, group: EditGroup) {
+    if lo == hi && insert.len == 0u64 { return }
+    if hi >= lo && hi <= s.draft_text.len && s.draft_text[lo..hi] == insert {
+        clear_preedit_state(mut s)
+        s.sel_anchor = snap_pos(s.draft_text, hi)
+        s.sel_caret = s.sel_anchor
+        s.edit_group = .Separate
+        return
+    }
+    let now = s.now_seconds
+    let merge = group != .Separate && s.edit_group == group && sel_start(s) == sel_end(s)
+        && s.ended_preedit == false && now >= s.last_edit_seconds
+        && now - s.last_edit_seconds <= 0.75
+    if !merge {
+        remember_undo(mut s)
+    }
+    s.redo.clear()
+    s.redo_bytes = 0u64
+    s.edit_group = group
+    s.last_edit_seconds = now
+    let len = s.draft_text.len
+    if lo == len && hi == len {
+        s.draft_text.push(insert)
+    } else {
+        s.draft_text = splice_text(s.draft_text, lo, hi, insert)
+    }
+    clear_preedit_state(mut s)
+    let caret = snap_pos(s.draft_text, lo + insert.len)
+    s.sel_anchor = caret
+    s.sel_caret = caret
+    s.preferred_col = .None
+    record_and_schedule(mut s)
+}
+
+fn replace_with_edit(mut s: State, lo: u64, hi: u64, insert: str) {
+    editor_apply(mut s, lo, hi, insert, .Separate)
+}
+
+pub fn insert_typed_text(mut s: State, raw: str) {
+    let text = normalize_multiline(raw)
+    if text.len == 0u64 { return }
+    let lo = sel_start(s)
+    let hi = sel_end(s)
+    let was_composing = is_composing(s) || s.ended_preedit
+    let group = if was_composing || text.next_grapheme(0) < text.len { EditGroup.Separate } else { EditGroup.Typing }
+    s.edit_group = if was_composing { .Separate } else { s.edit_group }
+    editor_apply(mut s, lo, hi, text, group)
+}
+
+pub fn preedit(mut s: State, raw: str, caret_end: u64) {
+    let had = is_composing(s)
+    s.ended_preedit = had
+    s.composing = ""
+    s.composing_caret = 0u64
+    s.edit_group = .Separate
+    let text = normalize_multiline(raw)
+    if text.len == 0u64 { return }
+    s.composing = text
+    s.composing_caret = snap_pos(s.composing, caret_end)
+}
+
+pub fn commit_ime(mut s: State, raw: str) {
+    let text = normalize_multiline(raw)
+    let lo = sel_start(s)
+    let hi = sel_end(s)
+    if text.len == 0u64 {
+        clear_preedit_state(mut s)
+        s.edit_group = .Separate
+        return
+    }
+    s.edit_group = .Separate
+    s.ended_preedit = true
+    s.composing = ""
+    s.composing_caret = 0u64
+    editor_apply(mut s, lo, hi, text, .Separate)
+    s.ended_preedit = false
+}
+
+pub fn paste_text(mut s: State, raw: str) {
+    s.paste_requested = false
+    let text = normalize_multiline(raw)
+    if text.len == 0u64 { return }
+    let lo = sel_start(s)
+    let hi = sel_end(s)
+    s.edit_group = .Separate
+    editor_apply(mut s, lo, hi, text, .Separate)
+}
+
+pub fn insert_newline(mut s: State) {
+    let lo = sel_start(s)
+    let hi = sel_end(s)
+    s.edit_group = .Separate
+    editor_apply(mut s, lo, hi, "\n", .Separate)
+}
+
+fn undo(mut s: State) {
+    let .Some(item) = s.undo.pop_back() else { return }
+    s.undo_bytes -= item.text.len
+    if s.draft_text.len <= MAX_UNDO_BYTES {
+        s.redo.push_back(UndoEntry { text: s.draft_text.clone(), anchor: s.sel_anchor, caret: s.sel_caret })
+        s.redo_bytes += s.draft_text.len
+    }
+    clear_preedit_state(mut s)
+    s.draft_text = move item.text
+    s.sel_anchor = snap_pos(s.draft_text, item.anchor)
+    s.sel_caret = snap_pos(s.draft_text, item.caret)
+    s.edit_group = .Separate
+    s.preferred_col = .None
+    record_and_schedule(mut s)
+}
+
+fn redo(mut s: State) {
+    let .Some(item) = s.redo.pop_back() else { return }
+    s.redo_bytes -= item.text.len
+    if s.draft_text.len <= MAX_UNDO_BYTES {
+        s.undo.push_back(UndoEntry { text: s.draft_text.clone(), anchor: s.sel_anchor, caret: s.sel_caret })
+        s.undo_bytes += s.draft_text.len
+    }
+    clear_preedit_state(mut s)
+    s.draft_text = move item.text
+    s.sel_anchor = snap_pos(s.draft_text, item.anchor)
+    s.sel_caret = snap_pos(s.draft_text, item.caret)
+    s.edit_group = .Separate
+    s.preferred_col = .None
+    record_and_schedule(mut s)
+}
+
+fn line_start(text: str, pos: u64) -> u64 {
+    let p = if pos > text.len { text.len } else { pos }
+    loop (i: u64 = p) {
+        if i == 0u64 { break 0u64 }
+        if text.byte(i - 1u64) == '\n' { break i }
+        continue(i - 1u64)
+    }
+}
+
+fn line_end(text: str, pos: u64) -> u64 {
+    let p = if pos > text.len { text.len } else { pos }
+    loop (i: u64 = p) {
+        if i >= text.len { break text.len }
+        if text.byte(i) == '\n' { break i }
+        continue(i + 1u64)
+    }
+}
+
+fn grapheme_col(text: str, line_lo: u64, at: u64) -> u64 {
+    let limit = if at > text.len { text.len } else { at }
+    loop (p: u64 = line_lo, col: u64 = 0u64) {
+        if p >= limit { break col }
+        let nxt = text.next_grapheme(p)
+        if nxt <= p || nxt > limit { break col }
+        continue(nxt, col + 1u64)
+    }
+}
+
+fn pos_at_col(text: str, line_lo: u64, max_col: u64, end: u64) -> u64 {
+    loop (p: u64 = line_lo, col: u64 = 0u64) {
+        if col >= max_col || p >= end { break p }
+        let nxt = text.next_grapheme(p)
+        if nxt <= p || nxt > end { break p }
+        continue(nxt, col + 1u64)
+    }
+}
+
+fn move_vertical(mut s: State, up: bool, extend: bool) {
+    let caret = snap_pos(s.draft_text, s.sel_caret)
+    let ls = line_start(s.draft_text, caret)
+    let le = line_end(s.draft_text, caret)
+    let col = match s.preferred_col {
+        .Some(c) => c
+        .None => grapheme_col(s.draft_text, ls, caret)
+    }
+    let target: u64 = if up {
+        if ls == 0u64 { ls } else {
+            let prev_end = ls - 1u64
+            let prev_start = line_start(s.draft_text, prev_end)
+            pos_at_col(s.draft_text, prev_start, col, prev_end)
+        }
+    } else {
+        if le >= s.draft_text.len { le } else {
+            let next_start = le + 1u64
+            let next_end = line_end(s.draft_text, next_start)
+            pos_at_col(s.draft_text, next_start, col, next_end)
+        }
+    }
+    clear_preedit_state(mut s)
+    s.preferred_col = .Some(col)
+    s.edit_group = .Separate
+    if extend {
+        s.sel_caret = snap_pos(s.draft_text, target)
+    } else {
+        s.sel_anchor = snap_pos(s.draft_text, target)
+        s.sel_caret = s.sel_anchor
+    }
+}
+
+fn delete_selection_or_step(mut s: State, right: bool, unit: ui.CaretUnit, group: EditGroup) {
+    let lo = sel_start(s)
+    let hi = sel_end(s)
+    if hi > lo {
+        replace_with_edit(mut s, lo, hi, "")
+        return
+    }
+    let caret = snap_pos(s.draft_text, s.sel_caret)
+    let target: u64 = if unit is .Line {
+        if right { line_end(s.draft_text, caret) } else { line_start(s.draft_text, caret) }
+    } else {
+        ui.edit_step(s.draft_text, 0u64, s.draft_text.len, caret, right, unit)
+    }
+    if target == caret { return }
+    if target > caret {
+        editor_apply(mut s, caret, target, "", group)
+    } else {
+        editor_apply(mut s, target, caret, "", group)
+    }
+}
+
+fn move_caret(mut s: State, right: bool, extend: bool, unit: ui.CaretUnit) {
+    let s_lo = sel_start(s)
+    let s_hi = sel_end(s)
+    clear_preedit_state(mut s)
+    s.edit_group = .Separate
+    s.preferred_col = .None
+    let caret = snap_pos(s.draft_text, s.sel_caret)
+    let target: u64 = if !extend && unit is .Grapheme && s_hi > s_lo {
+        if right { s_hi } else { s_lo }
+    } else if unit is .Line {
+        if right { line_end(s.draft_text, caret) } else { line_start(s.draft_text, caret) }
+    } else {
+        ui.edit_step(s.draft_text, 0u64, s.draft_text.len, caret, right, unit)
+    }
+    if extend {
+        s.sel_caret = snap_pos(s.draft_text, target)
+    } else {
+        s.sel_anchor = snap_pos(s.draft_text, target)
+        s.sel_caret = s.sel_anchor
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped drafts, incognito and asynchronous save state machine
+// ---------------------------------------------------------------------------
+
+pub fn is_key_incognito(s: State, key: str) -> bool {
+    if has_str(s.local_incognito_keys, key) || has_str(s.server_incognito_keys, key) { return true }
+    s.has_scope && s.draft_key == key && s.scope.private
+}
+
+pub fn draft_is_incognito(s: State) -> bool {
+    is_key_incognito(s, s.draft_key)
+}
+
+fn persisted_sorted(s: State) -> Vec<DraftEntry> {
+    let out: Vec<DraftEntry> = []
+    for i in 0..s.drafts.len() {
+        let e = s.drafts[i]
+        if !e.key.is_empty() && !e.text.trim().is_empty() && !is_key_incognito(s, e.key) {
+            if !has_entry(out, e.key) {
+                out.push(DraftEntry { key: e.key.clone(), text: e.text.clone(), incognito: false })
+            }
+        }
+    }
+    // Sort by key with a small insertion sort.
+    let i: u64 = 1u64
+    while i < out.len() {
+        let cur = DraftEntry { key: out[i].key.clone(), text: out[i].text.clone(), incognito: false }
+        let j = i
+        while j > 0u64 && str_less(cur.key, out[j - 1u64].key) {
+            out[j] = DraftEntry { key: out[j - 1u64].key.clone(), text: out[j - 1u64].text.clone(), incognito: false }
+            j -= 1u64
+        }
+        out[j] = cur
+        i += 1u64
+    }
+    out
+}
+
+pub fn persisted_drafts(s: State) -> Vec<DraftEntry> {
+    persisted_sorted(s)
+}
+
+fn set_draft_map_entry(mut s: State, key: str, text: str) {
+    let found = find_entry(s.drafts, key)
+    if text.is_empty() {
+        if found is .Some(ix) {
+            let next: Vec<DraftEntry> = []
+            for i in 0..s.drafts.len() {
+                if i != ix { next.push(DraftEntry { key: s.drafts[i].key.clone(), text: s.drafts[i].text.clone(), incognito: s.drafts[i].incognito }) }
+            }
+            s.drafts = move next
+        }
+        return
+    }
+    let inc = is_key_incognito(s, key)
+    match found {
+        .Some(ix) => {
+            s.drafts[ix].text = text.clone()
+            s.drafts[ix].incognito = inc
+        }
+        .None => {
+            s.drafts.push(DraftEntry { key: key.clone(), text: text.clone(), incognito: inc })
+        }
+    }
+}
+
+fn record_active_draft(mut s: State) {
+    if !s.has_scope || s.draft_key.is_empty() { return }
+    let key = s.draft_key.clone()
+    let text = s.draft_text.clone()
+    set_draft_map_entry(mut s, key, text)
+}
+
+fn schedule_save(mut s: State) {
+    if !s.persistence_enabled { return }
+    let desired = persisted_sorted(s)
+    let encoded = encode_drafts(desired)
+    let had_error = s.last_save_error.is_some()
+    if encoded == s.last_scheduled_content && !had_error { return }
+    s.next_save_revision += 1u64
+    let rev = s.next_save_revision
+    s.latest_save_revision = rev
+    s.last_scheduled_content = encoded.clone()
+    s.last_save_error = .None
+    if encoded.len > MAX_DRAFTS_FILE_BYTES {
+        s.last_save_error = .Some("drafts file exceeds the 4194304 byte limit")
+        return
+    }
+    s.pending_write = .Some(DraftWrite { revision: rev, content: encoded })
+}
+
+fn record_and_schedule(mut s: State) {
+    record_active_draft(mut s)
+    schedule_save(mut s)
+}
+
+/// Replaces active draft text programmatically (starter prompt, host programmatic set).
+pub fn set_draft_text(mut s: State, raw: str) {
+    let text = normalize_multiline(raw)
+    s.draft_text = move text
+    let end = s.draft_text.len
+    s.sel_anchor = end
+    s.sel_caret = end
+    clear_preedit_state(mut s)
+    s.undo.clear()
+    s.redo.clear()
+    s.undo_bytes = 0u64
+    s.redo_bytes = 0u64
+    s.edit_group = .Separate
+    s.preferred_col = .None
+    record_and_schedule(mut s)
+}
+
+pub fn fill_starter(mut s: State, index: u64) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    let .Some(prompt) = starter_prompt(index) else { return effects }
+    set_draft_text(mut s, prompt)
+    s.status_error = .None
+    effects.push(anvil.contracts.Effect.Focus(COMPOSER_INPUT_KEY))
+    effects
+}
+
+fn scope_same(a: anvil.contracts.Scope, b: anvil.contracts.Scope) -> bool {
+    if a.server != b.server || a.private != b.private { return false }
+    let pa = match a.project_id { .Some(v) => "1:${v}", .None => "0" }
+    let pb = match b.project_id { .Some(v) => "1:${v}", .None => "0" }
+    if pa != pb { return false }
+    let ta = match a.thread_id { .Some(v) => "1:${v}", .None => "0" }
+    let tb = match b.thread_id { .Some(v) => "1:${v}", .None => "0" }
+    ta == tb
+}
+
+fn load_active_from_map(mut s: State, key: str) {
+    let text = match find_entry(s.drafts, key) {
+        .Some(ix) => s.drafts[ix].text.clone()
+        .None => ""
+    }
+    s.draft_text = move text
+    let end = s.draft_text.len
+    s.sel_anchor = end
+    s.sel_caret = end
+    clear_preedit_state(mut s)
+    s.preferred_col = .None
+    s.undo.clear()
+    s.redo.clear()
+    s.undo_bytes = 0u64
+    s.redo_bytes = 0u64
+    s.edit_group = .Separate
+}
+
+/// Syncs state to the frame scope. Returns true when the active draft key changed.
+pub fn sync_scope(mut s: State, scope: anvil.contracts.Scope) -> bool {
+    if s.has_scope && scope_same(s.scope, scope) {
+        if scope.private && !has_str(s.local_incognito_keys, s.draft_key) {
+            s.local_incognito_keys.push(s.draft_key.clone())
+            let entry_inc = draft_is_incognito(s)
+            if find_entry(s.drafts, s.draft_key) is .Some(ix) { s.drafts[ix].incognito = entry_inc }
+            schedule_save(mut s)
+        }
+        s.scope = scope.clone()
+        return false
+    }
+    if s.has_scope { record_active_draft(mut s) }
+    let new_key = draft_key_for(scope)
+    let changed = !s.has_scope || new_key != s.draft_key
+    s.scope = scope.clone()
+    s.has_scope = true
+    s.draft_key = new_key.clone()
+    if scope.private && !has_str(s.local_incognito_keys, new_key) {
+        s.local_incognito_keys.push(new_key.clone())
+    }
+    if changed {
+        load_active_from_map(mut s, new_key)
+        // A newly incognito scope removes any previously persisted copy.
+        if draft_is_incognito(s) { schedule_save(mut s) }
+    }
+    changed
+}
+
+pub fn attach_loaded_drafts(mut s: State, raw: str) {
+    let loaded = decode_drafts(raw)
+    for i in 0..loaded.len() {
+        let e = loaded[i]
+        if !e.key.is_empty() && !e.text.trim().is_empty() {
+            if find_entry(s.drafts, e.key) is .None {
+                s.drafts.push(DraftEntry { key: e.key.clone(), text: e.text.clone(), incognito: false })
+            }
+        }
+    }
+    let persisted = persisted_sorted(s)
+    s.last_scheduled_content = encode_drafts(persisted)
+    if s.has_scope && s.draft_text.is_empty() && !draft_is_incognito(s) {
+        match find_entry(s.drafts, s.draft_key) {
+            .Some(ix) => {
+                let text = s.drafts[ix].text.clone()
+                s.draft_text = move text
+                let end = s.draft_text.len
+                s.sel_anchor = end
+                s.sel_caret = end
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Returns the next serialized draft write for the host writer, marking it in flight.
+pub fn take_draft_write(mut s: State) -> Option<DraftWrite> {
+    if s.write_in_flight is .Some(_) { return .None }
+    let pending = std.mem.replace(mut s.pending_write, Option<DraftWrite>.None)
+    let .Some(w) = pending else { return .None }
+    s.write_in_flight = .Some(w.revision)
+    .Some(w)
+}
+
+/// Shutdown flush: returns the newest pending or synthesized snapshot even while a write is in flight.
+pub fn flush_draft_write(mut s: State) -> Option<DraftWrite> {
+    if s.pending_write is .None {
+        let desired = persisted_sorted(s)
+        let encoded = encode_drafts(desired)
+        if encoded != s.last_scheduled_content && s.persistence_enabled {
+            schedule_save(mut s)
+        }
+    }
+    let pending = std.mem.replace(mut s.pending_write, Option<DraftWrite>.None)
+    match pending {
+        .Some(w) => .Some(w)
+        .None => .None
+    }
+}
+
+pub fn acknowledge_draft_save(mut s: State, revision: u64, error: Option<str>) -> bool {
+    if revision == 0u64 || revision > s.latest_save_revision || revision <= s.acked_save_revision {
+        return false
+    }
+    if s.write_in_flight == .Some(revision) { s.write_in_flight = .None }
+    match error {
+        .None => {
+            let was_saving = s.latest_save_revision > s.acked_save_revision
+            let had_error = s.last_save_error.is_some()
+            s.acked_save_revision = revision
+            if revision == s.latest_save_revision { s.last_save_error = .None }
+            let now_saving = s.latest_save_revision > s.acked_save_revision
+            (was_saving && !now_saving) || (had_error && s.last_save_error.is_none())
+        }
+        .Some(message) => {
+            if revision != s.latest_save_revision { return false }
+            s.acked_save_revision = revision
+            let changed = match s.last_save_error {
+                .Some(prev) => prev != message
+                .None => true
+            }
+            s.last_save_error = .Some(message.clone())
+            changed
+        }
+    }
+}
+
+pub fn retry_draft_save(mut s: State) -> bool {
+    if s.last_save_error is .None { return false }
+    schedule_save(mut s)
+    true
+}
+
+pub fn draft_write_saving(s: State) -> bool {
+    s.latest_save_revision > s.acked_save_revision
+}
+
+pub fn take_paste_request(mut s: State) -> bool {
+    let requested = s.paste_requested
+    s.paste_requested = false
+    requested
+}
+
+pub fn clear_sent_draft_matches(current: str, sent_prompt: str) -> bool {
+    current.trim() == sent_prompt.trim()
+}
+
+/// Uses `clear_sent_draft_matches` semantics on the in-memory map for the scope key.
+pub fn clear_sent_draft(mut s: State, key: str, sent_prompt: str) -> bool {
+    let .Some(ix) = find_entry(s.drafts, key) else { return false }
+    if s.drafts[ix].text.trim() != sent_prompt.trim() { return false }
+    let next: Vec<DraftEntry> = []
+    for i in 0..s.drafts.len() {
+        if i != ix { next.push(DraftEntry { key: s.drafts[i].key.clone(), text: s.drafts[i].text.clone(), incognito: s.drafts[i].incognito }) }
+    }
+    s.drafts = move next
+    if s.has_scope && s.draft_key == key && clear_sent_draft_matches(s.draft_text, sent_prompt) {
+        s.draft_text = ""
+        s.sel_anchor = 0u64
+        s.sel_caret = 0u64
+        clear_preedit_state(mut s)
+        s.undo.clear()
+        s.redo.clear()
+        s.undo_bytes = 0u64
+        s.redo_bytes = 0u64
+        s.edit_group = .Separate
+        s.preferred_col = .None
+    }
+    schedule_save(mut s)
+    true
+}
+
+/// Moves a new-chat draft into the created thread key without overwriting an existing draft.
+pub fn adopt_created_thread_draft(mut s: State, from_key: str, to_key: str) -> bool {
+    if from_key == to_key { return false }
+    let .Some(src_ix) = find_entry(s.drafts, from_key) else { return false }
+    let source = s.drafts[src_ix].text.clone()
+    if source.trim().is_empty() { return false }
+    match find_entry(s.drafts, to_key) {
+        .Some(dst_ix) => if !s.drafts[dst_ix].text.trim().is_empty() { return false }
+        .None => {}
+    }
+    set_draft_map_entry(mut s, to_key.clone(), source.clone())
+    set_draft_map_entry(mut s, from_key.clone(), "")
+    // Remove only the empty source entry (set_draft_map_entry leaves empty keys absent).
+    if s.has_scope && s.draft_key == from_key {
+        let text = match find_entry(s.drafts, to_key) { .Some(ix) => s.drafts[ix].text.clone(), .None => "" }
+        if !text.is_empty() {
+            s.draft_key = to_key.clone()
+            s.draft_text = text
+            let end = s.draft_text.len
+            s.sel_anchor = end
+            s.sel_caret = end
+            clear_preedit_state(mut s)
+            s.preferred_col = .None
+        }
+    }
+    schedule_save(mut s)
+    true
+}
+
+pub fn set_draft_incognito(mut s: State, incognito: bool) -> bool {
+    if !s.has_scope || s.draft_key.is_empty() { return false }
+    let key = s.draft_key.clone()
+    let was = has_str(s.local_incognito_keys, key)
+    if incognito {
+        if !was { s.local_incognito_keys.push(key.clone()) }
+    } else {
+        if was {
+            let next: Vec<str> = []
+            for i in 0..s.local_incognito_keys.len() {
+                if s.local_incognito_keys[i] != key { next.push(s.local_incognito_keys[i].clone()) }
+            }
+            s.local_incognito_keys = move next
+        }
+    }
+    let entry_inc = draft_is_incognito(s)
+    if find_entry(s.drafts, key) is .Some(ix) { s.drafts[ix].incognito = entry_inc }
+    let changed = was != incognito
+    if changed { schedule_save(mut s) }
+    changed
+}
+
+pub fn set_thread_incognito(mut s: State, thread_id: str, incognito: bool) -> bool {
+    let server = if s.has_scope { s.scope.server.clone() } else { anvil.contracts.default_server_url() }
+    let key = thread_key(server, thread_id)
+    let was = has_str(s.server_incognito_keys, key)
+    if incognito {
+        if !was { s.server_incognito_keys.push(key.clone()) }
+    } else {
+        if was {
+            let next: Vec<str> = []
+            for i in 0..s.server_incognito_keys.len() {
+                if s.server_incognito_keys[i] != key { next.push(s.server_incognito_keys[i].clone()) }
+            }
+            s.server_incognito_keys = move next
+        }
+    }
+    let entry_inc = is_key_incognito(s, key)
+    if find_entry(s.drafts, key) is .Some(ix) { s.drafts[ix].incognito = entry_inc }
+    let changed = was != incognito
+    if changed {
+        // Entering incognito removes any saved copy; leaving re-persists the in-memory text.
+        schedule_save(mut s)
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Staged attachment / steering / model slots
+// ---------------------------------------------------------------------------
+
+pub fn set_model(mut s: State, model: Option<anvil.contracts.ModelSelection>, label: str) {
+    s.model = model.clone()
+    s.model_label = label.clone()
+}
+
+pub fn set_verify(mut s: State, verify: bool) {
+    s.verify = verify
+}
+
+pub fn toggle_verify(mut s: State) {
+    s.verify = !s.verify
+}
+
+pub fn set_branch_parent(mut s: State, parent: anvil.contracts.ParentTurnId) {
+    s.branch_parent = parent.clone()
+}
+
+pub fn clear_branch_parent(mut s: State) {
+    s.branch_parent = .Omitted
+}
+
+/// External projection from chat/runtime: selected thread's live turn state.
+pub fn set_turn_state(mut s: State, streaming: bool, steer_ready: bool, turn_id: Option<str>, stopping: bool) {
+    s.streaming = streaming
+    s.steer_ready = steer_ready
+    s.stopping = stopping
+    s.active_turn_id = turn_id.clone()
+    if !streaming {
+        s.stopping = false
+        s.active_turn_id = .None
+    }
+}
+
+pub fn set_reconcile_blocked(mut s: State, blocked: bool) {
+    s.reconcile_blocked = blocked
+}
+
+pub fn set_attachment_drop_hover(mut s: State, hover: bool) {
+    s.attachment_drop_hover = hover
+}
+
+pub fn stage_attachment(mut s: State, local_id: str, filename: str, mime_type: str, size_bytes: u64) -> bool {
+    if !s.has_scope || local_id.is_empty() { return false }
+    let already = attachments_for(s).len()
+    if already >= MAX_ATTACHMENTS_PER_SCOPE { return false }
+    for i in 0..s.attachments.len() {
+        if s.attachments[i].local_id == local_id { return false }
+    }
+    s.attachments.push(StagedAttachment {
+        local_id: local_id.clone()
+        draft_key: s.draft_key.clone()
+        filename: filename.clone()
+        mime_type: mime_type.clone()
+        size_bytes: size_bytes
+        status: .Uploading
+        record: .None
+        error: .None
+        removing: false
+    })
+    true
+}
+
+pub fn mark_attachment_ready(mut s: State, local_id: str, record: anvil.contracts.AttachmentRecord) -> bool {
+    for i in 0..s.attachments.len() {
+        if s.attachments[i].local_id == local_id {
+            s.attachments[i].status = .Ready
+            s.attachments[i].record = .Some(record.clone())
+            s.attachments[i].error = .None
+            return true
+        }
+    }
+    false
+}
+
+pub fn mark_attachment_error(mut s: State, local_id: str, message: str) -> bool {
+    for i in 0..s.attachments.len() {
+        if s.attachments[i].local_id == local_id {
+            s.attachments[i].status = .Error
+            s.attachments[i].error = .Some(message.clone())
+            s.attachments[i].removing = false
+            return true
+        }
+    }
+    false
+}
+
+pub fn mark_attachment_removing(mut s: State, local_id: str) -> bool {
+    for i in 0..s.attachments.len() {
+        if s.attachments[i].local_id == local_id {
+            s.attachments[i].removing = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn remove_attachment(mut s: State, local_id: str) -> bool {
+    let found = false
+    let next: Vec<StagedAttachment> = []
+    for i in 0..s.attachments.len() {
+        if s.attachments[i].local_id == local_id {
+            found = true
+        } else {
+            next.push(s.attachments[i].clone())
+        }
+    }
+    if found { s.attachments = move next }
+    found
+}
+
+pub fn set_attachment_error_cleared(mut s: State, local_id: str) -> bool {
+    for i in 0..s.attachments.len() {
+        if s.attachments[i].local_id == local_id {
+            s.attachments[i].error = .None
+            return true
+        }
+    }
+    false
+}
+
+fn attachments_for(s: State) -> Vec<StagedAttachment> {
+    let out: Vec<StagedAttachment> = []
+    for i in 0..s.attachments.len() {
+        if s.attachments[i].draft_key == s.draft_key {
+            out.push(s.attachments[i].clone())
+        }
+    }
+    out
+}
+
+pub fn current_attachments(s: State) -> Vec<StagedAttachment> {
+    attachments_for(s)
+}
+
+pub fn has_unresolved_attachments(s: State) -> bool {
+    for i in 0..s.attachments.len() {
+        let a = s.attachments[i]
+        if a.draft_key == s.draft_key && (a.status is .Uploading || a.removing) { return true }
+    }
+    false
+}
+
+pub fn has_uploading_attachments(s: State) -> bool {
+    for i in 0..s.attachments.len() {
+        let a = s.attachments[i]
+        if a.draft_key == s.draft_key && a.status is .Uploading { return true }
+    }
+    false
+}
+
+pub fn ready_attachments(s: State) -> Vec<StagedAttachment> {
+    let out: Vec<StagedAttachment> = []
+    for i in 0..s.attachments.len() {
+        let a = s.attachments[i]
+        if a.draft_key == s.draft_key && a.status is .Ready && !a.removing && a.record is .Some(_) {
+            out.push(StagedAttachment {
+                local_id: a.local_id.clone()
+                draft_key: a.draft_key.clone()
+                filename: a.filename.clone()
+                mime_type: a.mime_type.clone()
+                size_bytes: a.size_bytes
+                status: a.status
+                record: a.record.clone()
+                error: a.error.clone()
+                removing: false
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Submission eligibility, submit and acknowledgements
+// ---------------------------------------------------------------------------
+
+pub fn pending_submission_id(s: State) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..s.pending.len() {
+        if s.pending[i].draft_key == s.draft_key {
+            found = .Some(s.pending[i].id)
+        }
+    }
+    found
+}
+
+pub fn latest_pending_submission_id(s: State) -> Option<u64> {
+    if s.pending.is_empty() { return .None }
+    .Some(s.pending[s.pending.len() - 1u64].id)
+}
+
+/// Convenience acknowledgement for the newest pending composer submission.
+pub fn acknowledge_latest_submission(mut s: State, accepted: bool, fault: Option<anvil.contracts.Fault>) -> bool {
+    match latest_pending_submission_id(s) {
+        .Some(id) => acknowledge_submission(mut s, id, accepted, fault)
+        .None => false
+    }
+}
+
+/// Requests focus on the composer editor node (lead maps COMPOSER_INPUT_KEY).
+pub fn focus_editor(mut s: State) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    s.focused = true
+    effects.push(anvil.contracts.Effect.Focus(COMPOSER_INPUT_KEY))
+    effects
+}
+
+/// Lead hook: sync the active scope and clock without a semantic intent.
+pub fn sync_frame(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    s.now_seconds = frame.now_seconds
+    let _ = sync_scope(mut s, frame.scope)
+    effects
+}
+
+pub fn pending_for_scope(s: State) -> bool {
+    for i in 0..s.pending.len() {
+        if s.pending[i].draft_key == s.draft_key { return true }
+    }
+    false
+}
+
+pub fn can_submit(s: State) -> bool {
+    if !s.has_scope { return false }
+    if is_composing(s) { return false }
+    if s.draft_text.trim().is_empty() { return false }
+    if has_unresolved_attachments(s) { return false }
+    if submission_busy(s) { return false }
+    if s.reconcile_blocked { return false }
+    if s.streaming {
+        if !s.steer_ready { return false }
+        if s.active_turn_id is .None { return false }
+        for i in 0..s.pending.len() {
+            if s.pending[i].kind is .Steer { return false }
+        }
+    }
+    true
+}
+
+pub fn submission_busy(s: State) -> bool {
+    pending_for_scope(s)
+}
+
+fn verify_flags(verify: bool) -> Option<anvil.contracts.PartialExperimentFlags> {
+    if verify { .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) }) } else { .None }
+}
+
+fn emit_submit(mut s: State) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    if !can_submit(s) { return effects }
+    let prompt = s.draft_text.trim().clone()
+    let key = s.draft_key.clone()
+    record_active_draft(mut s)
+    schedule_save(mut s)
+    s.next_submission_id += 1u64
+    let id = s.next_submission_id
+    s.last_submission_id = id
+    let model = s.model.clone()
+    let flags: Option<anvil.contracts.PartialExperimentFlags> = verify_flags(s.verify)
+    let ready = ready_attachments(s)
+    let ids: Vec<str> = []
+    let local_ids: Vec<str> = []
+    for i in 0..ready.len() {
+        local_ids.push(ready[i].local_id.clone())
+        match ready[i].record {
+            .Some(rec) => ids.push(rec.id.clone())
+            .None => {}
+        }
+    }
+    let attachment_ids: Option<Vec<str>> = if ids.is_empty() { .None } else { .Some(ids.clone()) }
+    if s.streaming {
+        let turn = match s.active_turn_id {
+            .Some(t) => t.clone()
+            .None => "".clone()
+        }
+        let request = anvil.contracts.SteerTurnRequest {
+            expected_turn_id: turn.clone()
+            input: prompt.clone()
+            client_message_id: .None
+            model_id: model.clone()
+            flags: flags
+            attachment_ids: attachment_ids
+        }
+        s.pending.push(PendingSubmission {
+            id: id
+            kind: .Steer
+            draft_key: key
+            prompt: prompt
+            model: model
+            verify: s.verify
+            attachment_ids: ids
+            attachment_local_ids: local_ids
+            turn_id: .Some(turn)
+        })
+        effects.push(anvil.contracts.Effect.Route(anvil.contracts.Intent.Steer(request)))
+    } else {
+        let request = anvil.contracts.StartTurnRequest {
+            input: prompt.clone()
+            parent_turn_id: s.branch_parent.clone()
+            client_message_id: .None
+            model_id: model.clone()
+            read_only_memory: s.read_only_memory
+            flags: flags
+            attachment_ids: attachment_ids
+        }
+        s.pending.push(PendingSubmission {
+            id: id
+            kind: .Start
+            draft_key: key
+            prompt: prompt
+            model: model
+            verify: s.verify
+            attachment_ids: ids
+            attachment_local_ids: local_ids
+            turn_id: .None
+        })
+        effects.push(anvil.contracts.Effect.Route(anvil.contracts.Intent.Submit(request)))
+    }
+    s.status_error = .None
+    effects
+}
+
+fn remove_pending_id(mut s: State, id: u64) -> Option<PendingSubmission> {
+    let next: Vec<PendingSubmission> = []
+    let found: Option<PendingSubmission> = .None
+    for i in 0..s.pending.len() {
+        if s.pending[i].id == id {
+            found = .Some(PendingSubmission {
+                id: s.pending[i].id
+                kind: s.pending[i].kind
+                draft_key: s.pending[i].draft_key.clone()
+                prompt: s.pending[i].prompt.clone()
+                model: s.pending[i].model.clone()
+                verify: s.pending[i].verify
+                attachment_ids: s.pending[i].attachment_ids.clone()
+                attachment_local_ids: s.pending[i].attachment_local_ids.clone()
+                turn_id: s.pending[i].turn_id.clone()
+            })
+        } else {
+            next.push(PendingSubmission {
+                id: s.pending[i].id
+                kind: s.pending[i].kind
+                draft_key: s.pending[i].draft_key.clone()
+                prompt: s.pending[i].prompt.clone()
+                model: s.pending[i].model.clone()
+                verify: s.pending[i].verify
+                attachment_ids: s.pending[i].attachment_ids.clone()
+                attachment_local_ids: s.pending[i].attachment_local_ids.clone()
+                turn_id: s.pending[i].turn_id.clone()
+            })
+        }
+    }
+    if found is .Some(_) { s.pending = move next }
+    found
+}
+
+fn consume_sent_attachments(mut s: State, pending: PendingSubmission) {
+    if pending.attachment_local_ids.is_empty() { return }
+    let next: Vec<StagedAttachment> = []
+    for i in 0..s.attachments.len() {
+        let a = s.attachments[i]
+        let is_ready = a.status is .Ready
+        let sent = is_ready && has_str(pending.attachment_local_ids, a.local_id)
+        if !sent {
+            next.push(StagedAttachment {
+            local_id: a.local_id.clone()
+            draft_key: a.draft_key.clone()
+            filename: a.filename.clone()
+            mime_type: a.mime_type.clone()
+            size_bytes: a.size_bytes
+            status: a.status
+            record: a.record.clone()
+                error: a.error.clone()
+                removing: a.removing
+            })
+        }
+    }
+    s.attachments = move next
+}
+
+/// Resolves a pending start/steer submission. Stale/duplicate IDs are ignored.
+/// Returns true when the matching pending submission existed and was retired.
+pub fn acknowledge_submission(mut s: State, submission_id: u64, accepted: bool, fault: Option<anvil.contracts.Fault>) -> bool {
+    let .Some(pending) = remove_pending_id(mut s, submission_id) else { return false }
+    if accepted {
+        let cleared = clear_sent_draft(mut s, pending.draft_key.clone(), pending.prompt.clone())
+        let _ = cleared
+        consume_sent_attachments(mut s, pending)
+        s.status_error = .None
+    } else {
+        let message = match fault {
+            .Some(f) => if f.message.trim().is_empty() { "Message could not be sent".clone() } else { f.message.clone() }
+            .None => "Message could not be sent".clone()
+        }
+        s.status_error = .Some(message)
+        // Draft and staged attachments are preserved for retry or editing.
+    }
+    true
+}
+
+fn discard_pending_for_key(mut s: State, key: str) {
+    // No pending submissions are implicitly retired by edits; acknowledgements retire them.
+    let _ = key
+}
+
+// ---------------------------------------------------------------------------
+// Input token decoding and keyboard handling
+// ---------------------------------------------------------------------------
+
+fn key_token(key: ui.KeyIn) -> str {
+    match key {
+        .Tab => "tab".clone()
+        .Enter => "enter".clone()
+        .Escape => "escape".clone()
+        .Backspace => "backspace".clone()
+        .Space => "space".clone()
+        .Insert => "insert".clone()
+        .Delete => "delete".clone()
+        .Home => "home".clone()
+        .End => "end".clone()
+        .PageUp => "pageup".clone()
+        .PageDown => "pagedown".clone()
+        .Left => "left".clone()
+        .Right => "right".clone()
+        .Up => "up".clone()
+        .Down => "down".clone()
+        .F { n } => "f${n}"
+        .Char { ch } => "c${ch}"
+        .Hotkey { id } => "h${id}"
+    }
+}
+
+fn key_from_token(token: str) -> Option<ui.KeyIn> {
+    if token == "tab" { return .Some(.Tab) }
+    if token == "enter" { return .Some(.Enter) }
+    if token == "escape" { return .Some(.Escape) }
+    if token == "backspace" { return .Some(.Backspace) }
+    if token == "space" { return .Some(.Space) }
+    if token == "insert" { return .Some(.Insert) }
+    if token == "delete" { return .Some(.Delete) }
+    if token == "home" { return .Some(.Home) }
+    if token == "end" { return .Some(.End) }
+    if token == "pageup" { return .Some(.PageUp) }
+    if token == "pagedown" { return .Some(.PageDown) }
+    if token == "left" { return .Some(.Left) }
+    if token == "right" { return .Some(.Right) }
+    if token == "up" { return .Some(.Up) }
+    if token == "down" { return .Some(.Down) }
+    if token.starts_with("f") {
+        let n = parse_u64_or(token[1..], 255u64)
+        if n >= 1u64 && n <= 255u64 { return .Some(.F { n: n.to_u8() }) }
+        return .None
+    }
+    if token.starts_with("c") {
+        let n = parse_u64_or(token[1..], 0u64)
+        return .Some(.Char { ch: n.to_u32() })
+    }
+    .None
+}
+
+pub fn key_is_handled(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    match key {
+        .Enter => true
+        .Tab | .Escape | .PageUp | .PageDown | .Insert | .F { .. } | .Hotkey { .. } => false
+        .Up | .Down => !mods.cmd && !mods.ctrl && !mods.opt,
+        .Left | .Right | .Home | .End | .Backspace | .Delete => true,
+        .Space => !mods.cmd && !mods.ctrl,
+        .Char { .. } => {
+            if ui.edit_key_on(key, mods, false) is ui.EditKey.Pass {
+                !mods.cmd && !mods.ctrl && !mods.opt
+            } else { true }
+        }
+    }
+}
+
+pub fn control_activation(control: str, value: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: .Composer
+        control: control.clone()
+        value: value.clone()
+    }
+}
+
+pub fn text_activation(text: str) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: .Composer
+        control: COMPOSER_CONTROL_INPUT
+        value: "t${hex_encode(text)}"
+    }
+}
+
+pub fn composing_activation(text: str, caret: u64) -> anvil.contracts.Intent {
+    anvil.contracts.Intent.Activate {
+        owner: .Composer
+        control: COMPOSER_CONTROL_INPUT
+        value: "c${caret}:${hex_encode(text)}"
+    }
+}
+
+pub fn key_activation(key: ui.KeyIn, mods: ui.Mods, repeat: bool) -> anvil.contracts.Intent {
+    let rep = if repeat { 1u64 } else { 0u64 }
+    anvil.contracts.Intent.Activate {
+        owner: .Composer
+        control: COMPOSER_CONTROL_INPUT
+        value: "k${rep}:${mods_bits(mods)}:${key_token(key)}"
+    }
+}
+
+/// Maps one native input event to the typed composer Activate intent.
+pub fn input_event_intent(move ev: ui.InputEvent) -> ui.Reply<anvil.contracts.Intent> {
+    match ev.kind {
+        .Down { .. } => .Send(anvil.contracts.Intent.Activate {
+            owner: .Composer
+            control: COMPOSER_CONTROL_INPUT
+            value: "d".clone()
+        })
+        .Up { .. } | .Cancel | .Leave => .Take
+        .Focus => .Send(anvil.contracts.Intent.Activate {
+            owner: .Composer
+            control: COMPOSER_CONTROL_INPUT
+            value: "f".clone()
+        })
+        .Blur => .Send(anvil.contracts.Intent.Activate {
+            owner: .Composer
+            control: COMPOSER_CONTROL_INPUT
+            value: "b".clone()
+        })
+        .Text { text } => {
+            let value = "t${hex_encode(text)}"
+            .Send(anvil.contracts.Intent.Activate {
+                owner: .Composer
+                control: COMPOSER_CONTROL_INPUT
+                value: value
+            })
+        }
+        .Composing { text, caret } => {
+            let value = "c${caret}:${hex_encode(text)}"
+            .Send(anvil.contracts.Intent.Activate {
+                owner: .Composer
+                control: COMPOSER_CONTROL_INPUT
+                value: value
+            })
+        }
+        .Key { key, repeat } => {
+            if !key_is_handled(key, ev.mods) { return .Pass }
+            let rep = if repeat { 1u64 } else { 0u64 }
+            let value = "k${rep}:${mods_bits(ev.mods)}:${key_token(key)}"
+            .Send(anvil.contracts.Intent.Activate {
+                owner: .Composer
+                control: COMPOSER_CONTROL_INPUT
+                value: value
+            })
+        }
+        _ => .Pass
+    }
+}
+
+fn handle_key(mut s: State, key: ui.KeyIn, mods: ui.Mods, repeat: bool, mut effects: Vec<anvil.contracts.Effect>) {
+    if key is .Enter {
+        if is_composing(s) { return }
+        if mods.shift {
+            insert_newline(mut s)
+        } else if !repeat {
+            let more = emit_submit(mut s)
+            for e in move more {
+                effects.push(move e)
+            }
+        }
+        return
+    }
+    match ui.edit_key_on(key, mods, false) {
+        ui.EditKey.SelectAll => { select_all(mut s) }
+        ui.EditKey.Copy => {
+            let text = selected_text(s)
+            if !text.is_empty() { effects.push(anvil.contracts.Effect.Copy(text)) }
+        }
+        ui.EditKey.Cut => {
+            let text = selected_text(s)
+            if !text.is_empty() && !is_composing(s) {
+                effects.push(anvil.contracts.Effect.Copy(text))
+                let lo = sel_start(s)
+                let hi = sel_end(s)
+                s.edit_group = .Separate
+                editor_apply(mut s, lo, hi, "", .Separate)
+            }
+        }
+        ui.EditKey.Paste => {
+            if !is_composing(s) { s.paste_requested = true }
+        }
+        ui.EditKey.Undo => { if !is_composing(s) { undo(mut s) } }
+        ui.EditKey.Redo => { if !is_composing(s) { redo(mut s) } }
+        ui.EditKey.Move { unit, right, extend } => { move_caret(mut s, right, extend, unit) }
+        ui.EditKey.Delete { unit, right } => {
+            if !is_composing(s) {
+                let group = if unit is .Grapheme { if right { EditGroup.Delete } else { EditGroup.Backspace } } else { EditGroup.Separate }
+                delete_selection_or_step(mut s, right, unit, group)
+            }
+        }
+        ui.EditKey.Pass => {
+            if key is .Up { move_vertical(mut s, true, mods.shift) }
+            else if key is .Down { move_vertical(mut s, false, mods.shift) }
+            else if key is .Space && !mods.cmd && !mods.ctrl {
+                if !is_composing(s) {
+                    let lo = sel_start(s)
+                    let hi = sel_end(s)
+                    editor_apply(mut s, lo, hi, " ", .Typing)
+                }
+            } else if key is .Char { ch: ch } && !mods.cmd && !mods.ctrl && !mods.opt {
+                if !is_composing(s) && ch >= 32u32 && ch != 127u32 && !(ch >= 0xd800u32 && ch <= 0xdfffu32) {
+                    let text = std.text.from_scalar(ch)
+                    let lo = sel_start(s)
+                    let hi = sel_end(s)
+                    editor_apply(mut s, lo, hi, text, .Typing)
+                }
+            }
+        }
+    }
+}
+
+fn apply_input_token(mut s: State, value: str, mut effects: Vec<anvil.contracts.Effect>) {
+    if value.len == 0u64 { return }
+    let tag = value.byte(0)
+    let rest: str = if value.len > 1u64 { value[1..].clone() } else { "".clone() }
+    if tag == 'f' {
+        s.focused = true
+    } else if tag == 'd' {
+        s.focused = true
+    } else if tag == 'b' {
+        s.focused = false
+        s.pointer_down = false
+        clear_preedit_state(mut s)
+        s.edit_group = .Separate
+    } else if tag == 'p' {
+        // Pointer press: position the caret or extend the selection from the anchor.
+        let parts = rest.split(":")
+        if parts.len() != 2u64 { return }
+        let mb = parse_u64_or(parts[0], 0u64)
+        let offset = parse_u64_or(parts[1], 0u64)
+        s.focused = true
+        s.pointer_down = true
+        clear_preedit_state(mut s)
+        s.edit_group = .Separate
+        s.preferred_col = .None
+        let at = snap_pos(s.draft_text, offset)
+        if (mb & 1u64) != 0u64 {
+            s.sel_caret = at
+        } else {
+            s.sel_anchor = at
+            s.sel_caret = at
+        }
+    } else if tag == 'g' {
+        // Pointer drag while captured extends the selection from the press anchor.
+        if !s.pointer_down || s.draft_text.is_empty() { return }
+        let offset = parse_u64_or(rest, 0u64)
+        clear_preedit_state(mut s)
+        s.edit_group = .Separate
+        s.preferred_col = .None
+        s.sel_caret = snap_pos(s.draft_text, offset)
+    } else if tag == 'u' {
+        s.pointer_down = false
+    } else if tag == 't' {
+        let .Some(text) = hex_decode(rest) else { return }
+        if is_composing(s) || s.ended_preedit {
+            commit_ime(mut s, text)
+        } else {
+            insert_typed_text(mut s, text)
+        }
+    } else if tag == 'c' {
+        let parts = rest.split(":")
+        if parts.len() != 2u64 { return }
+        let caret = parse_u64_or(parts[0], 0u64)
+        let .Some(text) = hex_decode(parts[1]) else { return }
+        preedit(mut s, text, caret)
+    } else if tag == 'k' {
+        let parts = rest.split(":")
+        if parts.len() < 3u64 { return }
+        let repeat = parts[0] == "1"
+        let mb = parse_u64_or(parts[1], 0u64)
+        let .Some(key) = key_from_token(parts[2]) else { return }
+        let mods = bits_mods(mb)
+        handle_key(mut s, key, mods, repeat, mut effects)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contract revision 2 entry points
+// ---------------------------------------------------------------------------
+
+pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    s.now_seconds = frame.now_seconds
+    let _ = sync_scope(mut s, frame.scope)
+    match intent {
+        .Activate { owner, control, value } => {
+            if owner is .Composer {
+                if control == COMPOSER_CONTROL_INPUT {
+                    apply_input_token(mut s, value, mut effects)
+                    return effects
+                }
+                if control == COMPOSER_CONTROL_VERIFY {
+                    toggle_verify(mut s)
+                    return effects
+                }
+                if control == COMPOSER_CONTROL_SEND {
+                    let more = emit_submit(mut s)
+                    for e in move more { effects.push(move e) }
+                    return effects
+                }
+                if control == COMPOSER_CONTROL_STOP {
+                    if s.streaming && !s.stopping {
+                        let turn_opt: Option<str> = match s.active_turn_id {
+                            .Some(t) => .Some(t.clone())
+                            .None => .None
+                        }
+                        match turn_opt {
+                            .Some(turn) => {
+                                s.stopping = true
+                                effects.push(anvil.contracts.Effect.Route(anvil.contracts.Intent.Stop(turn)))
+                            }
+                            .None => {}
+                        }
+                    }
+                    return effects
+                }
+                if control == COMPOSER_CONTROL_ATTACH {
+                    effects.push(anvil.contracts.Effect.Route(anvil.contracts.Intent.Activate {
+                        owner: .Files
+                        control: "composer-attach"
+                        value: s.draft_key.clone()
+                    }))
+                    return effects
+                }
+                if control == COMPOSER_CONTROL_ATTACH_REMOVE {
+                    effects.push(anvil.contracts.Effect.Route(anvil.contracts.Intent.Activate {
+                        owner: .Files
+                        control: "composer-attachment-remove"
+                        value: value.clone()
+                    }))
+                    return effects
+                }
+                if control == COMPOSER_CONTROL_STARTER {
+                    let index = parse_u64_or(value, 999u64)
+                    let more = fill_starter(mut s, index)
+                    for e in move more { effects.push(move e) }
+                    return effects
+                }
+                if control == COMPOSER_CONTROL_BRANCH_CANCEL {
+                    clear_branch_parent(mut s)
+                    return effects
+                }
+                if control == COMPOSER_CONTROL_MODEL_SLOT {
+                    effects.push(anvil.contracts.Effect.Route(anvil.contracts.Intent.Activate {
+                        owner: .Shell
+                        control: "open-model-picker"
+                        value: "composer"
+                    }))
+                    return effects
+                }
+            }
+        }
+        _ => {}
+    }
+    effects
+}
+
+pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    s.now_seconds = frame.now_seconds
+    let _ = sync_scope(mut s, frame.scope)
+    if msg.owner is .Composer {
+        match msg.reply {
+            .Attachment(record) => {
+                let local = msg.key.entity.clone()
+                let _ = mark_attachment_ready(mut s, local, record.clone())
+            }
+            .Failed(fault) => {
+                let local = msg.key.entity.clone()
+                if !local.is_empty() {
+                    let _ = mark_attachment_error(mut s, local, fault.message.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    effects
+}
+
+// ---------------------------------------------------------------------------
+// View: native composer region, focusable multiline input node, slots, a11y
+// ---------------------------------------------------------------------------
+
+pub fn display_text(s: State) -> str {
+    if s.composing.is_empty() { return s.draft_text.clone() }
+    let lo = sel_start(s)
+    let hi = sel_end(s)
+    if lo > s.draft_text.len || hi > s.draft_text.len { return s.draft_text.clone() }
+    let out: str = ""
+    std.text.reserve(mut out, s.draft_text.len - (hi - lo) + s.composing.len)
+    out.push(s.draft_text[0..lo])
+    out.push(s.composing)
+    out.push(s.draft_text[hi..])
+    out
+}
+
+pub fn composer_note(s: State) -> str {
+    if has_uploading_attachments(s) {
+        return "Uploading attachments… · Enter to send · Shift+Enter for a new line"
+    }
+    if has_unresolved_attachments(s) {
+        return "Removing attachment… · Enter to send · Shift+Enter for a new line"
+    }
+    if draft_is_incognito(s) {
+        return "Incognito draft · kept in memory only · server history is separate"
+    }
+    match s.last_save_error {
+        .Some(err) => return "Draft not saved: ${err}"
+        .None => {}
+    }
+    match s.status_error {
+        .Some(err) => return err.clone()
+        .None => {}
+    }
+    if s.streaming {
+        if s.stopping { return "Stopping the current turn…" }
+        if pending_steer(s) { return "Sending steering input…" }
+        return "Anvil is responding. Type to steer it, or stop and edit your message."
+    }
+    "Enter to send · Shift+Enter for a new line"
+}
+
+pub fn pending_steer(s: State) -> bool {
+    for i in 0..s.pending.len() {
+        if s.pending[i].kind is .Steer && s.pending[i].draft_key == s.draft_key { return true }
+    }
+    false
+}
+
+fn send_description(s: State, can_send: bool) -> str {
+    if s.reconcile_blocked { return "Wait for server state reconciliation before sending" }
+    if has_uploading_attachments(s) { return "Wait for attachments to finish uploading" }
+    if has_unresolved_attachments(s) { return "Wait for the attachment removal to finish" }
+    if submission_busy(s) || pending_steer(s) { return "Wait for the pending message or steering request" }
+    if s.streaming {
+        if !s.steer_ready || s.active_turn_id is .None { return "Wait for the response to start before steering" }
+        if can_send { return "Send steering input (Enter)" }
+        return "Type a steering message to send"
+    }
+    if can_send { return "Send message (Enter)" }
+    "Type a message to send"
+}
+
+fn brand_text(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x52a1ffu32, 1.0) } else { ui.Color.from_rgb(0x245cb4u32, 1.0) }
+}
+
+fn brand_fill(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x52a1ffu32, 1.0) } else { ui.Color.from_rgb(0x2c67c5u32, 1.0) }
+}
+
+fn brand_ink(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x0b1220u32, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }
+}
+
+const EDITOR_PAD_X: f32 = 8.0
+const EDITOR_PAD_Y: f32 = 6.0
+const EDITOR_LINE_H: f32 = 20.0
+
+struct VisualLine {
+    start: u64
+    end: u64
+    bytes: Vec<u64>
+    xs: Vec<f32>
+}
+
+struct TextLayout {
+    lines: Vec<VisualLine>
+    inner_w: f32
+    line_h: f32
+    pad_x: f32
+    pad_y: f32
+}
+
+fn editor_inner_width(frame_w: f32) -> f32 {
+    let avail = frame_w - 112.0
+    if !std.f32.is_finite(avail) || avail < 220.0 { 220.0 }
+    else if avail > 664.0 { 664.0 }
+    else { avail }
+}
+
+fn append_wrapped_line<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, inner_w: f32, ls: u64, le: u64, mut out: Vec<VisualLine>) {
+    let bytes: Vec<u64> = []
+    let xs: Vec<f32> = []
+    bytes.push(ls)
+    xs.push(0.0)
+    if ls >= le {
+        out.push(VisualLine { start: ls, end: le, bytes: bytes, xs: xs })
+        return
+    }
+    let visual_start = ls
+    let cur_w: f32 = 0.0
+    let p = ls
+    while p < le {
+        let nxt = text.next_grapheme(p)
+        let q = if nxt <= p { p + 1u64 } else if nxt > le { le } else { nxt }
+        let gw = ui.nonneg_f32(v.measure_text(text[p..q], font))
+        if bytes.len() > 1u64 && cur_w + gw > inner_w {
+            out.push(VisualLine { start: visual_start, end: p, bytes: bytes.clone(), xs: xs.clone() })
+            visual_start = p
+            bytes.clear()
+            xs.clear()
+            bytes.push(p)
+            xs.push(0.0)
+            cur_w = 0.0
+        }
+        cur_w += gw
+        bytes.push(q)
+        xs.push(cur_w)
+        p = q
+    }
+    out.push(VisualLine { start: visual_start, end: le, bytes: bytes, xs: xs })
+}
+
+fn build_layout<Msg>(mut v: ui.View<Msg>, text: str, font: ui.Font, inner_w: f32, pad_x: f32, pad_y: f32, line_h: f32) -> TextLayout {
+    let lines: Vec<VisualLine> = []
+    let n = text.len
+    let ls: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || text.byte(i) == '\n' {
+            append_wrapped_line(mut v, text, font, inner_w, ls, i, mut lines)
+            ls = i + 1u64
+        }
+        i += 1u64
+    }
+    TextLayout { lines: move lines, inner_w: inner_w, line_h: line_h, pad_x: pad_x, pad_y: pad_y }
+}
+
+fn layout_x_at(line: VisualLine, offset: u64) -> f32 {
+    if line.bytes.is_empty() { return 0.0 }
+    let lo: u64 = 0u64
+    let hi = line.bytes.len() - 1u64
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        if line.bytes[mid] <= offset { lo = mid } else { hi = mid - 1u64 }
+    }
+    line.xs[lo]
+}
+
+fn layout_offset_at(layout: TextLayout, x: f32, y: f32) -> u64 {
+    let count = layout.lines.len()
+    if count == 0u64 { return 0u64 }
+    let lh = if layout.line_h > 0.0 { layout.line_h } else { EDITOR_LINE_H }
+    let rel = y - layout.pad_y
+    let raw: u64 = if !(rel > 0.0) { 0u64 } else { (rel / lh).to_u64() }
+    let idx = if raw >= count { count - 1u64 } else { raw }
+    let line = layout.lines[idx]
+    if line.bytes.is_empty() { return line.start }
+    let lx = x - layout.pad_x
+    let best: u64 = 0u64
+    let best_d = std.f32.abs(lx - line.xs[0])
+    for k in 1..line.xs.len() {
+        let d = std.f32.abs(lx - line.xs[k])
+        if d < best_d {
+            best_d = d
+            best = k
+        }
+    }
+    line.bytes[best]
+}
+
+fn layout_caret_index(layout: TextLayout, offset: u64) -> u64 {
+    let count = layout.lines.len()
+    if count == 0u64 { return 0u64 }
+    let chosen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let ln = layout.lines[i]
+        if offset >= ln.start && offset <= ln.end {
+            chosen = i
+            if offset == ln.end && i + 1u64 < count && layout.lines[i + 1u64].start == offset {
+                chosen = i + 1u64
+            } else if offset < ln.end {
+                break
+            }
+        }
+        i += 1u64
+    }
+    chosen
+}
+
+fn fill_rect(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, ink: ui.Color) {
+    if !(x1 > x0) || !(y1 > y0) { return }
+    let p0 = ui.canvas.Pt.new(x0, y0)
+    let p1 = ui.canvas.Pt.new(x1, y0)
+    let p2 = ui.canvas.Pt.new(x1, y1)
+    let p3 = ui.canvas.Pt.new(x0, y1)
+    ui.canvas.Ctx.tri_solid(mut c, p0, p1, p2, ink, 0u32)
+    ui.canvas.Ctx.tri_solid(mut c, p0, p2, p3, ink, 0u32)
+}
+
+fn paint_editor_decor(mut c: ui.canvas.Ctx, layout: TextLayout, s: State, dark: bool) {
+    let sel_lo = sel_start(s)
+    let sel_hi = sel_end(s)
+    let composing = !s.composing.is_empty()
+    if !composing && sel_hi > sel_lo {
+        let ink = if dark { ui.Color.from_rgb(0x52a1ffu32, 0.26) } else { ui.Color.from_rgb(0x2c67c5u32, 0.18) }
+        let count = layout.lines.len()
+        let i: u64 = 0u64
+        while i < count {
+            let ln = layout.lines[i]
+            if ln.end > ln.start {
+                let a = if sel_lo > ln.start { sel_lo } else { ln.start }
+                let b = if sel_hi < ln.end { sel_hi } else { ln.end }
+                if b > a {
+                    let x0 = layout.pad_x + layout_x_at(ln, a)
+                    let x1 = layout.pad_x + layout_x_at(ln, b)
+                    let y0 = layout.pad_y + i.to_f32() * layout.line_h + 1.0
+                    let y1 = y0 + layout.line_h - 2.0
+                    fill_rect(mut c, x0, y0, x1, y1, ink)
+                }
+            }
+            i += 1u64
+        }
+    }
+    if s.focused && layout.lines.len() > 0u64 {
+        let caret_off = if composing { sel_lo + s.composing.len() } else { s.sel_caret }
+        let idx = layout_caret_index(layout, caret_off)
+        let line = layout.lines[idx]
+        let cx = layout.pad_x + layout_x_at(line, caret_off)
+        let y0 = layout.pad_y + idx.to_f32() * layout.line_h + 3.0
+        let y1 = y0 + layout.line_h - 6.0
+        fill_rect(mut c, cx, y0, cx + 1.5, y1, brand_text(dark))
+    }
+}
+
+fn composer_event_reply(move ev: ui.InputEvent, layout: TextLayout, composing: bool, composing_start: u64, pointer_down: bool) -> ui.Reply<anvil.contracts.Intent> {
+    if ev.kind is .Down { .. } {
+        let off = if composing { composing_start } else { layout_offset_at(layout, ev.x, ev.y) }
+        let value = "p${mods_bits(ev.mods)}:${off}"
+        return .Send(anvil.contracts.Intent.Activate {
+            owner: .Composer
+            control: COMPOSER_CONTROL_INPUT
+            value: value
+        })
+    }
+    if ev.kind is .Move {
+        if pointer_down && !composing {
+            let off = layout_offset_at(layout, ev.x, ev.y)
+            let value = "g${off}"
+            return .Send(anvil.contracts.Intent.Activate {
+                owner: .Composer
+                control: COMPOSER_CONTROL_INPUT
+                value: value
+            })
+        }
+        return .Pass
+    }
+    if ev.kind is .Up { .. } {
+        if pointer_down {
+            return .Send(anvil.contracts.Intent.Activate {
+                owner: .Composer
+                control: COMPOSER_CONTROL_INPUT
+                value: "u".clone()
+            })
+        }
+    }
+    if ev.kind is .Cancel {
+        if pointer_down {
+            return .Send(anvil.contracts.Intent.Activate {
+                owner: .Composer
+                control: COMPOSER_CONTROL_INPUT
+                value: "u".clone()
+            })
+        }
+    }
+    input_event_intent(move ev)
+}
+
+pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let dark = frame.dark
+    let t = if dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let region_style = v.style(ui.Style { pad: ui.Insets.all(8.0), bg: .Some(t.bg) })
+    v.col(COMPOSER_REGION_KEY, ui.Box { h: .Hug, gap: 8.0, style: region_style }) { mut v =>
+        // Branch-parent banner (which parent the next message will use).
+        match s.branch_parent {
+            .Omitted => {}
+            .Root => {
+                let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, color: .Some(brand_text(dark)) })
+                v.col("composer-branch-banner", ui.Box { gap: 4.0, style: st }) { mut v =>
+                    v.text("composer-branch-message", "Branch parent is root. Next message starts a new root branch.", ui.StyleId.none())
+                    v.button("composer-branch-cancel", "Cancel branching", .Activate { owner: .Composer, control: COMPOSER_CONTROL_BRANCH_CANCEL, value: "" })
+                    v.describe_click_label("Clear the selected branch parent and send normally")
+                }
+                v.describe_live_polite()
+            }
+            .Turn(id) => {
+                let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, color: .Some(brand_text(dark)) })
+                v.col("composer-branch-banner", ui.Box { gap: 4.0, style: st }) { mut v =>
+                    v.text("composer-branch-message", "Branching from turn ${id}. Next message becomes a sibling branch.", ui.StyleId.none())
+                    v.button("composer-branch-cancel", "Cancel branching", .Activate { owner: .Composer, control: COMPOSER_CONTROL_BRANCH_CANCEL, value: "" })
+                    v.describe_click_label("Clear the selected branch parent and send normally")
+                }
+                v.describe_live_polite()
+            }
+        }
+
+        // Attachment slot: chips for this draft scope; remove routes to the files lane.
+        let atts = current_attachments(s)
+        if !atts.is_empty() {
+            let slot_style = v.style(ui.Style { pad: ui.Insets.xy(4.0, 2.0) })
+            let chip_style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 8.0, bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0 })
+            let chip_text = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.text) })
+            let chip_muted = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+            v.row(COMPOSER_ATTACHMENTS_KEY, ui.Box { gap: 6.0, style: slot_style }) { mut v =>
+                for i in 0..atts.len() {
+                    let a = atts[i].clone()
+                    v.row_ix(i, ui.Box { gap: 6.0, style: chip_style }) { mut v =>
+                        v.text("composer-attachment-name-${i}", a.filename.clone(), chip_text)
+                        let status_label = if a.removing { "Removing…" } else {
+                            match a.status {
+                                .Uploading => "Uploading…"
+                                .Ready => "Ready"
+                                .Error => match a.error { .Some(msg) => "Failed: ${msg}", .None => "Upload failed" }
+                            }
+                        }
+                        v.text("composer-attachment-status-${i}", status_label, chip_muted)
+                        v.button("composer-attachment-remove-${a.local_id}", "Remove", .Activate {
+                            owner: .Composer
+                            control: COMPOSER_CONTROL_ATTACH_REMOVE
+                            value: a.local_id.clone()
+                        })
+                        v.describe_click_label("Remove ${a.filename}")
+                    }
+                }
+            }
+        }
+
+        // Composer card bound to the message column width.
+        let card_style = v.style(ui.Style {
+            pad: ui.Insets.all(10.0)
+            radius: 16.0
+            bg: .Some(t.surface)
+            border: .Some(t.border)
+            border_w: 1.0
+        })
+        v.col("composer-card", ui.Box { h: .Hug, gap: 6.0, style: card_style }) { mut v =>
+            let label_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
+            v.text("composer-label", "Message composer", label_style)
+
+            let body_font = ui.Font { line_height: EDITOR_LINE_H, ..ui.Font.sized(15.0, ui.FACE_REGULAR) }
+            let inner_w = editor_inner_width(frame.width)
+            let display = display_text(s)
+            let layout = build_layout(mut v, display, body_font, inner_w, EDITOR_PAD_X, EDITOR_PAD_Y, EDITOR_LINE_H)
+            let content_h = EDITOR_PAD_Y * 2.0 + layout.lines.len().to_f32() * EDITOR_LINE_H
+            let editor_h = if content_h < 44.0 { 44.0 } else { content_h }
+            let editor_w = inner_w + EDITOR_PAD_X * 2.0
+            let editor_style = v.style(ui.Style {
+                radius: 8.0
+                bg: .Some(t.bg)
+                border: .Some(if s.focused { brand_text(dark) } else { t.border })
+                border_w: 1.0
+            })
+            let body_style = v.style(ui.Style { font: body_font, color: .Some(t.text) })
+            let placeholder_style = v.style(ui.Style { font: body_font, color: .Some(t.muted) })
+            v.stack(COMPOSER_INPUT_KEY, ui.Box { w: ui.Sizing.Fixed { pt: editor_w }, h: ui.Sizing.Fixed { pt: editor_h }, style: editor_style }) { mut v =>
+                v.canvas_static("composer-paint", ui.Size { w: editor_w, h: editor_h }, |mut c| {
+                    paint_editor_decor(mut c, layout, s, dark)
+                })
+                v.col("composer-text", ui.Box { w: ui.Sizing.Fixed { pt: editor_w }, h: ui.Sizing.Fixed { pt: editor_h }, gap: 0.0, pad: ui.Insets { left: EDITOR_PAD_X, top: EDITOR_PAD_Y, right: EDITOR_PAD_X, bottom: EDITOR_PAD_Y } }) { mut v =>
+                    if display.is_empty() {
+                        let placeholder = if s.streaming { "Add a correction or steer the answer…" } else { "Ask a follow-up…" }
+                        v.text_box("composer-placeholder", placeholder, ui.Sizing.Fixed { pt: inner_w }, ui.Sizing.Fixed { pt: EDITOR_LINE_H }, placeholder_style)
+                    } else {
+                        for i in 0..layout.lines.len() {
+                            let line = layout.lines[i]
+                            let line_text = display[line.start..line.end]
+                            let shown = if line_text.is_empty() { " ".clone() } else { line_text.clone() }
+                            v.text_box("composer-line-${i}", shown, ui.Sizing.Fixed { pt: inner_w }, ui.Sizing.Fixed { pt: EDITOR_LINE_H }, body_style)
+                        }
+                    }
+                }
+            }
+            let composing_active = !s.composing.is_empty()
+            let composing_start = sel_start(s)
+            let pointer_down = s.pointer_down
+            v.on_input(|move ev| composer_event_reply(move ev, layout, composing_active, composing_start, pointer_down))
+            v.describe(ui.SELECTABLE, s.draft_text.clone())
+
+            let slot_style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 8.0, bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0 })
+            let slot_text = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+            v.row("composer-model-row", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                v.col(COMPOSER_MODEL_SLOT_KEY, ui.Box { h: .Hug, gap: 2.0, style: slot_style }) { mut v =>
+                    v.text("composer-model-label", "Model", slot_text)
+                    v.text("composer-model-value", s.model_label.clone(), slot_text)
+                }
+                v.on_click(.Activate { owner: .Composer, control: COMPOSER_CONTROL_MODEL_SLOT, value: "" })
+                v.describe_click_label("Choose model")
+            }
+
+            let row_style = v.style(ui.Style { pad: ui.Insets.xy(0.0, 2.0) })
+            let neutral_style = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 6.0)
+                radius: 8.0
+                bg: .Some(t.bg)
+                border: .Some(t.border)
+                border_w: 1.0
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                color: .Some(t.text)
+            })
+            let carrier = if s.verify {
+                v.style(ui.Style {
+                    pad: ui.Insets.xy(10.0, 6.0)
+                    radius: 8.0
+                    bg: .Some(if dark { ui.Color.from_rgb(0x17304fu32, 1.0) } else { ui.Color.from_rgb(0xe8f0fcu32, 1.0) })
+                    border: .Some(brand_text(dark))
+                    border_w: 1.0
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    color: .Some(brand_text(dark))
+                })
+            } else { neutral_style }
+            let can_send = can_submit(s)
+            let streaming = s.streaming
+            let send_label = if streaming { "Send steering input" } else { "Send message" }
+            let send_visible = if streaming { "Steer" } else { "Send" }
+            let desc = send_description(s, can_send)
+            let send_style = if can_send {
+                v.style(ui.Style {
+                    pad: ui.Insets.xy(12.0, 6.0)
+                    radius: 8.0
+                    bg: .Some(brand_fill(dark))
+                    border: .Some(brand_fill(dark))
+                    border_w: 1.0
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                    color: .Some(brand_ink(dark))
+                })
+            } else {
+                v.style(ui.Style {
+                    pad: ui.Insets.xy(12.0, 6.0)
+                    radius: 8.0
+                    bg: .Some(t.bg)
+                    border: .Some(t.border)
+                    border_w: 1.0
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                    color: .Some(t.muted)
+                })
+            }
+            let note_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+            let stop_label = if s.stopping { "Stopping…" } else { "Stop" }
+            let can_stop = streaming && !s.stopping && s.active_turn_id is .Some(_)
+            v.row("composer-actions", ui.Box { gap: 8.0, style: row_style }) { mut v =>
+                v.button_box(COMPOSER_ATTACH_KEY, "Attach", ui.Sizing.Hug, ui.Sizing.Hug, neutral_style, .Activate {
+                    owner: .Composer
+                    control: COMPOSER_CONTROL_ATTACH
+                    value: ""
+                })
+                v.describe_click_label("Attach files or images")
+
+                let verify_button = if s.verify {
+                    "Verify: On — Turn verification off"
+                } else {
+                    "Verify: Off — Turn verification on"
+                }
+                v.button_box(COMPOSER_VERIFY_KEY, verify_button, ui.Sizing.Hug, ui.Sizing.Hug, carrier, .Activate {
+                    owner: .Composer
+                    control: COMPOSER_CONTROL_VERIFY
+                    value: ""
+                })
+                v.describe(0, if s.verify { "Fact-check pass on" } else { "Fact-check pass off" })
+
+                if streaming {
+                    v.button_box(COMPOSER_STOP_KEY, stop_label, ui.Sizing.Hug, ui.Sizing.Hug, neutral_style, .Activate {
+                        owner: .Composer
+                        control: COMPOSER_CONTROL_STOP
+                        value: ""
+                    })
+                    v.describe(if can_stop { 0u8 } else { ui.DISABLED }, if can_stop { "Stop generating" } else if s.stopping { "Waiting for the current turn to stop" } else { "Wait for the response to start before stopping" })
+                }
+
+                v.button_box(COMPOSER_SEND_KEY, send_visible, ui.Sizing.Hug, ui.Sizing.Hug, send_style, .Activate {
+                    owner: .Composer
+                    control: COMPOSER_CONTROL_SEND
+                    value: ""
+                })
+                v.describe_click_label(send_label)
+                v.describe(if can_send { 0u8 } else { ui.DISABLED }, desc)
+            }
+            v.text(COMPOSER_NOTE_KEY, composer_note(s), note_style)
+            v.describe_live_polite()
+        }
+    }
+}
+
+/// Deterministic scene state matching the composer scene card: multiline draft,
+/// Verify on, selected model, no persistence writes.
+pub fn scene_state() -> State {
+    let s = initial()
+    let scope = anvil.contracts.Scope {
+        server: "http://127.0.0.1:3001"
+        generation: 1
+        project_id: .None
+        thread_id: .Some("thread-composer")
+        private: false
+    }
+    let _ = sync_scope(mut s, scope)
+    s.persistence_enabled = false
+    set_draft_text(mut s, "Review the scoped draft before sending.\nSecond line stays on its own row.")
+    set_verify(mut s, true)
+    set_model(mut s, .Some(.Provider("opencode-go/deepseek-v4.1-flash")), "Deepseek v4.1 Flash · OpenCode Go")
+    s.focused = true
+    s
+}
+

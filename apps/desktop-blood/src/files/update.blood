@@ -1,0 +1,1165 @@
+namespace anvil.files
+
+// Files lane dispatcher: staging/upload commands, removal cleanup, upload
+// snapshots for send/steer, reconciliation from fresh snapshots and explicit
+// download replies. Pure state transitions; no network, disk or render calls.
+
+priv fn alloc_request_id(mut s: State) -> u64 {
+    let id = s.next_request_id
+    s.next_request_id += 1u64
+    id
+}
+
+priv fn new_key(
+    mut s: State,
+    scope: anvil.contracts.Scope,
+    operation: str,
+    entity: str,
+) -> anvil.contracts.RequestKey {
+    let id = alloc_request_id(mut s)
+    anvil.contracts.RequestKey {
+        scope: scope.clone()
+        request_id: id
+        operation: operation.clone()
+        entity: entity.clone()
+    }
+}
+
+priv fn alloc_client_message_id(mut s: State) -> str {
+    let n = s.next_client_message_id
+    s.next_client_message_id += 1u64
+    "files-msg-${n}"
+}
+
+priv fn scope_with_thread(
+    scope: anvil.contracts.Scope,
+    thread_id: Option<str>,
+) -> anvil.contracts.Scope {
+    let out = scope.clone()
+    out.thread_id = thread_id.clone()
+    out
+}
+
+priv fn save_entries(mut s: State, key: str, entries: Vec<StagedAttachment>) {
+    if entries.is_empty() {
+        let _ = s.staged.remove(key)
+    } else {
+        s.staged.insert(key.clone(), entries.clone())
+    }
+}
+
+priv fn find_entry_index(entries: Vec<StagedAttachment>, local_id: str) -> u64 {
+    for i in 0..entries.len() {
+        if entries[i].local_id == local_id { return i }
+    }
+    entries.len()
+}
+
+priv fn contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn fault_text(fault: anvil.contracts.Fault) -> str {
+    let message = fault.message.trim()
+    if message.len() > 0u64 { return message.clone() }
+    match fault.kind {
+        .InvalidRequest => "invalid request".clone()
+        .Http => match fault.http_status {
+            .Some(status) => "HTTP ${status}".clone()
+            .None => "HTTP error".clone()
+        }
+        .Transport => "connection failed".clone()
+        .Protocol => "unexpected server response".clone()
+        .Schema => "invalid server response".clone()
+        .Truncated => "connection closed early".clone()
+        .Cancelled => "cancelled".clone()
+        .Superseded => "superseded".clone()
+        .Filesystem => "file error".clone()
+        .Unavailable => "server unavailable".clone()
+        .Runtime => "runtime error".clone()
+    }
+}
+
+priv fn upload_failure_message(fault: anvil.contracts.Fault) -> str {
+    if fault.kind == .Cancelled { return "Upload cancelled".clone() }
+    "Upload failed: ${fault_text(fault)}"
+}
+
+priv fn delete_failure_message(fault: Option<anvil.contracts.Fault>) -> str {
+    match fault {
+        .Some(f) => {
+            let linked = false
+            if f.kind == .Http {
+                match f.http_status {
+                    .Some(status) => if status == 409u16 { linked = true }
+                    .None => {}
+                }
+            }
+            if linked {
+                "Already linked to a turn; it cannot be removed".clone()
+            } else {
+                "Could not remove attachment: ${fault_text(f)}"
+            }
+        }
+        .None => "Could not remove attachment".clone()
+    }
+}
+
+pub fn put_send_error(mut s: State, key: str, message: str) {
+    s.send_errors.insert(key.clone(), message.clone())
+}
+
+pub fn clear_send_error(mut s: State, key: str) {
+    let _ = s.send_errors.remove(key)
+}
+
+priv fn mark_upload_interrupted(mut s: State, key: str, local_id: str) {
+    let entries = entries_for_key(s, key.clone())
+    let ix = find_entry_index(entries.clone(), local_id.clone())
+    if ix < entries.len() {
+        if entries[ix].status == .Uploading {
+            entries[ix].status = .Error
+            entries[ix].error = .Some("Upload interrupted by reconnect".clone())
+            save_entries(mut s, key, entries)
+        }
+    }
+}
+
+priv fn mark_removal_interrupted(mut s: State, key: str, local_id: str) {
+    let entries = entries_for_key(s, key.clone())
+    let ix = find_entry_index(entries.clone(), local_id.clone())
+    if ix < entries.len() {
+        if entries[ix].removing {
+            entries[ix].removing = false
+            entries[ix].delete_error = .Some("Removal interrupted by reconnect".clone())
+            save_entries(mut s, key, entries)
+        }
+    }
+}
+
+/// A server/generation change retires in-flight work: uploads become
+/// retryable errors, removals/downloads surface an interrupted message, and
+/// stale old-generation replies are rejected by the reply router.
+pub fn sync_context(mut s: State, frame: anvil.contracts.FrameContext) {
+    let server = frame.scope.server.clone()
+    let generation = frame.scope.generation
+    if s.generation == 0u64 && s.server.len() == 0u64 {
+        s.generation = generation
+        s.server = server
+        return
+    }
+    if s.generation == generation && s.server == server { return }
+    let server_changed = s.server != server
+
+    let upload_ids = s.pending_uploads.keys()
+    for rid in upload_ids {
+        match s.pending_uploads.remove(rid) {
+            .Some(target) => mark_upload_interrupted(mut s, target.draft_key.clone(), target.local_id.clone())
+            .None => {}
+        }
+    }
+
+    let delete_ids = s.pending_deletes.keys()
+    for rid in delete_ids {
+        match s.pending_deletes.remove(rid) {
+            .Some(target) => match target.local_id {
+                .Some(local_id) => match target.draft_key {
+                    .Some(key) => mark_removal_interrupted(mut s, key, local_id)
+                    .None => {}
+                }
+                .None => {
+                    s.cleanup_failures.insert(
+                        target.attachment_id.clone(),
+                        "Removal interrupted by reconnect".clone(),
+                    )
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let download_ids = s.pending_downloads.keys()
+    for rid in download_ids {
+        match s.pending_downloads.remove(rid) {
+            .Some(attachment_id) => {
+                s.download_errors.insert(attachment_id, "Download interrupted by reconnect".clone())
+            }
+            .None => {}
+        }
+    }
+
+    let client_ids = s.pending_submissions.keys()
+    for cid in client_ids {
+        match s.pending_submissions.remove(cid.clone()) {
+            .Some(p) => {
+                if !p.local_ids.is_empty() {
+                    s.send_errors.insert(
+                        p.draft_key.clone(),
+                        "Send interrupted by reconnect. Your files are preserved.".clone(),
+                    )
+                }
+            }
+            .None => {}
+        }
+    }
+    s.pending_requests.clear()
+    s.pending_snapshots.clear()
+    if server_changed {
+        s.pending_reconciles.clear()
+        s.cleanup_issued.clear()
+        s.cleanup_failures.clear()
+    }
+    s.generation = generation
+    s.server = server
+}
+
+// ---------------------------------------------------------------------------
+// Validation and native path intake (07.02)
+// ---------------------------------------------------------------------------
+
+priv fn incoming_name(file: IncomingFile) -> str {
+    if file.filename.trim().len() > 0u64 { return file.filename.trim().clone() }
+    filename_for_path(file.path.clone())
+}
+
+priv fn validate_incoming(file: IncomingFile) -> Option<str> {
+    let name = incoming_name(file.clone())
+    if name.trim().len() == 0u64 { return .Some("File has no name".clone()) }
+    if file.missing { return .Some("${name} is unavailable".clone()) }
+    if file.is_dir { return .Some("${name} is a folder".clone()) }
+    if file.not_file { return .Some("${name} is not a file".clone()) }
+    if file.read_error is .Some(message) { return .Some(message.clone()) }
+    if file.size_bytes > anvil.contracts.MAX_ATTACHMENT_BYTES
+        || file.bytes.len() > anvil.contracts.MAX_ATTACHMENT_BYTES {
+        return .Some("${name} exceeds the 20 MiB limit".clone())
+    }
+    .None
+}
+
+/// One shared staging path for picker and drop candidates. Local IDs and the
+/// draft scope are allocated before any upload effect is returned; invalid
+/// candidates become error chips and never dispatch an upload.
+pub fn accept_candidates(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    files: Vec<IncomingFile>,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    let effects: Vec<anvil.contracts.Effect> = []
+    let key = frame_key(frame)
+    for file in files {
+        s.next_local_attachment_id += 1u64
+        let local_id = "local-att-${s.next_local_attachment_id}"
+        let filename = incoming_name(file.clone())
+        let mime = if file.mime_type.trim().len() > 0u64 {
+            file.mime_type.clone()
+        } else {
+            mime_for_filename(filename.clone())
+        }
+        let error = validate_incoming(file.clone())
+        let status: AttachmentStageStatus = match error {
+            .Some(_) => .Error
+            .None => .Uploading
+        }
+        let entry = StagedAttachment {
+            local_id: local_id.clone()
+            draft_key: key.clone()
+            thread_id: frame.scope.thread_id.clone()
+            filename: filename.clone()
+            mime_type: mime.clone()
+            size_bytes: file.size_bytes
+            status: status
+            record: .None
+            error: error
+            removing: false
+            delete_error: .None
+        }
+        let entries = entries_for_key(s, key.clone())
+        entries.push(entry)
+        save_entries(mut s, key.clone(), entries)
+        if status == .Uploading {
+            s.upload_bytes.insert(local_id.clone(), file.bytes.clone())
+            let scope = frame.scope.clone()
+            let req_key = new_key(mut s, scope, "upload", local_id.clone())
+            let rid = req_key.request_id
+            s.pending_uploads.insert(rid, UploadTarget {
+                local_id: local_id.clone()
+                draft_key: key.clone()
+            })
+            effects.push(.Dispatch(anvil.contracts.Command {
+                key: req_key
+                owner: .Files
+                op: .Upload {
+                    filename: filename.clone()
+                    mime: mime.clone()
+                    bytes: file.bytes.clone()
+                }
+            }))
+        }
+    }
+    effects
+}
+
+priv fn probe_path(path: str) -> IncomingFile needs { std.sys.Fs } {
+    let filename = filename_for_path(path.clone())
+    let mime = mime_for_filename(filename.clone())
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match stat_opt {
+        .None => {
+            IncomingFile {
+                path: path.clone()
+                filename: filename.clone()
+                mime_type: mime.clone()
+                missing: true
+            }
+        }
+        .Some(stat) => match stat.kind {
+            .Dir => IncomingFile {
+                path: path.clone()
+                filename: filename.clone()
+                mime_type: mime.clone()
+                is_dir: true
+            }
+            .File => {
+                if stat.len > anvil.contracts.MAX_ATTACHMENT_BYTES {
+                    return IncomingFile {
+                        path: path.clone()
+                        filename: filename.clone()
+                        mime_type: mime.clone()
+                        size_bytes: stat.len
+                    }
+                }
+                let read_opt: Option<Vec<u8>> = try {
+                    let bounded = std.sys.Fs.read_regular_bounded(path.clone(), anvil.contracts.MAX_ATTACHMENT_BYTES)?
+                    .Some(std.bytes.Bytes.into_vec(move bounded))
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                match read_opt {
+                    .Some(bytes) => IncomingFile {
+                        path: path.clone()
+                        filename: filename.clone()
+                        mime_type: mime.clone()
+                        size_bytes: stat.len
+                        bytes: bytes
+                    }
+                    .None => IncomingFile {
+                        path: path.clone()
+                        filename: filename.clone()
+                        mime_type: mime.clone()
+                        size_bytes: stat.len
+                        read_error: .Some("${filename} could not be read".clone())
+                    }
+                }
+            }
+            _ => IncomingFile {
+                path: path.clone()
+                filename: filename.clone()
+                mime_type: mime.clone()
+                not_file: true
+            }
+        }
+    }
+}
+
+/// Native picker/drop host adapter: probe and read each path through the host
+/// filesystem, then stage through the same path as `accept_candidates`.
+pub fn accept_paths(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    paths: Vec<str>,
+) -> Vec<anvil.contracts.Effect> needs { std.sys.Fs } {
+    let files: Vec<IncomingFile> = []
+    for path in paths { files.push(probe_path(path.clone())) }
+    accept_candidates(mut s, frame, files)
+}
+
+/// Host callbacks for the two native input routes. Both share one staging
+/// path; an empty path list models picker cancellation (a no-op).
+pub fn on_files_picked(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    paths: Vec<str>,
+) -> Vec<anvil.contracts.Effect> needs { std.sys.Fs } {
+    accept_paths(mut s, frame, paths)
+}
+
+pub fn on_files_dropped(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    paths: Vec<str>,
+) -> Vec<anvil.contracts.Effect> needs { std.sys.Fs } {
+    accept_paths(mut s, frame, paths)
+}
+
+pub fn set_drop_hover(mut s: State, over: bool) {
+    s.drop_hover = over
+}
+
+// ---------------------------------------------------------------------------
+// Removal, retry and explicit download actions (07.03, 07.04)
+// ---------------------------------------------------------------------------
+
+pub fn request_remove(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    local_id: str,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    let key = frame_key(frame)
+    let entries = entries_for_key(s, key.clone())
+    let ix = find_entry_index(entries.clone(), local_id.clone())
+    if ix >= entries.len() { return [] }
+    let entry = entries[ix].clone()
+
+    if entry.status == .Uploading {
+        // Drop the chip locally at once. No server record exists yet, so the
+        // delayed upload success triggers cleanup of the returned record.
+        let kept: Vec<StagedAttachment> = []
+        for i in 0..entries.len() {
+            if entries[i].local_id != local_id { kept.push(entries[i].clone()) }
+        }
+        save_entries(mut s, key, kept)
+        let _ = s.upload_bytes.remove(local_id)
+        return []
+    }
+
+    if entry.status == .Error {
+        let kept: Vec<StagedAttachment> = []
+        for i in 0..entries.len() {
+            if entries[i].local_id != local_id { kept.push(entries[i].clone()) }
+        }
+        save_entries(mut s, key, kept)
+        let _ = s.upload_bytes.remove(local_id)
+        return []
+    }
+
+    // Ready entry.
+    if is_linked(entry.clone()) {
+        entries[ix].delete_error = .Some("Already linked to a turn; it cannot be removed".clone())
+        entries[ix].removing = false
+        save_entries(mut s, key, entries)
+        return []
+    }
+    if entry.removing { return [] }
+    let record = match entry.record.clone() {
+        .Some(record) => record.clone()
+        .None => {
+            let kept: Vec<StagedAttachment> = []
+            for i in 0..entries.len() {
+                if entries[i].local_id != local_id { kept.push(entries[i].clone()) }
+            }
+            save_entries(mut s, key, kept)
+            let _ = s.upload_bytes.remove(local_id)
+            return []
+        }
+    }
+    if s.cleanup_issued.contains(record.id.clone()) {
+        entries[ix].removing = false
+        save_entries(mut s, key, entries)
+        return []
+    }
+    entries[ix].removing = true
+    entries[ix].delete_error = .None
+    save_entries(mut s, key.clone(), entries)
+    s.cleanup_issued.insert(record.id.clone())
+    let scope = frame.scope.clone()
+    let req_key = new_key(mut s, scope, "delete_attachment", record.id.clone())
+    let rid = req_key.request_id
+    s.pending_deletes.insert(rid, DeleteTarget {
+        local_id: .Some(local_id.clone())
+        draft_key: .Some(key.clone())
+        attachment_id: record.id.clone()
+    })
+    [.Dispatch(anvil.contracts.Command {
+        key: req_key
+        owner: .Files
+        op: .DeleteAttachment
+    })]
+}
+
+pub fn cancel_staged_attachment(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    local_id: str,
+) -> Vec<anvil.contracts.Effect> {
+    request_remove(mut s, frame, local_id)
+}
+
+pub fn request_retry(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    local_id: str,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    let key = frame_key(frame)
+    let entries = entries_for_key(s, key.clone())
+    let ix = find_entry_index(entries.clone(), local_id.clone())
+    if ix >= entries.len() { return [] }
+    if entries[ix].status != .Error || entries[ix].removing { return [] }
+    let bytes = match s.upload_bytes.lookup(local_id.clone()) {
+        .Some(bytes) => bytes.clone()
+        .None => {
+            entries[ix].error = .Some("Cannot retry: select the file again".clone())
+            save_entries(mut s, key, entries)
+            return []
+        }
+    }
+    let filename = entries[ix].filename.clone()
+    let mime = entries[ix].mime_type.clone()
+    entries[ix].status = .Uploading
+    entries[ix].error = .None
+    entries[ix].delete_error = .None
+    entries[ix].record = .None
+    save_entries(mut s, key.clone(), entries)
+    let scope = frame.scope.clone()
+    let req_key = new_key(mut s, scope, "upload", local_id.clone())
+    let rid = req_key.request_id
+    s.pending_uploads.insert(rid, UploadTarget {
+        local_id: local_id.clone()
+        draft_key: key.clone()
+    })
+    [.Dispatch(anvil.contracts.Command {
+        key: req_key
+        owner: .Files
+        op: .Upload { filename: filename, mime: mime, bytes: bytes.clone() }
+    })]
+}
+
+pub fn request_download(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    attachment_id: str,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    if download_pending(s, attachment_id.clone()) { return [] }
+    if s.downloaded.contains(attachment_id.clone()) { return [] }
+    let _ = s.download_errors.remove(attachment_id.clone())
+    let scope = frame.scope.clone()
+    let req_key = new_key(mut s, scope, "download", attachment_id.clone())
+    let rid = req_key.request_id
+    s.pending_downloads.insert(rid, attachment_id.clone())
+    [.Dispatch(anvil.contracts.Command {
+        key: req_key
+        owner: .Files
+        op: .Download
+    })]
+}
+
+// ---------------------------------------------------------------------------
+// Submission snapshot integration (07.04)
+// ---------------------------------------------------------------------------
+
+/// Enrich a Start request with the frozen ready-attachment snapshot and bind
+/// it to a client message ID. Returns None while uploads/removals in this
+/// draft scope are unresolved, while reconciliation blocks the scope, or when
+/// the prompt is empty. The request may be routed to chat; call
+/// `on_submission_accepted`/`on_submission_rejected` with its client message ID.
+pub fn prepare_submission(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    req: anvil.contracts.StartTurnRequest,
+) -> Option<anvil.contracts.StartTurnRequest> {
+    sync_context(mut s, frame)
+    if req.input.trim().len() == 0u64 { return .None }
+    let key = frame_key(frame)
+    if s.pending_reconciles.contains(key.clone()) {
+        s.send_errors.insert(key.clone(), "Wait for server state reconciliation before sending.".clone())
+        return .None
+    }
+    if has_unresolved_for_key(s, key.clone()) { return .None }
+    let snapshot = snapshot_for_key(s, key.clone(), frame.scope.thread_id.clone())
+    let out = req.clone()
+    if !snapshot.records.is_empty() { out.attachment_ids = .Some(snapshot.ids()) }
+    let cid = match out.client_message_id {
+        .Some(id) => id.clone()
+        .None => alloc_client_message_id(mut s)
+    }
+    out.client_message_id = .Some(cid.clone())
+    s.pending_submissions.insert(cid.clone(), PendingSubmission {
+        client_message_id: cid.clone()
+        draft_key: key.clone()
+        target_thread_id: frame.scope.thread_id.clone()
+        local_ids: snapshot.local_ids.clone()
+        records: snapshot.records.clone()
+        kind: .Start
+    })
+    let _ = s.send_errors.remove(key)
+    .Some(out)
+}
+
+pub fn prepare_steer(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    req: anvil.contracts.SteerTurnRequest,
+) -> Option<anvil.contracts.SteerTurnRequest> {
+    sync_context(mut s, frame)
+    if req.input.trim().len() == 0u64 { return .None }
+    let key = frame_key(frame)
+    if s.pending_reconciles.contains(key.clone()) {
+        s.send_errors.insert(key.clone(), "Wait for server state reconciliation before sending.".clone())
+        return .None
+    }
+    if has_unresolved_for_key(s, key.clone()) { return .None }
+    let snapshot = snapshot_for_key(s, key.clone(), frame.scope.thread_id.clone())
+    let out = req.clone()
+    if !snapshot.records.is_empty() { out.attachment_ids = .Some(snapshot.ids()) }
+    let cid = match out.client_message_id {
+        .Some(id) => id.clone()
+        .None => alloc_client_message_id(mut s)
+    }
+    out.client_message_id = .Some(cid.clone())
+    s.pending_submissions.insert(cid.clone(), PendingSubmission {
+        client_message_id: cid.clone()
+        draft_key: key.clone()
+        target_thread_id: frame.scope.thread_id.clone()
+        local_ids: snapshot.local_ids.clone()
+        records: snapshot.records.clone()
+        kind: .Steer
+    })
+    let _ = s.send_errors.remove(key)
+    .Some(out)
+}
+
+priv fn consume_entries(mut s: State, key: str, local_ids: Vec<str>) {
+    let entries = entries_for_key(s, key.clone())
+    let kept: Vec<StagedAttachment> = []
+    for entry in entries {
+        if contains_str(local_ids.clone(), entry.local_id.clone()) {
+            let _ = s.upload_bytes.remove(entry.local_id.clone())
+        } else {
+            kept.push(entry.clone())
+        }
+    }
+    save_entries(mut s, key, kept)
+}
+
+priv fn forget_pending_requests_for_cid(mut s: State, cid: str) {
+    let ids = s.pending_requests.keys()
+    for rid in ids {
+        if s.pending_requests.lookup(rid.clone()) is .Some(value) {
+            if value == cid { let _ = s.pending_requests.remove(rid) }
+        }
+    }
+}
+
+pub fn on_submission_accepted(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    client_message_id: str,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    match s.pending_submissions.remove(client_message_id.clone()) {
+        .Some(p) => {
+            consume_entries(mut s, p.draft_key.clone(), p.local_ids.clone())
+            let _ = s.pending_reconciles.remove(p.draft_key.clone())
+            let _ = s.send_errors.remove(p.draft_key.clone())
+            s.accepted_notice = .Some(AcceptedNotice {
+                draft_key: p.draft_key.clone()
+                client_message_id: p.client_message_id.clone()
+                local_ids: p.local_ids.clone()
+            })
+            forget_pending_requests_for_cid(mut s, p.client_message_id.clone())
+            []
+        }
+        .None => []
+    }
+}
+
+priv fn apply_submission_failure(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    p: PendingSubmission,
+    fault: anvil.contracts.Fault,
+) -> Vec<anvil.contracts.Effect> {
+    let key = p.draft_key.clone()
+    if fault.is_definite_rejection() {
+        s.send_errors.insert(key.clone(), "Could not send: ${fault_text(fault)}".clone())
+        return []
+    }
+    if p.local_ids.is_empty() {
+        s.send_errors.insert(key.clone(), "Could not send: ${fault_text(fault)}".clone())
+        return []
+    }
+    s.pending_reconciles.insert(key.clone(), ReconcileWatch {
+        draft_key: key.clone()
+        thread_id: p.target_thread_id.clone()
+        local_ids: p.local_ids.clone()
+        client_message_id: p.client_message_id.clone()
+        kind: p.kind
+    })
+    s.send_errors.insert(
+        key.clone(),
+        "The send outcome is uncertain. Confirm the conversation before trying again.".clone(),
+    )
+    let effects: Vec<anvil.contracts.Effect> = []
+    match p.target_thread_id {
+        .Some(thread_id) => {
+            let rid = alloc_request_id(mut s)
+            let scope = scope_with_thread(frame.scope.clone(), .Some(thread_id.clone()))
+            let req_key = anvil.contracts.RequestKey {
+                scope: scope
+                request_id: rid
+                operation: "snapshot"
+                entity: thread_id.clone()
+            }
+            s.pending_snapshots.insert(rid, key.clone())
+            effects.push(.Dispatch(anvil.contracts.Command {
+                key: req_key
+                owner: .Files
+                op: .Snapshot
+            }))
+        }
+        .None => {}
+    }
+    effects
+}
+
+pub fn on_submission_rejected(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    client_message_id: str,
+    fault: anvil.contracts.Fault,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    match s.pending_submissions.remove(client_message_id.clone()) {
+        .Some(p) => {
+            forget_pending_requests_for_cid(mut s, p.client_message_id.clone())
+            apply_submission_failure(mut s, frame, p, fault)
+        }
+        .None => []
+    }
+}
+
+fn snapshot_proves_acceptance(snapshot: anvil.contracts.ThreadSnapshot, cid: str) -> bool {
+    for turn in snapshot.turns {
+        if turn.client_message_id == cid { return true }
+    }
+    false
+}
+
+priv fn cleanup_pending_snapshots(mut s: State) {
+    let ids = s.pending_snapshots.keys()
+    for rid in ids {
+        if s.pending_snapshots.lookup(rid.clone()) is .Some(key) {
+            if !s.pending_reconciles.contains(key) {
+                let _ = s.pending_snapshots.remove(rid)
+            }
+        }
+    }
+}
+
+/// Resolve uncertain attachment submissions from any fresh thread snapshot.
+/// A saved turn carrying the pending client message ID proves acceptance, so
+/// its chips are consumed exactly once; otherwise the scope unblocks with the
+/// chips and draft preserved.
+pub fn observe_snapshot(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    snapshot: anvil.contracts.ThreadSnapshot,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    let thread_id = snapshot.thread.id.clone()
+    let keys = s.pending_reconciles.keys()
+    for key in keys {
+        let watch_opt = s.pending_reconciles.lookup(key.clone())
+        if watch_opt is .Some(watch) {
+            if watch.thread_id is .Some(watch_thread) && watch_thread == thread_id {
+                if snapshot_proves_acceptance(snapshot.clone(), watch.client_message_id.clone()) {
+                    consume_entries(mut s, watch.draft_key.clone(), watch.local_ids.clone())
+                    let _ = s.send_errors.remove(watch.draft_key.clone())
+                    s.accepted_notice = .Some(AcceptedNotice {
+                        draft_key: watch.draft_key.clone()
+                        client_message_id: watch.client_message_id.clone()
+                        local_ids: watch.local_ids.clone()
+                    })
+                    forget_pending_requests_for_cid(mut s, watch.client_message_id.clone())
+                } else {
+                    s.send_errors.insert(
+                        watch.draft_key.clone(),
+                        "The previous send was not accepted. Your draft and files are preserved.".clone(),
+                    )
+                }
+                let _ = s.pending_reconciles.remove(key.clone())
+            }
+        }
+    }
+    cleanup_pending_snapshots(mut s)
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Backend replies
+// ---------------------------------------------------------------------------
+
+priv fn start_cleanup_for_record(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    record: anvil.contracts.AttachmentRecord,
+) -> Vec<anvil.contracts.Effect> {
+    if s.cleanup_issued.contains(record.id.clone()) { return [] }
+    s.cleanup_issued.insert(record.id.clone())
+    let scope = frame.scope.clone()
+    let req_key = new_key(mut s, scope, "delete_attachment", record.id.clone())
+    let rid = req_key.request_id
+    s.pending_deletes.insert(rid, DeleteTarget {
+        local_id: .None
+        draft_key: .None
+        attachment_id: record.id.clone()
+    })
+    [.Dispatch(anvil.contracts.Command {
+        key: req_key
+        owner: .Files
+        op: .DeleteAttachment
+    })]
+}
+
+priv fn apply_upload_reply(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    request_id: u64,
+    record: anvil.contracts.AttachmentRecord,
+) -> Vec<anvil.contracts.Effect> {
+    match s.pending_uploads.remove(request_id) {
+        .None => []
+        .Some(target) => {
+            let entries = entries_for_key(s, target.draft_key.clone())
+            let ix = find_entry_index(entries.clone(), target.local_id.clone())
+            if ix >= entries.len() {
+                // Delayed success after local removal: clean up the server
+                // record once and never resurrect the chip.
+                let _ = s.upload_bytes.remove(target.local_id.clone())
+                return start_cleanup_for_record(mut s, frame, record)
+            }
+            if entries[ix].status != .Uploading { return [] }
+            entries[ix].record = .Some(record.clone())
+            entries[ix].status = .Ready
+            entries[ix].error = .None
+            entries[ix].delete_error = .None
+            entries[ix].removing = false
+            entries[ix].size_bytes = record.size_bytes
+            entries[ix].filename = record.filename.clone()
+            entries[ix].mime_type = record.mime_type.clone()
+            save_entries(mut s, target.draft_key.clone(), entries)
+            let _ = s.upload_bytes.remove(target.local_id.clone())
+            []
+        }
+    }
+}
+
+priv fn apply_upload_failed(
+    mut s: State,
+    request_id: u64,
+    fault: anvil.contracts.Fault,
+) -> Vec<anvil.contracts.Effect> {
+    match s.pending_uploads.remove(request_id) {
+        .None => []
+        .Some(target) => {
+            let entries = entries_for_key(s, target.draft_key.clone())
+            let ix = find_entry_index(entries.clone(), target.local_id.clone())
+            if ix < entries.len() {
+                if entries[ix].status == .Uploading {
+                    entries[ix].status = .Error
+                    entries[ix].error = .Some(upload_failure_message(fault))
+                    entries[ix].record = .None
+                    save_entries(mut s, target.draft_key.clone(), entries)
+                }
+            } else {
+                let _ = s.upload_bytes.remove(target.local_id.clone())
+            }
+            []
+        }
+    }
+}
+
+priv fn apply_delete_reply(
+    mut s: State,
+    request_id: u64,
+    deleted: bool,
+    fault: Option<anvil.contracts.Fault>,
+) -> Vec<anvil.contracts.Effect> {
+    match s.pending_deletes.remove(request_id) {
+        .None => []
+        .Some(target) => {
+            let message = if deleted { "".clone() } else { delete_failure_message(fault) }
+            if target.local_id is .Some(local_id) {
+                if target.draft_key is .Some(key) {
+                    let entries = entries_for_key(s, key.clone())
+                    let ix = find_entry_index(entries.clone(), local_id.clone())
+                    if ix < entries.len() {
+                        if deleted {
+                            let kept: Vec<StagedAttachment> = []
+                            for i in 0..entries.len() {
+                                if entries[i].local_id != local_id { kept.push(entries[i].clone()) }
+                            }
+                            save_entries(mut s, key.clone(), kept)
+                            let _ = s.upload_bytes.remove(local_id.clone())
+                        } else {
+                            entries[ix].removing = false
+                            entries[ix].delete_error = .Some(message.clone())
+                            save_entries(mut s, key.clone(), entries)
+                        }
+                    } else if !deleted {
+                        s.cleanup_failures.insert(target.attachment_id.clone(), message.clone())
+                    }
+                }
+            } else {
+                if deleted {
+                    let _ = s.cleanup_failures.remove(target.attachment_id.clone())
+                } else {
+                    s.cleanup_failures.insert(target.attachment_id.clone(), message.clone())
+                }
+            }
+            []
+        }
+    }
+}
+
+priv fn apply_download_reply(
+    mut s: State,
+    request_id: u64,
+    bytes: Vec<u8>,
+) -> Vec<anvil.contracts.Effect> {
+    match s.pending_downloads.remove(request_id) {
+        .None => []
+        .Some(attachment_id) => {
+            let length = bytes.len()
+            s.downloaded.insert(attachment_id.clone(), bytes.clone())
+            s.downloaded_sizes.insert(attachment_id.clone(), length)
+            let _ = s.download_errors.remove(attachment_id)
+            []
+        }
+    }
+}
+
+priv fn apply_download_failed(
+    mut s: State,
+    request_id: u64,
+    fault: anvil.contracts.Fault,
+) -> Vec<anvil.contracts.Effect> {
+    match s.pending_downloads.remove(request_id) {
+        .None => []
+        .Some(attachment_id) => {
+            let missing = false
+            if fault.kind == .Http {
+                match fault.http_status {
+                    .Some(status) => if status == 404u16 { missing = true }
+                    .None => {}
+                }
+            }
+            let message = if missing {
+                "Attachment content is missing".clone()
+            } else {
+                "Could not download attachment: ${fault_text(fault)}"
+            }
+            s.download_errors.insert(attachment_id, message)
+            []
+        }
+    }
+}
+
+priv fn handle_stream_accepted(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    request_id: u64,
+) -> Vec<anvil.contracts.Effect> {
+    match s.pending_requests.remove(request_id) {
+        .Some(cid) => on_submission_accepted(mut s, frame, cid)
+        .None => []
+    }
+}
+
+priv fn handle_stream_closed(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    request_id: u64,
+    error: Option<anvil.contracts.Fault>,
+) -> Vec<anvil.contracts.Effect> {
+    match s.pending_requests.remove(request_id) {
+        .Some(cid) => match error {
+            .Some(fault) => on_submission_rejected(mut s, frame, cid, fault)
+            .None => on_submission_accepted(mut s, frame, cid)
+        }
+        .None => []
+    }
+}
+
+priv fn handle_failed(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    request_id: u64,
+    fault: anvil.contracts.Fault,
+) -> Vec<anvil.contracts.Effect> {
+    if s.pending_requests.contains(request_id) {
+        return match s.pending_requests.remove(request_id) {
+            .Some(cid) => on_submission_rejected(mut s, frame, cid, fault)
+            .None => []
+        }
+    }
+    if s.pending_uploads.contains(request_id) {
+        return apply_upload_failed(mut s, request_id, fault)
+    }
+    if s.pending_deletes.contains(request_id) {
+        return apply_delete_reply(mut s, request_id, false, .Some(fault.clone()))
+    }
+    if s.pending_downloads.contains(request_id) {
+        return apply_download_failed(mut s, request_id, fault)
+    }
+    if s.pending_snapshots.contains(request_id) {
+        let _ = s.pending_snapshots.remove(request_id)
+        return []
+    }
+    []
+}
+
+// ---------------------------------------------------------------------------
+// Feature entry points (revision 2)
+// ---------------------------------------------------------------------------
+
+priv fn handle_activate(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    control: str,
+    value: str,
+) -> Vec<anvil.contracts.Effect> {
+    if control == CONTROL_ATTACH || control == "composer-attach" {
+        // Host intercepts this control to open the native file picker; picker
+        // cancellation is a no-op because no staging happens until paths arrive.
+        return []
+    }
+    if control == CONTROL_DROP_HOVER {
+        s.drop_hover = value == "true" || value == "1" || value == "over"
+        return []
+    }
+    if control == CONTROL_RETRY { return request_retry(mut s, frame, value) }
+    if control == CONTROL_REMOVE || control == CONTROL_CANCEL_UPLOAD {
+        return request_remove(mut s, frame, value)
+    }
+    if control == CONTROL_DOWNLOAD { return request_download(mut s, frame, value) }
+    []
+}
+
+priv fn handle_submit_owned(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    req: anvil.contracts.StartTurnRequest,
+) -> Vec<anvil.contracts.Effect> {
+    match prepare_submission(mut s, frame, req) {
+        .None => []
+        .Some(enriched) => {
+            let cid = match enriched.client_message_id.clone() {
+                .Some(id) => id.clone()
+                .None => "".clone()
+            }
+            let entity = match frame.scope.thread_id.clone() {
+                .Some(id) => id.clone()
+                .None => "new".clone()
+            }
+            let scope = frame.scope.clone()
+            let req_key = new_key(mut s, scope, "start_turn", entity)
+            let rid = req_key.request_id
+            s.pending_requests.insert(rid, cid)
+            [.Dispatch(anvil.contracts.Command {
+                key: req_key
+                owner: .Files
+                op: .Start(enriched)
+            })]
+        }
+    }
+}
+
+priv fn handle_steer_owned(
+    mut s: State,
+    frame: anvil.contracts.FrameContext,
+    req: anvil.contracts.SteerTurnRequest,
+) -> Vec<anvil.contracts.Effect> {
+    match prepare_steer(mut s, frame, req.clone()) {
+        .None => []
+        .Some(enriched) => {
+            let cid = match enriched.client_message_id.clone() {
+                .Some(id) => id.clone()
+                .None => "".clone()
+            }
+            let entity = if enriched.expected_turn_id.trim().len() > 0u64 {
+                enriched.expected_turn_id.clone()
+            } else {
+                match frame.scope.thread_id.clone() {
+                    .Some(id) => id.clone()
+                    .None => "steer".clone()
+                }
+            }
+            let scope = frame.scope.clone()
+            let req_key = new_key(mut s, scope, "steer_turn", entity)
+            let rid = req_key.request_id
+            s.pending_requests.insert(rid, cid)
+            [.Dispatch(anvil.contracts.Command {
+                key: req_key
+                owner: .Files
+                op: .Steer(enriched)
+            })]
+        }
+    }
+}
+
+pub fn update(
+    mut s: State,
+    intent: anvil.contracts.Intent,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    match intent {
+        .Activate { owner, control, value } => {
+            if owner == .Files { handle_activate(mut s, frame, control, value) } else { [] }
+        }
+        .Submit(req) => handle_submit_owned(mut s, frame, req),
+        .Steer(req) => handle_steer_owned(mut s, frame, req),
+        .SelectThread(_) => {
+            s.drop_hover = false
+            []
+        }
+        .Tick(_) => []
+        _ => []
+    }
+}
+
+pub fn receive(
+    mut s: State,
+    msg: anvil.contracts.BackendMsg,
+    frame: anvil.contracts.FrameContext,
+) -> Vec<anvil.contracts.Effect> {
+    sync_context(mut s, frame)
+    if msg.owner != .Files { return [] }
+    let request_id = msg.key.request_id
+    if msg.key.scope.generation != frame.scope.generation { return [] }
+    if msg.key.scope.server != frame.scope.server { return [] }
+    match msg.reply {
+        .Attachment(record) => apply_upload_reply(mut s, frame, request_id, record)
+        .Flag(deleted) => {
+            if s.pending_deletes.contains(request_id) {
+                apply_delete_reply(mut s, request_id, deleted, .None)
+            } else {
+                []
+            }
+        }
+        .Download { mime: _, bytes } => apply_download_reply(mut s, request_id, bytes)
+        .Snapshot(snapshot) => {
+            let _ = s.pending_snapshots.remove(request_id)
+            observe_snapshot(mut s, frame, snapshot)
+        }
+        .Accepted(seq) => {
+            let _ = seq
+            handle_stream_accepted(mut s, frame, request_id)
+        }
+        .Packet { seq: _, event: _ } => []
+        .Closed { seq: _, error } => handle_stream_closed(mut s, frame, request_id, error)
+        .Failed(fault) => handle_failed(mut s, frame, request_id, fault)
+        _ => []
+    }
+}

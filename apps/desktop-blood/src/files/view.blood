@@ -1,0 +1,314 @@
+namespace anvil.files
+
+// Native Blood view for 07.02-07.04: Attach control, staged attachment chips
+// with progress/retry/remove, scene send control, and stored attachment rows
+// with explicit Download actions. Render functions never perform file, network
+// or platform calls.
+
+priv fn page_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x000000u32, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }
+}
+
+priv fn card_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x0f0f0fu32, 1.0) } else { ui.Color.from_rgb(0xfafafau32, 1.0) }
+}
+
+priv fn sunken_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x191919u32, 1.0) } else { ui.Color.from_rgb(0xf0f0f0u32, 1.0) }
+}
+
+priv fn error_surface_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x2a1414u32, 1.0) } else { ui.Color.from_rgb(0xfef2f2u32, 1.0) }
+}
+
+priv fn border_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x262626u32, 1.0) } else { ui.Color.from_rgb(0xe5e5e5u32, 1.0) }
+}
+
+priv fn text_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0xedededu32, 1.0) } else { ui.Color.from_rgb(0x171717u32, 1.0) }
+}
+
+priv fn secondary_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0xb3b3b3u32, 1.0) } else { ui.Color.from_rgb(0x525252u32, 1.0) }
+}
+
+priv fn danger_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0xf87171u32, 1.0) } else { ui.Color.from_rgb(0xb91c1cu32, 1.0) }
+}
+
+priv fn brand_fill_color(dark: bool) -> ui.Color {
+    if dark { ui.Color.from_rgb(0x2c67c5u32, 1.0) } else { ui.Color.from_rgb(0x2c67c5u32, 1.0) }
+}
+
+priv fn render_button_style(mut v: ui.View<anvil.contracts.Intent>, dark: bool, enabled: bool) -> ui.StyleId {
+    let fg = if enabled { text_color(dark) } else { secondary_color(dark) }
+    v.style(ui.Style {
+        bg: .Some(if enabled { sunken_color(dark) } else { sunken_color(dark) })
+        border_w: 1.0
+        border: .Some(border_color(dark))
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(fg)
+        opacity: if enabled { 1.0 } else { 0.55 }
+    })
+}
+
+priv fn render_chip(
+    entry: StagedAttachment,
+    dark: bool,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let chip_key = composer_attachment_key(entry.local_id.clone())
+    let status = status_label(entry.clone())
+    let is_error = entry.status == .Error || entry.delete_error is .Some(_)
+    let chip_style = v.style(ui.Style {
+        bg: .Some(if is_error { error_surface_color(dark) } else { card_color(dark) })
+        border_w: 1.0
+        border: .Some(border_color(dark))
+        radius: 8.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let name_style = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_color(dark))
+    })
+    let status_style = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(if is_error { danger_color(dark) } else { secondary_color(dark) })
+    })
+    let linked = is_linked(entry.clone())
+    v.row(chip_key.clone(), ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0
+        align: .Center
+        style: chip_style
+    }) { mut v =>
+        v.col("${chip_key}-info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("${chip_key}-filename", entry.filename.clone(), name_style)
+            v.text("${chip_key}status", status, status_style)
+        }
+        if entry.status == .Error && !entry.removing {
+            let retry_key = attachment_retry_key(entry.local_id.clone())
+            let st = render_button_style(mut v, dark, true)
+            v.button_styled(retry_key, "Retry", st, anvil.contracts.Intent.Activate {
+                owner: .Files
+                control: CONTROL_RETRY
+                value: entry.local_id.clone()
+            })
+            v.describe(0u8, "Retry upload ${entry.filename}")
+        }
+        let remove_key = attachment_remove_key(entry.local_id.clone())
+        let remove_enabled = !entry.removing && !linked
+        let st = render_button_style(mut v, dark, remove_enabled)
+        v.button_styled(remove_key, "Remove", st, anvil.contracts.Intent.Activate {
+            owner: .Files
+            control: CONTROL_REMOVE
+            value: entry.local_id.clone()
+        })
+        if remove_enabled {
+            v.describe(0u8, "Remove ${entry.filename}")
+        } else {
+            v.describe(ui.DISABLED, "Remove ${entry.filename}")
+        }
+    }
+}
+
+priv fn render_saved_row(
+    s: State,
+    dark: bool,
+    turn_scope: str,
+    record: anvil.contracts.AttachmentRecord,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let row_key = saved_attachment_key(turn_scope.clone(), record.id.clone())
+    let download_key = saved_attachment_download_key(turn_scope.clone(), record.id.clone())
+    let status_key = saved_attachment_status_key(turn_scope.clone(), record.id.clone())
+    let pending = download_pending(s, record.id.clone())
+    let downloaded_len = s.downloaded_sizes.lookup(record.id.clone())
+    let download_error = s.download_errors.lookup(record.id.clone())
+    let row_style = v.style(ui.Style {
+        bg: .Some(card_color(dark))
+        border_w: 1.0
+        border: .Some(border_color(dark))
+        radius: 8.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let name_style = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(text_color(dark))
+    })
+    let meta_style = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(secondary_color(dark))
+    })
+    let size_label = format_bytes(record.size_bytes)
+    let meta = "${size_label} · ${record.mime_type}"
+    v.row(row_key, ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 8.0
+        align: .Center
+        style: row_style
+    }) { mut v =>
+        v.col("${row_key}-info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("${row_key}-filename", record.filename.clone(), name_style)
+            v.text("${row_key}-meta", meta, meta_style)
+        }
+        if pending {
+            v.text(status_key.clone(), "Downloading…", meta_style)
+        } else if downloaded_len is .Some(length) {
+            let ok_style = v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                color: .Some(secondary_color(dark))
+            })
+            v.text(status_key.clone(), "Downloaded · ${format_bytes(length)}", ok_style)
+        } else if download_error is .Some(message) {
+            let err_style = v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+                color: .Some(danger_color(dark))
+            })
+            v.text(status_key.clone(), message.clone(), err_style)
+        }
+        let enabled = !pending && downloaded_len is .None
+        let st = render_button_style(mut v, dark, enabled)
+        let label = if pending {
+            "Downloading…"
+        } else if downloaded_len is .Some(_) {
+            "Downloaded"
+        } else {
+            "Download"
+        }
+        v.button_styled(download_key, label, st, anvil.contracts.Intent.Activate {
+            owner: .Files
+            control: CONTROL_DOWNLOAD
+            value: record.id.clone()
+        })
+        if enabled {
+            v.describe(0u8, "Download ${record.filename}")
+        } else {
+            v.describe(ui.DISABLED, "Download ${record.filename}")
+        }
+    }
+}
+
+/// Render stored attachment metadata for one turn. Called by timeline/chat for
+/// saved turns; renders each record once and never fetches bytes by itself.
+pub fn saved_attachment_list(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    turn_scope: str,
+    records: Vec<anvil.contracts.AttachmentRecord>,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    if records.is_empty() { return }
+    let list_style = v.style(ui.Style {})
+    v.col("timeline-attachments-${turn_scope}", ui.Box {
+        w: .Fill
+        h: .Hug
+        gap: 6.0
+        style: list_style
+    }) { mut v =>
+        for record in records {
+            render_saved_row(s, frame.dark, turn_scope.clone(), record.clone(), mut v)
+        }
+    }
+}
+
+pub fn view(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let key = frame_key(frame)
+    let entries = entries_for_key(s, key.clone())
+    let root_style = v.style(ui.Style {
+        bg: .Some(page_color(frame.dark))
+        pad: ui.Insets.all(12.0)
+        font: ui.Font.body()
+        color: .Some(text_color(frame.dark))
+    })
+    let error_note = send_error_for_key(s, key.clone())
+    let error_style = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(danger_color(frame.dark))
+    })
+    let drop_style = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(secondary_color(frame.dark))
+    })
+    v.col("files-root", ui.Box {
+        w: .Fill
+        h: .Hug
+        max_w: 736.0
+        gap: 8.0
+        style: root_style
+    }) { mut v =>
+        v.row("files-actions", ui.Box {
+            w: .Fill
+            h: .Hug
+            gap: 8.0
+            align: .Center
+        }) { mut v =>
+            let st_attach = render_button_style(mut v, frame.dark, true)
+            v.button_styled(COMPOSER_ATTACH_KEY, "Attach files", st_attach, anvil.contracts.Intent.Activate {
+                owner: .Files
+                control: CONTROL_ATTACH
+                value: ""
+            })
+            if s.scene_send_control {
+                let send_enabled = can_submit(s, frame)
+                let st_send = v.style(ui.Style {
+                    bg: .Some(if send_enabled { brand_fill_color(frame.dark) } else { sunken_color(frame.dark) })
+                    border_w: 1.0
+                    border: .Some(border_color(frame.dark))
+                    radius: 6.0
+                    pad: ui.Insets.xy(12.0, 6.0)
+                    font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+                    color: .Some(if send_enabled { page_color(frame.dark) } else { secondary_color(frame.dark) })
+                    opacity: if send_enabled { 1.0 } else { 0.55 }
+                })
+                v.button_styled(COMPOSER_SEND_KEY, "Send", st_send, anvil.contracts.Intent.Activate {
+                    owner: .Composer
+                    control: "submit"
+                    value: ""
+                })
+                if send_enabled {
+                    v.describe(0u8, "Send message")
+                } else {
+                    v.describe(ui.DISABLED, "Wait for attachments and removal to finish")
+                }
+            }
+        }
+        if error_note is .Some(message) {
+            v.text("files-send-error", "Send failed: ${message.clone()}", error_style)
+        }
+        if s.drop_hover {
+            v.text("files-drop-hint", "Drop files to attach", drop_style)
+        }
+        if !entries.is_empty() {
+            v.col(COMPOSER_ATTACHMENTS_KEY, ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0
+            }) { mut v =>
+                for i in 0..entries.len() {
+                    render_chip(entries[i].clone(), frame.dark, mut v)
+                }
+            }
+        }
+        if !s.scene_saved.is_empty() {
+            v.col("timeline-attachments-scene", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: 6.0
+            }) { mut v =>
+                for row in s.scene_saved {
+                    render_saved_row(s, frame.dark, row.turn_scope.clone(), row.record.clone(), mut v)
+                }
+            }
+        }
+    }
+}

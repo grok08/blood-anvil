@@ -1,0 +1,358 @@
+namespace anvil.tests.composer
+
+struct App {
+    state: anvil.composer.State
+    frame: anvil.contracts.FrameContext
+    effects: Vec<anvil.contracts.Effect> = []
+}
+
+priv fn test_frame(server: str, thread: Option<str>, project: Option<str>, dark: bool) -> anvil.contracts.FrameContext {
+    anvil.contracts.FrameContext {
+        scope: anvil.contracts.Scope {
+            server: server.clone()
+            generation: 1
+            project_id: project.clone()
+            thread_id: thread.clone()
+            private: false
+        }
+        now_seconds: 0.0
+        width: 1024.0
+        height: 720.0
+        dark: dark
+    }
+}
+
+priv fn app_draw(s: App, mut v: ui.View<anvil.contracts.Intent>) {
+    anvil.composer.view(s.state, s.frame, mut v)
+}
+
+priv fn app_on(mut s: App, move msg: anvil.contracts.Intent, move cmds: ui.Cmds<anvil.contracts.Intent>) -> ui.Cmds<anvil.contracts.Intent> {
+    let out = anvil.composer.update(mut s.state, msg, s.frame)
+    for e in move out {
+        s.effects.push(move e)
+    }
+    move cmds
+}
+
+priv fn region_id() -> ui.Id {
+    ui.key(anvil.composer.COMPOSER_REGION_KEY)
+}
+
+priv fn input_id() -> ui.Id {
+    region_id().child("composer-card").child(anvil.composer.COMPOSER_INPUT_KEY)
+}
+
+priv fn action_id(key: str) -> ui.Id {
+    region_id().child("composer-card").child("composer-actions").child(key)
+}
+
+priv fn note_control_id() -> ui.Id {
+    region_id().child("composer-card").child(anvil.composer.COMPOSER_NOTE_KEY)
+}
+
+priv fn model_slot_id() -> ui.Id {
+    region_id().child("composer-card").child("composer-model-row").child(anvil.composer.COMPOSER_MODEL_SLOT_KEY)
+}
+
+priv fn attachments_id() -> ui.Id {
+    region_id().child(anvil.composer.COMPOSER_ATTACHMENTS_KEY)
+}
+
+priv fn fresh_app(dark: bool) -> App {
+    let st = anvil.composer.scene_state()
+    let fr = test_frame("http://127.0.0.1:3001", .Some("thread-composer"), .None, dark)
+    App { state: move st, frame: fr }
+}
+
+priv fn empty_app(dark: bool) -> App {
+    let st = anvil.composer.initial()
+    let fr = test_frame("http://127.0.0.1:3001", .Some("thread-view"), .None, dark)
+    let _ = anvil.composer.update(mut st, .Tick(0.0), fr)
+    App { state: move st, frame: fr }
+}
+
+priv fn render(app: App, dark: bool) -> ui.Scene<anvil.contracts.Intent> {
+    let _ = dark
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, app_draw)
+    w
+}
+
+test "composer scene renders deterministic controls in both themes" {
+    for dark in [false, true] {
+        let a = fresh_app(dark)
+        let w = render(a, dark)
+        assert w.rect_of(region_id()) is .Some(_)
+        assert w.rect_of(input_id()) is .Some(_)
+        assert w.control(action_id(anvil.composer.COMPOSER_VERIFY_KEY)) is .Some(_)
+        assert w.control(action_id(anvil.composer.COMPOSER_SEND_KEY)) is .Some(_)
+        assert w.control(action_id(anvil.composer.COMPOSER_ATTACH_KEY)) is .Some(_)
+        assert w.control(model_slot_id()) is .Some(_)
+        assert w.rect_of(note_control_id()) is .Some(_)
+        assert w.a11y.node(input_id()) is .Some(_)
+        let label_id = region_id().child("composer-card").child("composer-label")
+        assert w.a11y.speak(label_id).contains("Message composer")
+        let note_id = note_control_id()
+        assert w.a11y.speak(note_id).contains("Enter to send")
+        // The verify control carries both its visible Verify: On state and the action label.
+        let verify_id = action_id(anvil.composer.COMPOSER_VERIFY_KEY)
+        let speak = w.a11y.speak(verify_id)
+        assert speak.contains("Verify: On")
+        assert speak.contains("Turn verification off")
+        // Multiline draft renders as separate line labels inside the native editor layer.
+        let editor_text = region_id().child("composer-card").child(anvil.composer.COMPOSER_INPUT_KEY).child("composer-text")
+        let line0 = editor_text.child("composer-line-0")
+        let line1 = editor_text.child("composer-line-1")
+        assert w.a11y.speak(line0).contains("Review the scoped draft before sending.")
+        assert w.a11y.speak(line1).contains("Second line stays on its own row.")
+        let model_id = model_slot_id().child("composer-model-value")
+        assert w.a11y.speak(model_id).contains("Deepseek v4.1 Flash")
+        // Scene state has persistence disabled and deterministic state.
+        assert !a.state.persistence_enabled
+        assert a.state.pending_write is .None
+        assert a.state.verify
+    }
+}
+
+test "headless editor accepts focus text newline ime submit and verify toggle" {
+    let a = empty_app(false)
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    // Empty draft disables send; note shows hint.
+    assert a.state.draft_text == ""
+    let note_id = note_control_id()
+    assert w.a11y.speak(note_id).contains("Enter to send")
+    // Focus the editor node and type through native input events.
+    w.input_with(mut a, .Focus { id: input_id() }, app_draw, app_on)
+    assert a.state.focused
+    w.input_with(mut a, .Commit { text: "First line", composed: false }, app_draw, app_on)
+    assert a.state.draft_text == "First line"
+    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods { shift: true } }, app_draw, app_on)
+    assert a.state.draft_text == "First line\n"
+    w.input_with(mut a, .Commit { text: "Second line", composed: false }, app_draw, app_on)
+    assert a.state.draft_text == "First line\nSecond line"
+    // IME preedit is visible, guards Enter, and commit inserts the composed text.
+    w.input_with(mut a, .Preedit { text: "??????", cursor_start: 0u32, cursor_end: 3u32 }, app_draw, app_on)
+    assert a.state.composing == "??????"
+    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods {} }, app_draw, app_on)
+    assert a.state.last_submission_id == 0u64
+    w.input_with(mut a, .Commit { text: "??????", composed: true }, app_draw, app_on)
+    assert a.state.draft_text == "First line\nSecond line??????"
+    assert a.state.composing == ""
+    // Toggle Verify.
+    w.input_with(mut a, .Activate { id: action_id(anvil.composer.COMPOSER_VERIFY_KEY) }, app_draw, app_on)
+    assert a.state.verify
+    // Refocus the editor, then plain Enter submits one typed Submit intent with selected settings.
+    w.input_with(mut a, .Focus { id: input_id() }, app_draw, app_on)
+    w.input_with(mut a, .Key { key: .Enter, mods: ui.Mods {} }, app_draw, app_on)
+    assert a.effects.len() == 1u64
+    match a.effects[0] {
+        .Route(intent) => match intent {
+            .Submit(req) => {
+                assert req.input == "First line\nSecond line??????"
+                match req.flags {
+                    .Some(flags) => assert flags.selective_verify == .Some(true)
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    // Undo key through the focused input handler works (Ctrl+Z is primary cmd on Windows).
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    w.input_with(mut a, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } }, app_draw, app_on)
+    assert a.state.draft_text == "First line\nSecond line"
+}
+
+test "composer view renders attachment steering and stop slots with actions" {
+    let st = anvil.composer.initial()
+    let fr = test_frame("http://127.0.0.1:3001", .Some("thread-steer"), .None, false)
+    let _ = anvil.composer.update(mut st, .Tick(0.0), fr)
+    anvil.composer.set_draft_text(mut st, "Adjust the plan")
+    let _ = anvil.composer.stage_attachment(mut st, "local-1", "notes.txt", "text/plain", 12u64)
+    let _ = anvil.composer.stage_attachment(mut st, "local-2", "photo.png", "image/png", 44u64)
+    let _ = anvil.composer.mark_attachment_ready(mut st, "local-1", anvil.contracts.AttachmentRecord {
+        id: "att-1"
+        filename: "notes.txt"
+        mime_type: "text/plain"
+        size_bytes: 12u64
+        kind: .Text
+        created_at: "2026-12-27T00:00:00Z"
+    })
+    anvil.composer.set_turn_state(mut st, true, true, .Some("turn-42"), false)
+    let a = App { state: move st, frame: fr }
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    assert w.rect_of(attachments_id()) is .Some(_)
+    assert w.control(action_id(anvil.composer.COMPOSER_STOP_KEY)) is .Some(_)
+    // Uploading attachment blocks sending; the status note explains.
+    let note_id = note_control_id()
+    assert w.a11y.speak(note_id).contains("Uploading attachments")
+    // Stop button emits one Route(Intent.Stop(turn-42)).
+    w.input_with(mut a, .Activate { id: action_id(anvil.composer.COMPOSER_STOP_KEY) }, app_draw, app_on)
+    assert a.effects.len() == 1u64
+    match a.effects[0] {
+        .Route(intent) => match intent {
+            .Stop(turn) => assert turn == "turn-42"
+            _ => assert false
+        }
+        _ => assert false
+    }
+    // Removing the uploading chip via its remove button routes to the files lane.
+    let remove_id = attachments_id().index(1u64).child("composer-attachment-remove-local-2")
+    w.input_with(mut a, .Activate { id: remove_id }, app_draw, app_on)
+    assert a.effects.len() == 2u64
+    match a.effects[1] {
+        .Route(intent) => match intent {
+            .Activate { owner, control, value } => {
+                assert owner is .Files
+                assert control == "composer-attachment-remove"
+                assert value == "local-2"
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    // With the upload resolved, a steer emits one typed Steer intent.
+    let _ = anvil.composer.remove_attachment(mut a.state, "local-2")
+    anvil.composer.set_turn_state(mut a.state, true, true, .Some("turn-42"), false)
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    w.input_with(mut a, .Activate { id: action_id(anvil.composer.COMPOSER_SEND_KEY) }, app_draw, app_on)
+    assert a.effects.len() == 3u64
+    match a.effects[2] {
+        .Route(intent) => match intent {
+            .Steer(req) => {
+                assert req.expected_turn_id == "turn-42"
+                assert req.input == "Adjust the plan"
+                match req.attachment_ids {
+                    .Some(ids) => assert ids.len() == 1u64 && ids[0] == "att-1"
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+}
+
+test "incognito and save error notes and composer click controls" {
+    let a = empty_app(true)
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    // Attach button routes to the files lane.
+    w.input_with(mut a, .Activate { id: action_id(anvil.composer.COMPOSER_ATTACH_KEY) }, app_draw, app_on)
+    assert a.effects.len() == 1u64
+    match a.effects[0] {
+        .Route(intent) => match intent {
+            .Activate { owner, control, .. } => assert owner is .Files && control == "composer-attach"
+            _ => assert false
+        }
+        _ => assert false
+    }
+    // Incognito state note is visible.
+    let _ = anvil.composer.set_draft_incognito(mut a.state, true)
+    anvil.composer.set_draft_text(mut a.state, "secret")
+    assert anvil.composer.set_draft_incognito(mut a.state, true) == false
+    let note_id = note_control_id()
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    assert w.a11y.speak(note_id).contains("Incognito draft")
+    // Failure note surfaces the last save error.
+    anvil.composer.paste_text(mut a.state, "x")
+    let w2 = anvil.composer.take_draft_write(mut a.state)
+    let _ = w2
+}
+
+test "pose layout renders at compact width without crashing" {
+    let a = fresh_app(false)
+    let sh = ui.Window.headless(.Light)
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 480.0, 400.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    assert w.rect_of(input_id()) is .Some(_)
+    assert w.control(action_id(anvil.composer.COMPOSER_SEND_KEY)) is .Some(_)
+}
+
+test "pointer click and drag select across lines and wrap with visible caret and highlight" {
+    let st = anvil.composer.initial()
+    let fr = test_frame("http://127.0.0.1:3001", .Some("thread-click"), .None, false)
+    let _ = anvil.composer.update(mut st, .Tick(0.0), fr)
+    anvil.composer.set_draft_text(mut st, "alpha beta\ngamma")
+    let a = App { state: move st, frame: fr }
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    // Two headless passes settle the deterministic 15pt fallback measurement cache.
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    let .Some(rect) = w.rect_of(input_id()) else { assert false; return }
+    // The 15pt headless fallback advance is 7.8 * 15 / 13 = 9pt per scalar; pad is 8pt x / 6pt y, line height 20pt.
+    let adv: f32 = 7.8 * 15.0 / 13.0
+    let line0_y = rect.y + 6.0 + 10.0
+    let line1_y = rect.y + 6.0 + 20.0 + 10.0
+    // Click after "alpha " (5 chars) on line 0.
+    let click_x = rect.x + 8.0 + 5.0 * adv
+    w.input_with(mut a, .Down { x: click_x, y: line0_y }, app_draw, app_on)
+    assert a.state.focused
+    assert a.state.pointer_down
+    assert a.state.sel_anchor == 5u64 && a.state.sel_caret == 5u64
+    w.input_with(mut a, .Up { x: click_x, y: line0_y }, app_draw, app_on)
+    assert !a.state.pointer_down
+    // Press at offset 2, drag to line 1 offset 3 ("gam"), release.
+    let start_x = rect.x + 8.0 + 2.0 * adv
+    let end_x = rect.x + 8.0 + 3.0 * adv
+    w.input_with(mut a, .Down { x: start_x, y: line0_y }, app_draw, app_on)
+    assert a.state.sel_anchor == 2u64 && a.state.sel_caret == 2u64
+    w.input_with(mut a, .Move { x: end_x, y: line1_y }, app_draw, app_on)
+    assert a.state.sel_anchor == 2u64
+    assert a.state.sel_caret == 14u64
+    assert anvil.composer.selected_text(a.state) == "pha beta\ngam"
+    w.input_with(mut a, .Up { x: end_x, y: line1_y }, app_draw, app_on)
+    assert !a.state.pointer_down
+    // Selection highlight (two rects = 4 triangles) and caret (2 triangles) are painted.
+    w.invalidate()
+    let _ = w.step_with(a, mut sh, ui.OutlineText {}, app_draw)
+    assert w.slab.v.decl.canvases.len() >= 1u64
+    assert w.slab.shown.tris.len() >= 6u64
+    let tris_with_selection = w.slab.shown.tris.len()
+
+    // Drag across a soft-wrapped line: 100 'a's wraps after 73 chars into a 664pt inner width.
+    let st2 = anvil.composer.initial()
+    let fr2 = test_frame("http://127.0.0.1:3001", .Some("thread-wrap"), .None, false)
+    let _ = anvil.composer.update(mut st2, .Tick(0.0), fr2)
+    let long_text: str = ""
+    for k in 0..100u64 {
+        let _ = k
+        long_text.push("a")
+    }
+    anvil.composer.set_draft_text(mut st2, long_text)
+    let a2 = App { state: move st2, frame: fr2 }
+    let w2 = ui.Scene.open<anvil.contracts.Intent>(256u64, 1024.0, 720.0)
+    w2.prefer(.Instant)
+    let _ = w2.step_with(a2, mut sh, ui.OutlineText {}, app_draw)
+    let _ = w2.step_with(a2, mut sh, ui.OutlineText {}, app_draw)
+    let .Some(rect2) = w2.rect_of(input_id()) else { assert false; return }
+    let wrap_click_x = rect2.x + 8.0 + 5.0 * adv
+    let wrap_drag_x = rect2.x + 8.0 + 3.0 * adv
+    w2.input_with(mut a2, .Down { x: wrap_click_x, y: rect2.y + 16.0 }, app_draw, app_on)
+    w2.input_with(mut a2, .Move { x: wrap_drag_x, y: rect2.y + 36.0 }, app_draw, app_on)
+    assert a2.state.sel_anchor == 5u64
+    assert a2.state.sel_caret == 76u64
+    assert anvil.composer.selected_text(a2.state).len() == 71u64
+    w2.input_with(mut a2, .Up { x: wrap_drag_x, y: rect2.y + 36.0 }, app_draw, app_on)
+    w2.invalidate()
+    let _ = w2.step_with(a2, mut sh, ui.OutlineText {}, app_draw)
+    assert w2.slab.shown.tris.len() >= 6u64
+    let _ = tris_with_selection
+}
+

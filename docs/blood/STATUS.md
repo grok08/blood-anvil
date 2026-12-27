@@ -31,7 +31,7 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 02.03 | shell | pending | — |
 | 02.04 | shell | pending | — |
 | 02.05 | shell | pending | — |
-| 03.01 | composer | pending | — |
+| 03.01 | composer | review | 28 isolated passes across lane, integrated replay pending |
 | 03.02 | runtime | pending | — |
 | 03.03 | runtime | pending | — |
 | 03.04 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
@@ -53,9 +53,9 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 06.04 | memory | pending | — |
 | 06.05 | memory | pending | — |
 | 07.01 | transport | pending | — |
-| 07.02 | files | pending | — |
-| 07.03 | files | pending | — |
-| 07.04 | files | pending | — |
+| 07.02 | files | review | 29 isolated passes across lane, integrated replay pending |
+| 07.03 | files | review | 29 isolated passes across lane, integrated replay pending |
+| 07.04 | files | review | 29 isolated passes across lane, integrated replay pending |
 | 08.01 | artifacts | pending | — |
 | 08.02 | artifacts | pending | — |
 | 08.03 | artifacts | pending | — |
@@ -94,13 +94,13 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 3 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A72dee8e5-53c5-47ad-a068-c39eb5091af6 | transport | Repairing | source submitted | check exit 1 | pending | stale retry |
 | 4 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A7d272c2e-4f36-40b2-baba-c2af275a2a0a | runtime | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 5 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A843b329a-743d-4e3b-9982-bed64c4b1087 | shell | Awaiting build | pending review | pending | pending | results outstanding |
-| 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Repairing | source submitted | test exit 2 | pending | pointer selection and draft persistence |
+| 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Under review | source submitted | 28 isolated passes | pending | native host replay |
 | 7 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Afea97c4a-55f2-43df-877c-b297c2ee826e | chat | Under review | source submitted | 32 Blood and 5 Bun passes | pending | native transport replay |
 | 8 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A94a3b34e-42b0-498c-8b54-0b51183b8ae8 | rich | Repairing | partial | check exit 1 | pending | diagnostics requested |
 | 9 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A5dc1a5cc-2886-4638-8c25-6acf90c110cc | answers | Under review | source submitted | 18 isolated passes | pending | rich, host and chat routing |
 | 10 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2c1a7feb-6aea-4fa3-8750-af6f549895f0 | history | Repairing | submitted | exit 1 | pending | diagnostics sent |
 | 11 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A091d9364-6f53-456a-868a-629bf0d9b0b5 | memory | Repairing | partial | check exit 1 | pending | diagnostics requested |
-| 12 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A0663b4b5-1c97-45b6-9a04-78630e2eed41 | files | Repairing | partial | test exit 2 | pending | diagnostics requested |
+| 12 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A0663b4b5-1c97-45b6-9a04-78630e2eed41 | files | Under review | source submitted | 29 isolated passes | pending | native host replay |
 | 13 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Af7c78547-32ec-4645-a923-d95a014b07f6 | artifacts | Awaiting build | pending review | pending | pending | results outstanding |
 | 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Under review | source submitted | 40 isolated passes, check passed | pending | integrated replay |
 | 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Under review | source submitted | 26 isolated passes | pending | host focus and persistence |
@@ -242,3 +242,10 @@ Snapshot 324ccc232a434575a78e66bfa182e658 executed and passed 26 tests.
 Source, tests and contract hashes matched. Standalone check queued. Pending
 integration includes background save acknowledgments, focus routing, settings
 panels, restart verification and live accessibility.
+
+### Input and file source checkpoint
+
+Composer 184368185c6049c68c38f9df89ba6f70 passed 28/28 and files
+a1197580a75b4d78b48808f939fb5238 passed 29/29. Hashes matched. Draft
+persistence, picker, drop, save and send require native integration.
+Quality and preferences standalone checks passed in 53d867c2 and 76daecdf.
