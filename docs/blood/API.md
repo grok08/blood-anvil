@@ -410,3 +410,12 @@ the headless presentation test pattern, no network or disk effects, and a
 synthetic ModelCatalog with empty models and skills for unavailable state.
 Quality consumes host scene flags and trees. Release consumes the executable
 from verify.ps1 and returns owned lifecycle events through its own adapter.
+
+## Revision 2.1 optional lane verification
+
+When another lane has incomplete source, run ./scripts/blood/lane.ps1 schema
+or ./scripts/blood/lane.ps1 transport -Dependencies schema from the fork root.
+The script copies selected inputs and reference fixtures under a fresh ignored
+target/blood-check/runs/lane-* directory and uses the same build mutex.
+Supply all transitive dependencies. Results are provisional. The full
+verify.ps1 gate remains mandatory. No production declarations changed.

@@ -113,3 +113,9 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 [Takeover results](../../apps/desktop-blood/reports/lead/takeover.md) include
 the Bun and isolated probe replays and both UI smoke attempts. Two new kernel
 routing tests passed. Worker results remain unreviewed. No production row passed.
+
+## Revision 2.1
+
+Optional isolated verification added. ./scripts/blood/lane.ps1 lead executed
+eight tests with eight passes and zero cached. The source tree remains shared.
+Schema and transport test probes observed. Other receipts remain unconfirmed.
