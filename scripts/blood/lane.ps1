@@ -75,29 +75,11 @@ Write-Output "Isolated $Verb snapshot $app"
 $vs = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\Common7\Tools\Launch-VsDevShell.ps1'
 & $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
 $env:Path = "$PWD\target\blood-check\bin;$PWD\target\blood-check\llvm\bin;$env:Path"
-$mutex = New-Object System.Threading.Mutex($false, 'BloodAnvilBuildSlot')
-$held = $false
+. "$PSScriptRoot/slots.ps1"
+$rootPath = $PWD.Path
+Push-Location $app
 try {
-    try { $held = $mutex.WaitOne([TimeSpan]::FromMinutes(30)) }
-    catch [System.Threading.AbandonedMutexException] { $held = $true }
-    if (!$held) { throw 'Build slot timeout' }
-    Push-Location $app
-    try {
-        "started $(Get-Date -Format o)" | Add-Content $record
-        $log = Join-Path $base 'compiler.log'
-        $previous = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = 'Continue'
-            & blood $Verb @Filters 2>&1 | ForEach-Object { $_.ToString() } |
-                Tee-Object -FilePath $log
-            $result = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $previous
-        }
-        "exit=$result $(Get-Date -Format o)" | Add-Content $record
-    } finally { Pop-Location }
-} finally {
-    if ($held) { $mutex.ReleaseMutex() }
-    $mutex.Dispose()
-}
+    Invoke-BloodLaneCompiler $base $Verb $Filters $rootPath
+    $result = $LASTEXITCODE
+} finally { Pop-Location }
 exit $result

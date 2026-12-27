@@ -430,3 +430,23 @@ Dependencies follow transitive anvil namespace references in source and
 tests. Explicit -Dependencies remains available for indirect references.
 The same build mutex protects native compilation. New snapshots log queue,
 start and exit under target/blood-check/runs/lane-*/verification.txt.
+
+## Revision 2.4 bounded isolated checks
+
+The worker commands are unchanged. Only unfiltered isolated check commands
+may share a slot. Tests include native linking and remain exclusive. Integrated
+checks, package operations and all other builds retain BloodAnvilBuildSlot.
+The primary check holds that mutex until its partner finishes. A single
+auto-reset invitation and a second mutex admit at most one partner. Arrivals
+without an invitation wait. Existing legacy invocations keep their mutex.
+
+Run ./scripts/blood/trial.ps1 from the fork root to qualify this machine.
+It builds independent schema and services check snapshots with private
+scratch and --db directories, frozen dependencies and separate output logs.
+Only successful overlap within memory limits writes the ignored local
+target/blood-check/parallel-v1.ok marker. With no marker or insufficient
+memory the runner uses the legacy slot. Admission requires at least 2816 MiB
+available physical and 3584 MiB available commit. Measurement failure defaults
+to serial execution. The trial requires 1024 MiB physical and 2048 MiB
+commit remaining during sampling. Admission is bounded to two and does not
+cancel an existing compiler if available memory subsequently falls.

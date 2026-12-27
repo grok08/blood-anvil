@@ -34,3 +34,7 @@ snapshots your source and tests, referenced modules and fixtures under target.
 Report the Isolation line and results. Missing dynamic dependencies can be
 included with ./scripts/blood/lane.ps1 L -Dependencies schema,transport.
 Preserve in-flight invocations. Use isolation on every subsequent invocation.
+
+Revision 2.4 keeps the same isolated commands. The wrapper handles bounded
+parallel checks when qualified locally. Tests and links stay exclusive.
+Do not bypass the wrapper or submit duplicate checks.
