@@ -1,0 +1,51 @@
+namespace anvil.main
+
+// Only user-facing panels participate in navigation. Background workers
+// and host services cannot take over the screen through a routed action.
+pub fn can_open(panel: anvil.contracts.Feature) -> bool {
+    match panel {
+        .Shell | .Chat | .Answers | .History | .Memory | .Files |
+        .Artifacts | .Services | .Preferences | .Compare => true
+        .Host | .Schema | .Transport | .Runtime | .Composer | .Rich |
+        .Quality | .Release => false
+    }
+}
+
+pub struct Navigation {
+    pub panel: anvil.contracts.Feature = .Shell
+    pub return_panel: anvil.contracts.Feature = .Shell
+    pub thread_id: Option<str> = .None
+}
+
+pub fn navigate(mut nav: Navigation, intent: anvil.contracts.Intent) -> bool {
+    match intent {
+        .Navigate(panel) => {
+            if !can_open(panel) || nav.panel == panel { return false }
+            nav.return_panel = nav.panel
+            nav.panel = panel
+            true
+        }
+        .SelectThread(id) => {
+            if id.trim().is_empty() { return false }
+            nav.thread_id = .Some(id.clone())
+            nav.panel = .Chat
+            nav.return_panel = .Shell
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn recipient(intent: anvil.contracts.Intent) -> anvil.contracts.Feature {
+    match intent {
+        .Activate { owner, .. } => owner
+        .Navigate(_) | .SelectThread(_) => .Shell
+        .Submit(_) | .Steer(_) | .Stop(_) => .Chat
+        .Tick(_) => .Runtime
+    }
+}
+
+// Thread selection does not invalidate a background turn on this server.
+pub fn current_session(active: anvil.contracts.Scope, key: anvil.contracts.RequestKey) -> bool {
+    active.server == key.scope.server && active.generation == key.scope.generation
+}

@@ -8,9 +8,9 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 
 - Run ID: `blood-wave-a-2026-12-27`
 - Starting SHA: `30a4d0df04405f0698093c582cf9c6ab5691c2bc`
-- Contract revision: `1` ([API.md](API.md), lead baseline commit)
+- Contract revision 2 at 499ee8e8bbcdc506fafabe8720fa11f8fd4dd82e
 - Lead baseline evidence: [reports/lead/baseline.md](../../apps/desktop-blood/reports/lead/baseline.md)
-- Worker assignments: none yet. Wave A lanes (`host`, `schema`, `transport`, `runtime`) are ready to dispatch against contract revision 1; nothing has been delegated or integrated.
+- Worker assignments recorded below at revision 2.
 - Final integration SHA: not yet.
 - Gate status: package check ok; 5 lead tests pass (including fixed failing-test proof); executable builds; `bun run typecheck` and the original fixture validator pass. All 58 rows below remain pending.
 
@@ -81,3 +81,35 @@ Revision 2 extends the existing package with typed dispatch, frame and feature
 contracts. Clean takeover, no other writes observed. verify.ps1 passed check,
 six tests (three executed, three cached) and native linking. Label-only window.
 No integrated rows. Contract request queue empty. All waves authorized together.
+
+## Parallel dispatch at 499ee8e
+
+OpenCode Go DeepSeek V4.1 Flash high, shared checkout. Starting is the
+dispatch receipt only. No acceptance credit until reviewed and integrated.
+
+| Worker | Thread ID | Lane | Status | Implementation | Tests | Integration | Blockers |
+|---|---|---|---|---|---|---|---|
+| 1 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Adf23e764-23f4-46f0-83b6-c3049e26f52b | host | Starting | pending | pending | pending | unknown |
+| 2 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A67cfce80-5ec0-4da8-b1e5-12fd7a23f00d | schema | Starting | pending | pending | pending | unknown |
+| 3 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A72dee8e5-53c5-47ad-a068-c39eb5091af6 | transport | Starting | pending | pending | pending | unknown |
+| 4 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A7d272c2e-4f36-40b2-baba-c2af275a2a0a | runtime | Starting | pending | pending | pending | unknown |
+| 5 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A843b329a-743d-4e3b-9982-bed64c4b1087 | shell | Starting | pending | pending | pending | unknown |
+| 6 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A69e1de45-fa2d-4033-8b73-6dc2e75c0e31 | composer | Starting | pending | pending | pending | unknown |
+| 7 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Afea97c4a-55f2-43df-877c-b297c2ee826e | chat | Starting | pending | pending | pending | unknown |
+| 8 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A94a3b34e-42b0-498c-8b54-0b51183b8ae8 | rich | Starting | pending | pending | pending | unknown |
+| 9 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A5dc1a5cc-2886-4638-8c25-6acf90c110cc | answers | Starting | pending | pending | pending | unknown |
+| 10 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2c1a7feb-6aea-4fa3-8750-af6f549895f0 | history | Starting | pending | pending | pending | unknown |
+| 11 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A091d9364-6f53-456a-868a-629bf0d9b0b5 | memory | Starting | pending | pending | pending | unknown |
+| 12 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A0663b4b5-1c97-45b6-9a04-78630e2eed41 | files | Starting | pending | pending | pending | unknown |
+| 13 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Af7c78547-32ec-4645-a923-d95a014b07f6 | artifacts | Starting | pending | pending | pending | unknown |
+| 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Starting | pending | pending | pending | unknown |
+| 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Starting | pending | pending | pending | unknown |
+| 16 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A904ea0f4-333e-4cec-8232-1d7385463968 | compare | Starting | pending | pending | pending | unknown |
+| 17 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2d0c281d-1fc1-48d0-abdc-137770365048 | quality | Starting | pending | pending | pending | unknown |
+| 18 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A85747a57-6b47-4e1e-a5df-e6a17d8a4e5c | release | Starting | pending | pending | pending | unknown |
+
+## Integration checkpoint 2 in progress
+
+[Takeover results](../../apps/desktop-blood/reports/lead/takeover.md) include
+the Bun and isolated probe replays and both UI smoke attempts. Two new kernel
+routing tests passed. Worker results remain unreviewed. No production row passed.

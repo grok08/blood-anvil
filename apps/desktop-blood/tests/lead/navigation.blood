@@ -1,0 +1,26 @@
+namespace anvil.tests.lead
+
+test "route panels and chat commands without exposing worker services" {
+    let nav = anvil.main.Navigation {}
+    assert !anvil.main.navigate(mut nav, .Navigate(.Transport))
+    assert !anvil.main.navigate(mut nav, .SelectThread(" "))
+    assert anvil.main.navigate(mut nav, .SelectThread("t"))
+    assert nav.panel == .Chat
+    assert anvil.main.navigate(mut nav, .Navigate(.Preferences))
+    assert nav.return_panel == .Chat
+    assert nav.thread_id == .Some("t")
+    assert anvil.main.recipient(.Stop("turn")) == .Chat
+    assert anvil.main.recipient(.Activate { owner: .Files, control: "pick", value: "" }) == .Files
+}
+
+test "session guard retains background turns but rejects retired endpoints" {
+    let scope = anvil.contracts.Scope { server: "fixture", generation: 1, thread_id: .Some("a") }
+    let key = anvil.contracts.RequestKey { scope: scope.clone(), request_id: 1, operation: "start", entity: "a" }
+    scope.thread_id = .Some("b")
+    assert anvil.main.current_session(scope, key)
+    scope.generation = 2
+    assert !anvil.main.current_session(scope, key)
+    scope.generation = 1
+    scope.server = "other"
+    assert !anvil.main.current_session(scope, key)
+}
