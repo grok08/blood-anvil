@@ -1,0 +1,6 @@
+delta Hello
+delta  
+delta world
+replace Hi there
+delta !
+complete

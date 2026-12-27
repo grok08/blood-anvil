@@ -1,0 +1,6 @@
+namespace anvil.tests.lead
+
+test "discovery proof fails before its fix and passes after" {
+    let value: u64 = 1 + 1
+    assert value == 2
+}

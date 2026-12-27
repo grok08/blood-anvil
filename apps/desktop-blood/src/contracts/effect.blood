@@ -1,0 +1,59 @@
+namespace anvil.contracts
+
+// Shared boundary vocabulary for the application runtime and transport.
+// Owner: lead. The runtime implements the mailbox, scheduler and reducer;
+// transport returns typed results and Fault values; the lead composes them.
+
+pub const SERVER_ENV_VAR: str = "ANVIL_SERVER_URL"
+pub const MAX_ATTACHMENTS_PER_TURN: u64 = 10
+pub const MAX_ATTACHMENT_BYTES: u64 = 20_971_520
+
+pub fn default_server_url() -> str { "http://127.0.0.1:3001" }
+
+pub struct Scope {
+    pub server: str
+    pub generation: u64
+    pub project_id: Option<str> = .None
+    pub thread_id: Option<str> = .None
+    pub private: bool = false
+}
+
+pub struct RequestKey {
+    pub scope: Scope
+    pub request_id: u64
+    pub operation: str
+    pub entity: str
+}
+
+@derive(Copy, Eq)
+pub enum FaultKind {
+    InvalidRequest
+    Http
+    Transport
+    Protocol
+    Schema
+    Truncated
+    Cancelled
+    Superseded
+    Filesystem
+    Unavailable
+    Runtime
+}
+
+pub struct Fault {
+    pub kind: FaultKind
+    pub message: str
+    pub http_status: Option<u16> = .None
+    pub schema_path: Option<str> = .None
+}
+
+pub fn Fault.is_definite_rejection(f: Fault) -> bool {
+    match f.kind {
+        .InvalidRequest | .Runtime => true
+        .Http => match f.http_status {
+            .Some(status) => status >= 400 && status < 500 && status != 408
+            .None => false
+        }
+        _ => false
+    }
+}

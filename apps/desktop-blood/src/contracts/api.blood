@@ -1,0 +1,386 @@
+namespace anvil.contracts
+
+// Shared API records, requests, response envelopes and chart data.
+// Owner: lead. Codecs live in anvil.schema.
+
+// ---------------------------------------------------------------------------
+// Memory and projects
+// ---------------------------------------------------------------------------
+
+pub struct StylePreferences {
+    pub conciseness: Conciseness
+    pub code_first: bool
+    pub tone: str
+    pub units: UnitSystem
+}
+
+pub struct PartialStylePreferences {
+    pub conciseness: Option<Conciseness> = .None
+    pub code_first: Option<bool> = .None
+    pub tone: Option<str> = .None
+    pub units: Option<UnitSystem> = .None
+}
+
+pub struct UserProfile {
+    pub user_id: str
+    pub custom_instructions: str
+    pub expertise_map: Map<str, ExpertiseLevel>
+    pub style_preferences: StylePreferences
+    pub updated_at: str
+}
+
+pub struct Project {
+    pub id: str
+    pub user_id: str
+    pub name: str
+    pub description: str
+    pub custom_instructions: str
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub struct TemporalFact {
+    pub id: str
+    pub user_id: str
+    pub project_id: Option<str> = .None
+    pub bucket: FactBucket
+    pub entity: str
+    pub statement: str
+    pub confidence: f64
+    pub valid_from: str
+    pub valid_to: Option<str> = .None
+    pub superseded_by_id: Option<str> = .None
+    pub source_turn_id: Option<str> = .None
+    pub pinned: bool
+}
+
+pub struct EpisodicSummaryMeta {
+    pub id: str
+    pub user_id: str
+    pub project_id: Option<str> = .None
+    pub thread_id: str
+    pub topic_tags: Vec<str>
+    pub summary: str
+    pub created_at: str
+}
+
+pub enum MemoryProposal {
+    UpsertFact {
+        bucket: FactBucket,
+        entity: str,
+        statement: str,
+        confidence: f64,
+        pinned: Option<bool> = .None,
+    }
+    UpdateProfile {
+        custom_instructions: Option<str> = .None,
+        expertise_map: Option<Map<str, ExpertiseLevel>> = .None,
+        style_preferences: Option<PartialStylePreferences> = .None,
+    }
+    CreateEpisode {
+        topic_tags: Vec<str>,
+        summary: str,
+    }
+}
+
+pub struct MemoryFeedback {
+    pub id: str
+    pub user_id: str
+    pub memory_id: str
+    pub turn_id: Option<str>
+    pub verdict: MemoryFeedbackVerdict
+    pub note: Option<str>
+    pub created_at: str
+}
+
+pub struct MemoryInspectorSnapshot {
+    pub project_id: Option<str> = .None
+    pub profile: UserProfile
+    pub facts: Vec<TemporalFact>
+    pub episodes: Vec<EpisodicSummaryMeta>
+    pub feedback: Vec<MemoryFeedback>
+}
+
+// ---------------------------------------------------------------------------
+// Threads, turns, attachments
+// ---------------------------------------------------------------------------
+
+pub struct AttachmentRecord {
+    pub id: str
+    pub thread_id: Option<str> = .None
+    pub turn_id: Option<str> = .None
+    pub filename: str
+    pub mime_type: str
+    pub size_bytes: u64
+    pub kind: AttachmentKind
+    pub created_at: str
+}
+
+pub struct ThreadSummary {
+    pub id: str
+    pub user_id: str
+    pub project_id: Option<str> = .None
+    pub title: str
+    pub memory_mode: ThreadMemoryMode
+    pub active_leaf_turn_id: Option<str>
+    pub created_at: str
+    pub updated_at: str
+}
+
+pub struct TurnItemContent {
+    pub text: str
+    pub summary_index: Option<u64> = .None
+    pub artifact_id: Option<str> = .None
+    pub mime_type: Option<str> = .None
+    pub title: Option<str> = .None
+}
+
+pub struct TurnItemRecord {
+    pub id: str
+    pub turn_id: str
+    pub seq: u64
+    pub role: ItemDisplayRole
+    pub kind: TurnItemKind
+    pub content: TurnItemContent
+    pub created_at: str
+}
+
+pub struct TurnRecord {
+    pub id: str
+    pub thread_id: str
+    pub parent_turn_id: Option<str>
+    pub client_message_id: str
+    pub user_text: str
+    pub status: TurnStatus
+    pub route: Option<RouteDecision>
+    pub model_id: str
+    pub usage: Option<TokenUsage>
+    pub error: Option<TurnError>
+    pub created_at: str
+    pub completed_at: Option<str>
+    pub items: Vec<TurnItemRecord>
+    pub sources: Vec<SourceRecord>
+    pub memory_citations: Vec<MemoryCitation> = []
+    pub attachments: Vec<AttachmentRecord> = []
+}
+
+pub struct ThreadSnapshot {
+    pub thread: ThreadSummary
+    pub turns: Vec<TurnRecord>
+    pub active_path_turn_ids: Vec<str>
+}
+
+// ---------------------------------------------------------------------------
+// Providers, auth, MCP
+// ---------------------------------------------------------------------------
+
+pub struct ProviderAuthStatus {
+    pub provider: str
+    pub connected: bool
+    pub account_label: Option<str> = .None
+    pub expires_at: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub struct CopilotDeviceFlowStart {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub expires_in: u64
+    pub interval: u64
+}
+
+pub struct CopilotDeviceFlowPoll {
+    pub status: CopilotDeviceFlowStatus
+    pub account_label: Option<str> = .None
+}
+
+pub struct DevicePollRequest {
+    pub device_code: str
+}
+
+pub struct McpServerStatus {
+    pub name: str
+    pub transport: McpTransport
+    pub enabled: bool
+    pub connected: bool
+    pub trust: McpTrust
+    pub tool_count: u64
+    pub tools: Vec<str>
+    pub error: Option<str> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Request bodies
+// ---------------------------------------------------------------------------
+
+/// Omitted follows the thread's current leaf; Root creates a root turn.
+pub enum ParentTurnId { Omitted, Root, Turn(str) }
+
+/// Distinguishes an omitted nullable field from JSON null and a concrete ID.
+pub enum NullableId { Omitted, Null, Id(str) }
+
+/// Distinguishes an omitted nullable text from JSON null and concrete text.
+pub enum NullableText { Omitted, Null, Text(str) }
+
+pub struct StartTurnRequest {
+    pub input: str
+    pub parent_turn_id: ParentTurnId = .Omitted
+    pub client_message_id: Option<str> = .None
+    pub model_id: Option<ModelSelection> = .None
+    pub read_only_memory: Option<bool> = .None
+    pub flags: Option<PartialExperimentFlags> = .None
+    pub attachment_ids: Option<Vec<str>> = .None
+}
+
+pub struct SteerTurnRequest {
+    pub expected_turn_id: str
+    pub input: str
+    pub client_message_id: Option<str> = .None
+    pub model_id: Option<ModelSelection> = .None
+    pub flags: Option<PartialExperimentFlags> = .None
+    pub attachment_ids: Option<Vec<str>> = .None
+}
+
+pub struct InterruptTurnRequest {
+    pub turn_id: Option<str> = .None
+}
+
+pub struct CreateThreadRequest {
+    pub title: Option<str> = .None
+    pub memory_mode: Option<ThreadMemoryMode> = .None
+    pub project_id: NullableId = .Omitted
+}
+
+pub struct UpdateThreadRequest {
+    pub title: Option<str> = .None
+    pub memory_mode: Option<ThreadMemoryMode> = .None
+    pub project_id: NullableId = .Omitted
+}
+
+pub struct UpdateThreadMemoryModeRequest {
+    pub memory_mode: ThreadMemoryMode
+}
+
+pub struct CreateProjectRequest {
+    pub name: str
+    pub description: Option<str> = .None
+    pub custom_instructions: Option<str> = .None
+}
+
+pub struct UpdateProjectRequest {
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub custom_instructions: Option<str> = .None
+}
+
+pub struct ForkThreadRequest {
+    pub from_turn_id: Option<str>
+    pub title: Option<str> = .None
+}
+
+pub struct RevertThreadRequest {
+    pub to_turn_id: Option<str>
+}
+
+pub struct UpdateUserProfileRequest {
+    pub custom_instructions: Option<str> = .None
+    pub expertise_map: Option<Map<str, ExpertiseLevel>> = .None
+    pub style_preferences: Option<PartialStylePreferences> = .None
+}
+
+pub struct CreateTemporalFactRequest {
+    pub bucket: FactBucket = .SavedMemory
+    pub project_id: NullableId = .Omitted
+    pub entity: str
+    pub statement: str
+    pub confidence: f64 = 0.95
+    pub pinned: bool = false
+}
+
+pub struct UpdateTemporalFactRequest {
+    pub bucket: Option<FactBucket> = .None
+    pub entity: Option<str> = .None
+    pub statement: Option<str> = .None
+    pub confidence: Option<f64> = .None
+    pub pinned: Option<bool> = .None
+    pub archived: Option<bool> = .None
+}
+
+pub struct CreateMemoryFeedbackRequest {
+    pub memory_id: str
+    pub turn_id: NullableId = .Omitted
+    pub verdict: MemoryFeedbackVerdict
+    pub note: NullableText = .Omitted
+}
+
+pub struct ResolveToolApprovalRequest {
+    pub decision: ToolApprovalDecision
+}
+
+pub struct UpdateMcpServerRequest {
+    pub enabled: Option<bool> = .None
+    pub trust: Option<McpTrust> = .None
+}
+
+// ---------------------------------------------------------------------------
+// Response envelopes
+// ---------------------------------------------------------------------------
+
+pub struct ErrorBody {
+    pub error: str
+    pub message: str
+}
+
+pub struct ProjectsResponse { pub projects: Vec<Project> }
+pub struct ProjectResponse { pub project: Project }
+pub struct ThreadsResponse { pub threads: Vec<ThreadSummary> }
+pub struct ThreadResponse { pub thread: ThreadSummary }
+pub struct DeletedResponse { pub deleted: bool }
+pub struct InterruptResponse { pub interrupted: bool }
+pub struct ApprovalResolvedResponse { pub resolved: bool }
+pub struct ProfileResponse { pub profile: UserProfile }
+pub struct FactResponse { pub fact: TemporalFact }
+pub struct FeedbackResponse { pub feedback: MemoryFeedback }
+pub struct AttachmentResponse { pub attachment: AttachmentRecord }
+pub struct ServersResponse { pub servers: Vec<McpServerStatus> }
+pub struct ProvidersResponse { pub providers: Vec<ProviderAuthStatus> }
+pub struct DevicePollResponse { pub status: CopilotDeviceFlowStatus, pub account_label: Option<str> = .None }
+
+// ---------------------------------------------------------------------------
+// Chart artifacts
+// ---------------------------------------------------------------------------
+
+pub struct ChartColumn {
+    pub key: str
+    pub label: Option<str> = .None
+    pub column_type: Option<ChartColumnType> = .None
+}
+
+pub struct ChartSeries {
+    pub key: str
+    pub label: Option<str> = .None
+    pub color: Option<str> = .None
+}
+
+pub enum ChartRowValue { Text(str), Number(f64), Bool(bool), Null }
+
+pub enum ChartColumnSpec { Name(str), Column(ChartColumn) }
+
+pub enum ChartSeriesSpec { Name(str), Series(ChartSeries) }
+
+pub struct ChartArtifactSpec {
+    pub chart_type: ChartType = .Bar
+    pub title: Option<str> = .None
+    pub subtitle: Option<str> = .None
+    pub x_label: Option<str> = .None
+    pub y_label: Option<str> = .None
+    pub x_key: Option<str> = .None
+    pub columns: Option<Vec<ChartColumnSpec>> = .None
+    pub series: Option<Vec<ChartSeriesSpec>> = .None
+    pub data: Option<Vec<Map<str, ChartRowValue>>> = .None
+    pub rows: Option<Vec<Map<str, ChartRowValue>>> = .None
+    pub sortable: Option<bool> = .None
+    pub show_table: Option<bool> = .None
+    pub export_csv: Option<bool> = .None
+}

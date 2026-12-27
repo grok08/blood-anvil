@@ -1,0 +1,355 @@
+namespace anvil.contracts
+
+// Shared wire data model frozen at contract revision 1.
+// Owners: lead owns this file. Schema implements codecs against these types;
+// transport, runtime and presentation code consume them read-only.
+// Field names follow the snake_case Blood style; codecs map them to the exact
+// camelCase wire spellings from packages/protocol/src.
+
+// ---------------------------------------------------------------------------
+// Small enums (all Copy: no payload, comparable with ==)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum ItemDisplayRole { Bubble, Work, Keep }
+
+@derive(Copy, Eq)
+pub enum TurnStage { Routing, CuratingMemory, Searching, ReadingSources, RunningCode, Drafting, Verifying }
+
+@derive(Copy, Eq)
+pub enum TurnItemKind { UserMessage, AgentMessage, ReasoningSummary, WebSearch, ToolCall, CodeExecution, Artifact, Plan, Error }
+
+@derive(Copy, Eq)
+pub enum SourceKind { Web, Doc, Tool, File }
+
+@derive(Copy, Eq)
+pub enum AttemptSubsystem { Search, Fetch, Sandbox, Skill, Model, Memory, Mcp }
+
+@derive(Copy, Eq)
+pub enum ToolApprovalDecision { Approve, Deny, AlwaysAllowSession }
+
+@derive(Copy, Eq)
+pub enum AttemptOutcome { Succeeded, Skipped, Failed }
+
+@derive(Copy, Eq)
+pub enum TurnCompletionStatus { Completed, Interrupted, Failed }
+
+@derive(Copy, Eq)
+pub enum TurnStatus { Running, Completed, Interrupted, Failed }
+
+@derive(Copy, Eq)
+pub enum ThreadMemoryMode { Full, ReadOnly, Incognito }
+
+@derive(Copy, Eq)
+pub enum MemoryBucket { SavedMemory, GeneralMemory, PastConversation, CustomInstructions }
+
+@derive(Copy, Eq)
+pub enum FactBucket { SavedMemory, GeneralMemory }
+
+@derive(Copy, Eq)
+pub enum ExpertiseLevel { Beginner, Intermediate, Expert }
+
+@derive(Copy, Eq)
+pub enum Conciseness { Terse, Balanced, Detailed }
+
+@derive(Copy, Eq)
+pub enum UnitSystem { Metric, Imperial, Auto }
+
+@derive(Copy, Eq)
+pub enum MemoryFeedbackVerdict { Helpful, Unhelpful, Wrong, Creepy }
+
+@derive(Copy, Eq)
+pub enum TaskType { QuickFact, CurrentEvents, DeepResearch, Coding, Debugging, Comparison, Writing, MathData, Decision, General }
+
+@derive(Copy, Eq)
+pub enum EffortTier { Instant, Grounded, Deep }
+
+@derive(Copy, Eq)
+pub enum AnswerShape { ConciseDirect, StructuredGuide, ComparisonTable, CodeFirst, Artifact, Prose }
+
+@derive(Copy, Eq)
+pub enum MemoryDepth { NoMemory, ProfileOnly, FullCurated }
+
+@derive(Copy, Eq)
+pub enum VerbosityBias { Terse, Balanced, Verbose }
+
+@derive(Copy, Eq)
+pub enum ModelTier { Fast, Balanced, Frontier }
+
+@derive(Copy, Eq)
+pub enum MeterStatus { Ok, RateLimited }
+
+@derive(Copy, Eq)
+pub enum AttachmentKind { Image, Text, Csv, Pdf, Binary }
+
+@derive(Copy, Eq)
+pub enum McpTransport { Stdio, Http }
+
+@derive(Copy, Eq)
+pub enum McpTrust { Ask, Auto }
+
+@derive(Copy, Eq)
+pub enum CopilotDeviceFlowStatus { Pending, SlowDown, Authorized, Expired, Denied }
+
+@derive(Copy, Eq)
+pub enum ChartType { Bar, Line, Area, Pie, Table }
+
+@derive(Copy, Eq)
+pub enum ChartColumnType { Text, Number, Currency, Percent, Date }
+
+@derive(Copy, Eq)
+pub enum RequestPriority { Critical, Interactive, Background }
+
+// ---------------------------------------------------------------------------
+// Route, flags, models
+// ---------------------------------------------------------------------------
+
+pub struct RouteDecision {
+    pub task_type: TaskType
+    pub effort: EffortTier
+    pub answer_shape: AnswerShape
+    pub needs_web_search: bool
+    pub search_queries: Vec<str>
+    pub needs_code_sandbox: bool
+    pub memory_depth: MemoryDepth
+    pub candidate_skill_names: Vec<str>
+    pub should_clarify: bool
+}
+
+pub struct ExperimentFlags {
+    pub intent_router: bool
+    pub full_page_search: bool
+    pub memory_curation: bool
+    pub progressive_skills: bool
+    pub code_sandbox: bool
+    pub selective_verify: bool
+    pub auto_model_escalation: bool
+    pub agentic_tools: bool
+    pub citation_validation: bool
+}
+
+pub struct PartialExperimentFlags {
+    pub intent_router: Option<bool> = .None
+    pub full_page_search: Option<bool> = .None
+    pub memory_curation: Option<bool> = .None
+    pub progressive_skills: Option<bool> = .None
+    pub code_sandbox: Option<bool> = .None
+    pub selective_verify: Option<bool> = .None
+    pub auto_model_escalation: Option<bool> = .None
+    pub agentic_tools: Option<bool> = .None
+    pub citation_validation: Option<bool> = .None
+}
+
+pub enum ModelSelection { Auto, Provider(str) }
+
+pub struct ModelCapabilities {
+    pub native_reasoning: bool
+    pub strict_json_schema: bool
+    pub parallel_tool_calls: bool
+    pub vision: bool
+}
+
+pub struct ModelCalibration {
+    pub verbosity_bias: VerbosityBias
+    pub needs_explicit_outline_on_deep: bool
+    pub needs_critic_on_deep: bool
+    pub recommended_temperature: f64
+    pub max_tool_schema_depth: u64
+    pub helper_max_output_tokens: Option<u64> = .None
+}
+
+pub struct ModelProfile {
+    pub id: str
+    pub provider: str
+    pub tier: Option<ModelTier> = .None
+    pub context_window: u64
+    pub effective_context_budget: u64
+    pub capabilities: ModelCapabilities
+    pub calibration: ModelCalibration
+}
+
+pub struct SkillSummary {
+    pub name: str
+    pub description: str
+}
+
+pub struct ProviderUsageMeter {
+    pub status: MeterStatus
+    pub percent: f64
+    pub resets_at: str
+}
+
+pub struct ProviderQuotaSummary {
+    pub provider: str
+    pub rolling: ProviderUsageMeter
+    pub weekly: ProviderUsageMeter
+    pub monthly: ProviderUsageMeter
+}
+
+pub struct ModelCatalog {
+    pub default_model_id: str
+    pub models: Vec<ModelProfile>
+    pub skills: Vec<SkillSummary>
+    pub quota: Option<ProviderQuotaSummary> = .None
+}
+
+pub struct Health {
+    pub ok: bool
+    pub version: str
+}
+
+// ---------------------------------------------------------------------------
+// Events and turns
+// ---------------------------------------------------------------------------
+
+pub struct SourceRecord {
+    pub id: u32
+    pub url: str
+    pub title: str
+    pub domain: str
+    pub published_at: Option<str> = .None
+    pub snippet: str
+    pub extracted_chars: u32
+    pub kind: SourceKind
+}
+
+pub struct AttemptRecord {
+    pub subsystem: AttemptSubsystem
+    pub target: str
+    pub outcome: AttemptOutcome
+    pub reason: Option<str> = .None
+    pub duration_ms: f64
+}
+
+pub struct TokenUsage {
+    pub input_tokens: u64
+    pub output_tokens: u64
+    pub reasoning_tokens: Option<u64> = .None
+    pub cached_input_tokens: Option<u64> = .None
+    pub total_tokens: u64
+    pub cost_usd: Option<f64> = .None
+}
+
+pub struct TurnError {
+    pub code: str
+    pub message: str
+    pub retryable: bool
+}
+
+pub struct MemoryCitation {
+    pub memory_id: str
+    pub bucket: MemoryBucket
+    pub summary: str
+    pub confidence: f64
+}
+
+pub enum TurnEvent {
+    TurnStarted {
+        thread_id: str,
+        turn_id: str,
+        client_message_id: str,
+        resolved_model_id: Option<str>,
+        escalated_from_model_id: Option<str>,
+        route: RouteDecision,
+    }
+    TurnStage {
+        thread_id: str,
+        turn_id: str,
+        stage: TurnStage,
+        detail: Option<str>,
+    }
+    ItemStarted {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        role: ItemDisplayRole,
+        item_kind: TurnItemKind,
+    }
+    AgentMessageDelta {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        delta: str,
+    }
+    AgentMessageReplace {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        text: str,
+    }
+    ReasoningSummaryDelta {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        summary_index: u64,
+        delta: str,
+    }
+    ToolOutputDelta {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        delta: str,
+    }
+    ArtifactDelta {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        artifact_id: str,
+        mime_type: str,
+        title: str,
+        delta: str,
+    }
+    ItemCompleted {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+    }
+    SourceRegistered {
+        thread_id: str,
+        turn_id: str,
+        source: SourceRecord,
+    }
+    MemoryApplied {
+        thread_id: str,
+        turn_id: str,
+        citations: Vec<MemoryCitation>,
+    }
+    AttemptRecorded {
+        thread_id: str,
+        turn_id: str,
+        attempt: AttemptRecord,
+    }
+    Followups {
+        thread_id: str,
+        turn_id: str,
+        suggestions: Vec<str>,
+    }
+    ApprovalRequired {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        approval_id: str,
+        server: str,
+        tool_name: str,
+        args_preview: str,
+        reason: str,
+    }
+    ApprovalResolved {
+        thread_id: str,
+        turn_id: str,
+        item_id: str,
+        approval_id: str,
+        decision: ToolApprovalDecision,
+    }
+    TurnCompleted {
+        thread_id: str,
+        turn_id: str,
+        status: TurnCompletionStatus,
+        usage: Option<TokenUsage>,
+        error: Option<TurnError>,
+    }
+    Unknown {
+        tag: str,
+        raw: str,
+    }
+}

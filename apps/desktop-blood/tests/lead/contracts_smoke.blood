@@ -1,0 +1,60 @@
+namespace anvil.tests.lead
+
+test "contracts build route, snapshot and fault values" {
+    let route = anvil.contracts.RouteDecision {
+        task_type: .QuickFact
+        effort: .Instant
+        answer_shape: .ConciseDirect
+        needs_web_search: false
+        search_queries: []
+        needs_code_sandbox: false
+        memory_depth: .NoMemory
+        candidate_skill_names: []
+        should_clarify: false
+    }
+    let thread = anvil.contracts.ThreadSummary {
+        id: "thr_01"
+        user_id: "local"
+        title: "Saved thread"
+        memory_mode: .Full
+        active_leaf_turn_id: .None
+        created_at: "2026-12-27T00:00:00Z"
+        updated_at: "2026-12-27T00:00:00Z"
+    }
+    let snapshot = anvil.contracts.ThreadSnapshot {
+        thread: thread
+        turns: []
+        active_path_turn_ids: []
+    }
+    let event = anvil.contracts.TurnEvent.TurnStarted {
+        thread_id: "thr_01"
+        turn_id: "trn_01"
+        client_message_id: "msg_01"
+        resolved_model_id: .Some("opencode-go/deepseek-v4.1-flash")
+        escalated_from_model_id: .None
+        route: route
+    }
+    assert snapshot.thread.id == "thr_01"
+    assert snapshot.turns.len() == 0
+    match event {
+        .TurnStarted { thread_id, route: r, .. } => {
+            assert thread_id == "thr_01"
+            assert r.effort == .Instant
+        }
+        _ => assert false
+    }
+    let conflict = anvil.contracts.Fault { kind: .Http, message: "conflict", http_status: .Some(409) }
+    let malformed = anvil.contracts.Fault { kind: .Schema, message: "bad field" }
+    assert conflict.is_definite_rejection()
+    assert !malformed.is_definite_rejection()
+    assert anvil.contracts.default_server_url() == "http://127.0.0.1:3001"
+}
+
+test "experiment flags distinguish partial from full values" {
+    let flags = anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) }
+    assert flags.selective_verify == .Some(true)
+    assert flags.intent_router == .None
+    let start = anvil.contracts.StartTurnRequest { input: "Hello", parent_turn_id: .Root }
+    assert start.parent_turn_id is .Root
+    assert start.attachment_ids == .None
+}

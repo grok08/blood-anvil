@@ -1,0 +1,30 @@
+namespace anvil.main
+
+// Lead-owned application entry. The host lane supplies the real window, scene
+// and startup surface; until that lane lands this is the minimum compiling
+// window that proves the package, the pinned UI dependency and the build slot.
+
+@derive(Copy, Eq)
+pub enum ShellMsg { Noop }
+
+pub struct ShellState { pub label: str = "Anvil" }
+
+pub fn shell_draw(s: ShellState, mut v: ui.View<ShellMsg>) {
+    let root = v.style(ui.Style { pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.text("title", s.label, ui.StyleId.none())
+    }
+}
+
+pub fn shell_on(mut s: ShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
+    match msg {
+        .Noop => {}
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("Anvil", 1024.0, 720.0, ShellState {}, shell_draw, shell_on)
+    }
+}
