@@ -102,7 +102,7 @@ dispatch receipt only. No acceptance credit until reviewed and integrated.
 | 11 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A091d9364-6f53-456a-868a-629bf0d9b0b5 | memory | Starting | pending | pending | pending | unknown |
 | 12 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A0663b4b5-1c97-45b6-9a04-78630e2eed41 | files | Starting | pending | pending | pending | unknown |
 | 13 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Af7c78547-32ec-4645-a923-d95a014b07f6 | artifacts | Starting | pending | pending | pending | unknown |
-| 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Starting | pending | pending | pending | unknown |
+| 14 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A49f2f55c-6f45-4dc7-8521-b7bf08ff29eb | services | Repairing | source submitted | exit 2, retry queued | pending | verify test discovery |
 | 15 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3Aa9a141c2-b7ea-43c0-b551-23113f1ca143 | preferences | Starting | pending | pending | pending | unknown |
 | 16 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A904ea0f4-333e-4cec-8232-1d7385463968 | compare | Awaiting build | source submitted | pending | pending | compiler queue |
 | 17 | thread:delegated-task:command%3Amcp%3Ab0c1bcde-b136-424f-be2f-40d1f9b80048%3Adelegate-task%3A2d0c281d-1fc1-48d0-abdc-137770365048 | quality | Starting | pending | pending | pending | unknown |
@@ -173,3 +173,10 @@ Chat repair replay after upload relocation passed five Bun tests with 80
 assertions. Blood recheck queued. Comparison exports initial, update, receive
 and view with isolated tests queued. Transport has 49 test declarations,
 with its check queued against schema. No passing Blood results inferred.
+
+### Services review and filter verification
+
+Services has 40 declared tests including synthetic device-flow cases. First
+recorded isolated run exited 2. Retry queued and diagnostics requested.
+No live authentication exercised. The lead filtered navigation replay picked
+and executed exactly two tests, both passed with no cached results.
