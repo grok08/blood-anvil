@@ -1,0 +1,35 @@
+namespace probe
+
+enum Msg { Toggle, Edit(str) }
+struct State { long: bool = false, draft: str = "" }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(24.0) })
+    let heading = v.style(ui.Style { font: ui.Font.sized(21.0, ui.FACE_SEMIBOLD) })
+    let body = v.style(ui.Style { color: .Some(t.muted) })
+    let count = if s.long { 1000u64 } else { 5u64 }
+    v.col("root", ui.Box { h: .Fill, gap: 16.0, style: root }) { mut v =>
+        v.text("title", "Anvil    /    Blood desktop probe", heading)
+        ui.kit.switch(mut v, "toggle", "Load 1,000 messages", s.long, .Toggle, .Dark)
+        v.field("composer", "Ask Anvil", s.draft, ui.FieldSpec {}, |move value| .Edit(move value))
+        v.text("echo", "Draft: ${s.draft}", body)
+        v.scroll("transcript", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            for i in 0..count {
+                v.text("m${i}", "Message ${i + 1}    Sample answer with citation [1]", body)
+            }
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Toggle => s.long = !s.long
+        .Edit(value) => s.draft = move value
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("Anvil Blood probe", 720.0, 540.0, State {}, draw, on) }
+}

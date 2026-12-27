@@ -1,0 +1,11 @@
+namespace rich
+
+test "Markdown preserves a code fence and link in HTML" {
+    let html = md.to_html("```rust\nlet x = 1;\n```\n\n[Source](https://example.org)")
+    assert html.contains("<code") && html.contains("href=")
+}
+
+test "Mermaid produces a labeled SVG" {
+    let svg = mermaid.render_svg("graph TD\n A[Anvil] --> B[Blood]", mermaid.Style.dark())?
+    assert svg.contains("<svg") && svg.contains("Anvil") && svg.contains("Blood")
+}

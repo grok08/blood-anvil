@@ -28,3 +28,4 @@ evals/runs/
 *.log
 .DS_Store
 Thumbs.db
+/target/blood-check/

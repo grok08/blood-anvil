@@ -1,0 +1,18 @@
+namespace wire
+
+// A loopback-only transport probe. The runner supplies the HTTP request on stdin.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let port = std.num.parse_u16(args[0])?
+        let request = std.sys.Stdio.read_all_bytes(8192)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer { std.sys.Net.close(move fd) ?? () }
+        std.sys.Net.send(fd, request.view_of())?
+        let buf = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut buf)? > 0 {
+            std.sys.Stdio.write_out(buf.view_of())?
+            buf.clear()
+        }
+    }
+}
