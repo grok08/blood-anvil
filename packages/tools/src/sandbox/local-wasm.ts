@@ -105,6 +105,7 @@ function buildMinimalSafeEnv(
 interface WarmPyodideWorker {
   proc: ReturnType<typeof Bun.spawn>;
   server: Server;
+  socket: Socket | null;
   socketPromise: Promise<Socket>;
   workDir: string;
   onResponse: ((response: PyodideWorkerResponse) => void) | null;
@@ -159,6 +160,7 @@ export class LocalWasmSandbox implements CodeSandbox {
     const handle: WarmPyodideWorker = {
       proc: undefined as unknown as ReturnType<typeof Bun.spawn>,
       server: undefined as unknown as Server,
+      socket: null,
       socketPromise,
       workDir,
       onResponse: null,
@@ -167,6 +169,11 @@ export class LocalWasmSandbox implements CodeSandbox {
     };
 
     const server = createServer((socket) => {
+      if (handle.killed) {
+        socket.destroy();
+        return;
+      }
+      handle.socket = socket;
       server.close();
       let buffer = "";
       socket.setEncoding("utf8");
@@ -210,6 +217,12 @@ export class LocalWasmSandbox implements CodeSandbox {
       handle.killed = true;
       rejectSocket(new Error(`Pyodide sandbox process exited (code ${code})`));
       try {
+        handle.socket?.destroy();
+        handle.socket = null;
+      } catch {
+        // Already closed.
+      }
+      try {
         server.close();
       } catch {
         // Already closed.
@@ -249,6 +262,12 @@ export class LocalWasmSandbox implements CodeSandbox {
     handle.onExit = null;
     if (!handle.killed) {
       handle.killed = true;
+      try {
+        handle.socket?.destroy();
+        handle.socket = null;
+      } catch {
+        // Already closed.
+      }
       try {
         handle.server.close();
       } catch {
