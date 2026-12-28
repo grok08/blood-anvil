@@ -6,16 +6,17 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 
 ## Pick up here
 
-All 58 parity rows have been graded at 8ad57d4: **41 passed, 17 remaining**
-(14 review, 3 blocked). Work was stopped on 2026-12-28 to save credits.
+The sign-off replay at `fdd292a` brings the graded ledger to **43 passed, 15 remaining**
+(12 review, 3 blocked). Release sign-off is withheld. The [handoff](HANDOFF.md)
+records the integrated and installed results, the local package, and the open gates.
 
 | Group | Area | Total | Passed | Remaining rows |
 |---|---|---|---|---|
 | 00 | Foundation | 4 | 4 | none |
 | 01 | Client | 6 | 6 | none |
 | 02 | Shell | 5 | 4 | 02.01 |
-| 03 | Chat | 7 | 6 | 03.03 |
-| 04 | Answers | 5 | 3 | 04.01, 04.03 |
+| 03 | Chat | 7 | 7 | none |
+| 04 | Answers | 5 | 4 | 04.01 |
 | 05 | History | 4 | 4 | none |
 | 06 | Memory | 5 | 2 | 06.01, 06.03, 06.05 |
 | 07 | Attachments | 4 | 3 | 07.02 (blocked) |
@@ -26,18 +27,17 @@ All 58 parity rows have been graded at 8ad57d4: **41 passed, 17 remaining**
 
 The reason for each open row is in the ledger below.
 
-Next steps:
+Remaining sign-off work
 
-1. Find the failing `bun test` case. The last run, which was stopped from
-   outside while hung, reported 165 passed, 1 skipped, 1 failed. Killing its
-   pyodide worker may have caused the failure (unconfirmed). A rerun with
-   `bun test --timeout 30000` was cut off before reporting a result.
-2. Make citation links keyboard focusable (04.03) and compose the runtime
-   mailbox and turn reducer (02.01, 03.03).
-3. Live-check MCP, usage, project membership and applied memory with fixtures
-   that contain data (06, 09).
-4. Build the Windows package and qualify it on a clean machine (11). 07.02
-   needs a file-drop event that the pinned blood UI does not have.
+1. Resolve the workspace `bun test` hang in the LocalWasmSandbox integration
+   case. The other tests report 165 passed and one Docker skip.
+2. Verify mailbox byte bounds and reserved command capacity, and remove fixed
+   idle polling from the worker-to-window path (02.01).
+3. Live-check MCP, Copilot, usage, project membership and applied memory with
+   fixtures that contain data (06, 09). Verify italic rendering (04.01) and
+   address the pinned UI's missing file-drop event (07.02).
+4. Complete the quality scene harness, screen-reader checks, installed backend
+   lifecycle checks, and clean-machine Windows qualification (11).
 5. Audit each card's named tests against the Blood suites, including the rows
    already passed.
 
@@ -48,8 +48,8 @@ Next steps:
 - Contract revision 2 at 499ee8e8bbcdc506fafabe8720fa11f8fd4dd82e
 - Lead baseline evidence: [reports/lead/baseline.md](../../apps/desktop-blood/reports/lead/baseline.md)
 - Worker assignments recorded below at revision 2.
-- Final integration SHA: 8ad57d4.
-- Gate status: 41 passed, 14 review, 3 blocked. See Wiring and live pass.
+- Initial integrated grading at `8ad57d4` recorded 41 passed, 14 review and 3 blocked.
+- The sign-off replay is at `fdd292a`. Grade changes and current gaps appear below.
 
 | ID | Lane | State | Evidence, test count and integration revision |
 |---|---|---|---|
@@ -63,21 +63,21 @@ Next steps:
 | 01.04 | transport | passed | Transport suite; live streams; 8ad57d4 |
 | 01.05 | transport | passed | Transport suite; live REST calls; 8ad57d4 |
 | 01.06 | transport | passed | Transport suite; live send, steer and stop; 8ad57d4 |
-| 02.01 | runtime | review | Tested runtime mailbox is not the one the app runs |
+| 02.01 | runtime | review | App drains the tested bounded mailbox and closes workers on exit. Byte limits, reserved controls and fixed idle polling still need work |
 | 02.02 | shell | passed | Catalog and threads load at startup; 8ad57d4 |
 | 02.03 | shell | passed | Sidebar grouping and selection live; 8ad57d4 |
 | 02.04 | shell | passed | Model picker and Escape live; 8ad57d4 |
 | 02.05 | shell | passed | Timeline, follow, no yank while scrolled up, jump to latest; 8ad57d4 |
 | 03.01 | composer | passed | Composer suite; drafts survive restart; 8ad57d4 |
 | 03.02 | runtime | passed | Paced streaming through StreamScheduler; 8ad57d4 |
-| 03.03 | runtime | review | Tested turn reducer is not composed; app uses chat live state |
+| 03.03 | runtime | passed | Integrated runtime reducer drives paced app state. Runtime and chat tests passed, including replacement and stale stream handling. Native send, steer, stop and close during a stream were replayed |
 | 03.04 | chat | passed | Live send and stream; native_e2e; 8ad57d4 |
 | 03.05 | chat | passed | Live steer and stop, including Escape; 8ad57d4 |
 | 03.06 | chat | passed | Live tool approval; 8ad57d4 |
 | 03.07 | chat | passed | native_e2e against real server; restart and reopen; 8ad57d4 |
 | 04.01 | rich | review | Italic renders as medium, not slanted |
 | 04.02 | answers | passed | Citation links live; 8ad57d4 |
-| 04.03 | answers | review | Citation links in answer text are pointer-only, not keyboard focusable |
+| 04.03 | answers | passed | Native replay opens and highlights the correct source with Shift+Tab and Enter. Composed keyboard test also verifies focus restoration on close |
 | 04.04 | answers | passed | Expanded work details live; 8ad57d4 |
 | 04.05 | answers | passed | Copy and export live; 8ad57d4 |
 | 05.01 | history | passed | History suite; branches shown live; 8ad57d4 |
@@ -106,11 +106,11 @@ Next steps:
 | 10.02 | compare | passed | Restore and adopt live; 8ad57d4 |
 | 10.03 | preferences | passed | Ctrl+N/B/K, Escape and paste live; 8ad57d4 |
 | 10.04 | preferences | passed | Theme, 120% text and server switch persist; 8ad57d4 |
-| 11.01 | quality | review | No performance measurements |
-| 11.02 | quality | review | No screen-reader evidence |
-| 11.03 | release | review | Managed startup never run from an installed package |
-| 11.04 | release | blocked | Package not built or installed on a clean machine |
-| 11.05 | release | blocked | Release check needs the installed package |
+| 11.01 | quality | review | Integrated executable does not load the long-chat measurement scene |
+| 11.02 | quality | review | UI Automation scene audit failed and live screen-reader evidence remains missing |
+| 11.03 | release | review | Installed app starts and stops its own backend in the local smoke. Installed crash, recovery and offline journeys still need evidence |
+| 11.04 | release | blocked | Installer built and exercised in disposable directories on the development machine. Clean-machine evidence is missing |
+| 11.05 | release | blocked | Opt-in installed deterministic GUI smoke failed. Quality and clean-machine gates remain open |
 
 ## Wiring and live pass at 8ad57d4
 
