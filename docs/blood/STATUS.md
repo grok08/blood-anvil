@@ -108,9 +108,9 @@ Remaining sign-off work
 | 10.04 | preferences | passed | Theme, 120% text and server switch persist; 8ad57d4 |
 | 11.01 | quality | review | The offline runner now builds the 1,000-turn fixture. The performance matrix, streaming-tail checks and budgets remain unverified |
 | 11.02 | quality | review | UI Automation scene audit failed and live screen-reader evidence remains missing |
-| 11.03 | release | review | Installed app starts and stops its own backend in the local smoke. Installed crash, recovery and offline journeys still need evidence |
+| 11.03 | release | review | Prior package at fdd292a started and stopped its own backend in the installed live-window smoke. The rebuilt package still needs live startup, crash, recovery and offline evidence |
 | 11.04 | release | blocked | Installer built and exercised in disposable directories on the development machine. Clean-machine evidence is missing |
-| 11.05 | release | blocked | Prior package failed deterministic GUI smoke. Rebuild with the offline runner and rerun package qualification. Quality and clean-machine gates remain open |
+| 11.05 | release | blocked | Rebuilt package at 1ac21a9 passed all 22 opt-in release checks. A fresh install produced the same 65-node empty-scene tree as the development executable. Broader installed parity, quality and clean-machine gates remain open |
 
 ## Wiring and live pass at 8ad57d4
 
