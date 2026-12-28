@@ -162,6 +162,7 @@ priv fn click_link(mut s: State, item_key: str, value: str, mut effects: Vec<anv
         s.active_link = .Some(LinkActivation {
             item_key: item_key.clone()
             block_key: block_key
+            target: value.clone()
             kind: .Citation
             label: label
             url: url.clone()

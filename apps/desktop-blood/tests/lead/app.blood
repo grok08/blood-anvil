@@ -8,7 +8,7 @@ fn lead_frame_intent(app: anvil.main.App) -> anvil.contracts.Intent {
 }
 
 fn lead_reply(mut app: anvil.main.App, command: anvil.contracts.Command, move reply: anvil.contracts.Reply) {
-    app.inbox.push(anvil.contracts.BackendMsg { key: command.key.clone(), owner: command.owner, reply: move reply })
+    assert app.inbox.try_push(anvil.contracts.BackendMsg { key: command.key.clone(), owner: command.owner, reply: move reply })
     let tick = lead_frame_intent(app)
     app.handle(tick)
 }
@@ -164,6 +164,43 @@ test "drafts read at startup come back and edits are queued for saving" {
 
 test "focus keys resolve to nodes the composed window declares" {
     assert anvil.main.focus_id(anvil.composer.COMPOSER_INPUT_KEY) is .Some(id) && id == anvil.main.composer_input_id()
+}
+
+test "tab and enter open an inline citation and closing restores focus" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    let thread = anvil.chat.thread_summary("cited-thread", "Sources")
+    let snapshot = anvil.chat.completed_snapshot(thread, "cited-turn", "What is the source?", "One source supports this answer [1].")
+    snapshot.turns[0u64].sources = [anvil.contracts.SourceRecord {
+        id: 1u32, url: "https://example.com/source", title: "Example source", domain: "example.com",
+        snippet: "Supporting material", extracted_chars: 19u32, kind: .Web
+    }]
+    let item_id = snapshot.turns[0u64].items[1u64].id.clone()
+    app.chat.selected_thread = .Some("cited-thread")
+    app.chat.snapshots.insert("cited-thread", snapshot.clone())
+    anvil.answers.load_snapshot(mut app.answers, snapshot)
+    app.handle(.Tick(0.0))
+
+    let key = anvil.rich.scoped_item_key(app.server.clone(), "cited-thread", "cited-turn", item_id)
+    let citation = anvil.main.transcript_id("cited-thread").child("timeline-turn-cited-turn")
+        .child("rich-item-${key}").child("doc").child("citation-0:0").child("activate")
+    let w = ui.Scene.open<anvil.contracts.Intent>(4096u64, 1024.0, 720.0)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, anvil.main.app_draw)
+    for _ in 0..128u64 {
+        if w.focused() == citation { break }
+        w.input_with(mut app, .Key { key: .Tab, mods: ui.Mods {} }, anvil.main.app_draw, anvil.main.app_on)
+    }
+    assert w.focused() == citation
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, anvil.main.app_draw, anvil.main.app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, anvil.main.app_draw)
+    assert app.panel == .Answers
+    assert app.answers.sources.highlighted_source_id == .Some(1u32)
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, anvil.main.app_draw, anvil.main.app_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, anvil.main.app_draw)
+    assert app.panel == .Chat
+    assert !app.answers.sources.open
+    assert w.focused() == citation
 }
 
 test "buttons that cross features reach the feature that handles them" {

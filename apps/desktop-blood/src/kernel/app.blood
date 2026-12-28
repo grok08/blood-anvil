@@ -24,10 +24,12 @@ pub struct App {
     pub pending_send: Option<str> = .None
     pub dialog_ids: Vec<u64> = []
     pub theme_seen: anvil.preferences.ThemePreference = .Light
-    pub inbox: Vec<anvil.contracts.BackendMsg> = []
+    pub inbox: anvil.runtime.Mailbox
     pub outbox: Vec<anvil.contracts.Command> = []
     pub clipboard: Option<str> = .None
     pub focus: Vec<str> = []
+    pub native_focus: Option<ui.Id> = .None
+    pub citation_origin: Option<(anvil.contracts.Feature, ui.Id)> = .None
     pub notice: Option<str> = .None
     pub now_seconds: f64 = 0.0
     pub width: f32 = 1024.0
@@ -35,9 +37,6 @@ pub struct App {
     pub rich_thread: str = ""
     pub was_streaming: bool = false
     pub drafts_file: str = ""
-    pub pacer: anvil.runtime.StreamScheduler = anvil.runtime.StreamScheduler {}
-    pub pushed: Map<str, str> = Map.new()
-    pub shown: Map<str, str> = Map.new()
     pub follow: bool = true
     pub revision: u64 = 0u64
 }
@@ -57,6 +56,7 @@ pub fn App.new(server: str) -> App {
         services: anvil.services.initial()
         preferences: anvil.preferences.initial()
         compare: anvil.compare.initial()
+        inbox: anvil.runtime.Mailbox.new(anvil.runtime.MAX_INBOX_MESSAGES)
     }
 }
 
@@ -98,7 +98,7 @@ pub fn App.load_drafts(mut a: App, path: str, raw: str) {
 
 /// True while streamed text is still being revealed, so the clock must keep running.
 pub fn App.pacing(a: App) -> bool {
-    a.pacer.next_deadline() is .Some(_)
+    a.chat.turns.next_deadline() is .Some(_)
 }
 
 pub fn App.paste(mut a: App, text: str) {
@@ -123,6 +123,11 @@ pub fn transcript_id(thread_id: str) -> ui.Id {
     conversation_id().child("conversation-transcript").child("timeline-main").child("timeline-transcript-${thread_id}")
 }
 
+priv fn answer_turn_id(thread_id: str, turn_id: str) -> ui.Id {
+    conversation_id().child("panel-scroll").child(anvil.answers.root_key()).child("answers-transcript")
+        .child(anvil.answers.turn_section_key(thread_id, turn_id))
+}
+
 pub fn focus_id(key: str) -> Option<ui.Id> {
     if key == anvil.composer.COMPOSER_INPUT_KEY || key == anvil.preferences.FOCUS_COMPOSER {
         .Some(composer_input_id())
@@ -138,15 +143,14 @@ pub fn App.handle(mut a: App, intent: anvil.contracts.Intent) {
     a.sync()
     if intent is .Tick(now) {
         a.now_seconds = now
-        let due = a.pacer.step(now)
-        a.reveal(due)
         // The first tick also starts the shell's one-time server load.
         a.apply(anvil.shell.update(mut a.shell, intent.clone(), a.frame()))
-        let messages = std.mem.take(mut a.inbox)
+        let messages = a.inbox.drain(anvil.runtime.MAX_MESSAGES_PER_POLL)
         for message in messages {
             a.deliver(message.clone())
         }
         let frame = a.frame()
+        a.apply(anvil.chat.update(mut a.chat, intent.clone(), frame.clone()))
         a.apply(anvil.services.update(mut a.services, intent.clone(), frame.clone()))
         a.apply(anvil.answers.update(mut a.answers, intent.clone(), frame))
     } else {
@@ -182,6 +186,16 @@ priv fn App.open_citation(mut a: App, destination: str) {
             let value = anvil.answers.encode_value([thread_id.clone(), turn.turn_id.clone(), item.id.clone(), destination.clone()])
             let frame = a.frame()
             a.apply(anvil.answers.update(mut a.answers, .Activate { owner: .Answers, control: anvil.answers.CTRL_CITE.clone(), value: value }, frame))
+            if !a.answers.sources.open { return }
+            let section = answer_turn_id(thread_id.clone(), turn.turn_id.clone())
+            let origin = if a.panel == .Answers { section } else {
+                transcript_id(thread_id.clone()).child("timeline-turn-${turn.turn_id}")
+            }
+            let button = origin.child("rich-item-${key}").child("doc").child("citation-${link.target}").child("activate")
+            a.citation_origin = .Some((a.panel, button))
+            a.native_focus = .Some(section.child("sources-${thread_id}-${turn.turn_id}")
+                .child(anvil.answers.sources_panel_key(thread_id.clone(), turn.turn_id.clone()))
+                .child("header").child(anvil.answers.sources_close_key(thread_id.clone(), turn.turn_id.clone())))
             a.panel = .Answers
             a.revision += 1u64
             return
@@ -190,6 +204,7 @@ priv fn App.open_citation(mut a: App, destination: str) {
 }
 
 priv fn App.navigate(mut a: App, feature: anvil.contracts.Feature) {
+    if feature != a.panel { a.citation_origin = .None }
     a.panel = feature
     let frame = a.frame()
     let intent: anvil.contracts.Intent = .Navigate(feature)
@@ -203,6 +218,7 @@ priv fn App.navigate(mut a: App, feature: anvil.contracts.Feature) {
 }
 
 priv fn App.select_thread(mut a: App, id: str) {
+    a.citation_origin = .None
     let frame = a.frame()
     let intent: anvil.contracts.Intent = .SelectThread(id.clone())
     a.apply(anvil.shell.update(mut a.shell, intent.clone(), frame.clone()))
@@ -307,7 +323,14 @@ priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, v
             } else if control == "open_citation" {
                 a.open_citation(value.clone())
             } else {
+                let was_open = a.answers.sources.open
                 a.apply(anvil.answers.update(mut a.answers, intent, frame))
+                if was_open && !a.answers.sources.open {
+                    if std.mem.replace(mut a.citation_origin, .None) is .Some((panel, id)) {
+                        a.panel = panel
+                        a.native_focus = .Some(id)
+                    }
+                }
             }
         }
         .History => a.apply(anvil.history.update(mut a.history, intent, frame))
@@ -415,18 +438,20 @@ priv fn App.deliver_chat(mut a: App, message: anvil.contracts.BackendMsg) {
         .Failed(fault) => .Some(fault)
         _ => .None
     }
-    match message.reply.clone() {
-        .Packet { seq: _, event } => {
-            anvil.artifacts.apply_turn_event(mut a.artifacts, event.clone())
-            let _ = anvil.answers.apply_event(mut a.answers, event.clone())
-        }
-        _ => {}
+    let event: Option<anvil.contracts.TurnEvent> = match message.reply.clone() {
+        .Packet { seq: _, event } => .Some(event)
+        _ => .None
     }
+    let sequence = a.chat.event_sequence
     let snapshot: Option<anvil.contracts.ThreadSnapshot> = match message.reply.clone() {
         .Snapshot(value) => .Some(value)
         _ => .None
     }
     a.apply(anvil.chat.receive(mut a.chat, message, frame))
+    if a.chat.event_sequence != sequence && event is .Some(accepted) {
+        anvil.artifacts.apply_turn_event(mut a.artifacts, accepted.clone())
+        let _ = anvil.answers.apply_event(mut a.answers, accepted.clone())
+    }
     a.revision += 1u64
     if snapshot is .Some(value) { a.seed_snapshot(value.clone()) }
     if was_send && failure is .Some(fault) {
@@ -464,7 +489,7 @@ priv fn App.install_snapshot(mut a: App, snapshot: anvil.contracts.ThreadSnapsho
     if a.chat.live.lookup(id.clone()) is .Some(live) {
         if live.status == .Running && !live.final_status_applied { return }
     }
-    let _ = a.chat.live.remove(id.clone())
+    anvil.chat.remove_live(mut a.chat, id.clone())
     a.chat.snapshots.insert(id, snapshot.clone())
     a.seed_snapshot(snapshot)
 }
@@ -509,7 +534,6 @@ priv fn App.switch_server(mut a: App, next: str) {
     let drafts = anvil.composer.encode_drafts(anvil.composer.persisted_drafts(a.composer))
     a.composer = anvil.composer.initial()
     anvil.composer.attach_loaded_drafts(mut a.composer, drafts)
-    a.clear_pacing()
     a.chat = anvil.chat.initial()
     a.rich = anvil.rich.initial()
     a.answers = anvil.answers.initial()
@@ -675,7 +699,6 @@ priv fn App.sync_answers(mut a: App) {
     if thread_id != a.rich_thread {
         a.rich = anvil.rich.initial()
         a.rich_thread = thread_id.clone()
-        a.clear_pacing()
     }
     if thread_id.is_empty() { return }
     let live_turn = ""
@@ -707,71 +730,19 @@ priv fn App.sync_item(mut a: App, thread_id: str, turn_id: str, item_id: str, te
     if anvil.rich.citations_for(a.rich, turn_key.clone()).len() != ids.len() {
         anvil.rich.set_turn_citations(mut a.rich, turn_key.clone(), move ids)
     }
-    let paced = a.paced(key.clone(), text.clone(), streaming)
-    let live = streaming || paced != text
     // The renderer only links citations written as `[n](anvil-cite:n)`.
-    let shown = anvil.answers.linkify_valid_citations(paced, sources)
+    let shown = anvil.answers.linkify_valid_citations(text, sources)
     let changed = match anvil.rich.item_text(a.rich, key.clone()) {
         .Some(current) => current != shown
         .None => true
     }
     if changed {
         a.revision += 1u64
-        anvil.rich.upsert_item(mut a.rich, key.clone(), turn_key, shown, live)
+        anvil.rich.upsert_item(mut a.rich, key.clone(), turn_key, shown, streaming)
     }
-    if !live { anvil.rich.complete_item(mut a.rich, key) }
+    if !streaming { anvil.rich.complete_item(mut a.rich, key) }
 }
 
-/// The part of a streamed answer that is due on screen. Saved answers that never
-/// streamed here are shown whole.
-priv fn App.paced(mut a: App, key: str, text: str, streaming: bool) -> str {
-    let pushed: str = ""
-    let tracked = false
-    if a.pushed.lookup(key.clone()) is .Some(value) {
-        pushed = value.clone()
-        tracked = true
-    }
-    if !tracked && !streaming { return text.clone() }
-    if !text.starts_with(pushed) {
-        let _ = a.pacer.discard_prose(key.clone())
-        let _ = a.shown.remove(key.clone())
-        pushed = ""
-    }
-    if text.len > pushed.len {
-        let due = a.pacer.push_prose(key.clone(), text[pushed.len..].clone(), a.now_seconds)
-        a.reveal(due)
-    }
-    a.pushed.insert(key.clone(), text.clone())
-    let shown: str = ""
-    if a.shown.lookup(key.clone()) is .Some(value) { shown = value.clone() }
-    if !streaming && shown != text {
-        let due = a.pacer.drain_before(a.now_seconds)
-        a.reveal(due)
-        if a.shown.lookup(key.clone()) is .Some(value) { shown = value.clone() }
-    }
-    if !streaming && shown == text {
-        let _ = a.pushed.remove(key.clone())
-        let _ = a.shown.remove(key)
-    }
-    shown
-}
-
-priv fn App.reveal(mut a: App, updates: Vec<anvil.runtime.SchedulerUpdate>) {
-    for update in updates {
-        if update is .Prose { item_id, delta } {
-            let next: str = ""
-            if a.shown.lookup(item_id.clone()) is .Some(value) { next = value.clone() }
-            next.push(delta)
-            a.shown.insert(item_id.clone(), next)
-        }
-    }
-}
-
-priv fn App.clear_pacing(mut a: App) {
-    a.pacer.dispose()
-    a.pushed = Map.new()
-    a.shown = Map.new()
-}
 
 priv fn view_frame(a: App, mut v: ui.View<anvil.contracts.Intent>) -> anvil.contracts.FrameContext {
     let frame = a.frame()
@@ -952,5 +923,6 @@ pub fn app_on(mut a: App, move intent: anvil.contracts.Intent, move cmds: ui.Cmd
     for key in std.mem.take(mut a.focus) {
         if focus_id(key.clone()) is .Some(id) { cmds.focus(id) }
     }
+    if std.mem.replace(mut a.native_focus, .None) is .Some(id) { cmds.focus(id) }
     move cmds
 }

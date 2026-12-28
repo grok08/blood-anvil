@@ -156,6 +156,7 @@ pub struct PendingExternal {
 pub struct LinkActivation {
     pub item_key: str = ""
     pub block_key: str = ""
+    pub target: str = ""
     pub kind: LinkKind = .Inert
     pub label: str = ""
     pub url: str = ""

@@ -81,6 +81,19 @@ pub fn backend(cmd: anvil.contracts.Command, reply: anvil.contracts.Reply) -> an
     anvil.contracts.BackendMsg { key: cmd.key.clone(), owner: cmd.owner, reply: reply.clone() }
 }
 
+// These tests compare visible text after it is revealed. Advance the synthetic
+// clock through the same deadlines the desktop window honors.
+pub fn receive_and_reveal(mut s: anvil.chat.State, message: anvil.contracts.BackendMsg, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects = anvil.chat.receive(mut s, message, frame.clone())
+    let clock = frame.clone()
+    while s.turns.next_deadline() is .Some(at) {
+        clock.now_seconds = at
+        let due = anvil.chat.update(mut s, .Tick(at), clock.clone())
+        effects.append_move(move due)
+    }
+    effects
+}
+
 pub fn route_decision() -> anvil.contracts.RouteDecision {
     anvil.contracts.RouteDecision {
         task_type: .QuickFact

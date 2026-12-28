@@ -233,7 +233,9 @@ fn remove_pending_approval_request_for_id(mut s: State, thread_id: str, approval
     }
 }
 
-fn remove_live(mut s: State, thread_id: str) {
+pub fn remove_live(mut s: State, thread_id: str) {
+    let _ = s.turns.cancel_pending(thread_id.clone())
+    let _ = s.turns.remove_turn(thread_id.clone())
     let removed = s.live.remove(thread_id)
     remove_streams_for_thread(mut s, thread_id)
     remove_pending_approval_requests_for_thread(mut s, thread_id)
@@ -487,7 +489,7 @@ pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contrac
     if !sync_frame(mut s, frame) { return effects }
     match intent {
         .Navigate(_) => {}
-        .Tick(_) => {}
+        .Tick(now) => advance_turns(mut s, frame, mut effects, now)
         .SelectThread(id) => {
             if id.trim().len() == 0u64 {
                 s.selected_thread = .None
@@ -544,6 +546,8 @@ fn apply_accepted_open(mut s: State, frame: anvil.contracts.FrameContext, mut ef
         .Some(.Provider(id)) => id.clone()
         _ => ""
     }
+    let _ = s.turns.remove_turn(thread_id.clone())
+    let _ = s.turns.accept_turn(thread_id.clone(), p.prompt.clone(), model.clone())
     let parent: Option<str> = match p.request.parent_turn_id.clone() {
         .Turn(id) => .Some(id.clone())
         .Root | .Omitted => .None
@@ -597,6 +601,7 @@ fn apply_accepted_steer(mut s: State, frame: anvil.contracts.FrameContext, mut e
         .Some(.Provider(id)) => id.clone()
         _ => ""
     }
+    let _ = s.turns.accept_steer(thread_id.clone(), p.prompt.clone(), model.clone(), s.event_sequence + 1u64)
     let live = LiveTurn {
         thread_id: thread_id.clone()
         turn_id: ""
@@ -618,189 +623,133 @@ fn apply_accepted_steer(mut s: State, frame: anvil.contracts.FrameContext, mut e
     }))
 }
 
-fn ensure_item(mut items: Vec<ChatItem>, id: str, role: anvil.contracts.ItemDisplayRole, kind: anvil.contracts.TurnItemKind) -> u64 {
-    for i in 0..items.len() {
-        if items[i].id == id { return i }
-    }
-    items.push(ChatItem { id: id.clone(), role: role, kind: kind, text: "" })
-    items.len() - 1u64
-}
-
-fn append_text(mut items: Vec<ChatItem>, item_id: str, delta: str, role: anvil.contracts.ItemDisplayRole, kind: anvil.contracts.TurnItemKind) {
-    let ix = ensure_item(mut items, item_id, role, kind)
-    items[ix].text.push(delta)
-}
-
-fn handle_completion_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, scope_key: str) {
+fn handle_completion_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str) {
     if !has_pending_completion_snapshot(s, thread_id.clone()) {
         let _ = dispatch_snapshot(mut s, frame, mut effects, thread_id, .Completion)
     }
 }
 
-fn apply_packet(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, seq: u64, event: anvil.contracts.TurnEvent) {
-    let binding_opt = s.streams.lookup(seq)
-    let .Some(binding) = binding_opt else { return }
-    let thread_id = binding.thread_id.clone()
-    let .Some(live0) = s.live.remove(thread_id.clone()) else { return }
-    let live = live0.clone()
-    match event {
-        .TurnStarted { thread_id: ev_thread, turn_id, client_message_id, resolved_model_id, route: _route } => {
-            if ev_thread == thread_id {
-                if live.turn_id.len() == 0u64 || live.turn_id == turn_id {
-                    live.turn_id = turn_id.clone()
-                    live.started = true
-                    live.client_message_id = client_message_id.clone()
-                    if resolved_model_id is .Some(model) { live.model_id = model.clone() }
-                    live.event_count += 1
-                }
-            }
-        }
-        .TurnStage { thread_id: ev_thread, turn_id, stage: _stage, detail: _detail } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                live.event_count += 1
-            }
-        }
-        .ItemStarted { thread_id: ev_thread, turn_id, item_id, role, item_kind } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                let _ = ensure_item(mut live.items, item_id.clone(), role, item_kind)
-                live.event_count += 1
-            }
-        }
-        .AgentMessageDelta { thread_id: ev_thread, turn_id, item_id, delta } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                append_text(mut live.items, item_id.clone(), delta.clone(), .Bubble, .AgentMessage)
-                live.event_count += 1
-            }
-        }
-        .AgentMessageReplace { thread_id: ev_thread, turn_id, item_id, text } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                let ix = ensure_item(mut live.items, item_id.clone(), .Bubble, .AgentMessage)
-                live.items[ix].text = text.clone()
-                live.event_count += 1
-            }
-        }
-        .ReasoningSummaryDelta { thread_id: ev_thread, turn_id, item_id, summary_index, delta } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                let ix = ensure_item(mut live.items, item_id.clone(), .Work, .ReasoningSummary)
-                live.items[ix].summary_index = .Some(summary_index)
-                live.items[ix].text.push(delta.clone())
-                live.event_count += 1
-            }
-        }
-        .ToolOutputDelta { thread_id: ev_thread, turn_id, item_id, delta } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                let ix = ensure_item(mut live.items, item_id.clone(), .Work, .ToolCall)
-                live.items[ix].text.push(delta.clone())
-                live.event_count += 1
-            }
-        }
-        .ArtifactDelta { thread_id: ev_thread, turn_id, item_id, artifact_id, mime_type, title, delta } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                let ix = ensure_item(mut live.items, item_id.clone(), .Work, .Artifact)
-                live.items[ix].artifact_id = .Some(artifact_id.clone())
-                live.items[ix].mime_type = .Some(mime_type.clone())
-                live.items[ix].title = .Some(title.clone())
-                live.items[ix].text.push(delta.clone())
-                live.event_count += 1
-            }
-        }
-        .ItemCompleted { thread_id: ev_thread, turn_id, item_id } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                for i in 0..live.items.len() {
-                    if live.items[i].id == item_id { live.items[i].completed = true }
-                }
-                live.event_count += 1
-            }
-        }
-        .SourceRegistered { thread_id: ev_thread, turn_id, source } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                let exists = false
-                for s0 in live.sources { if s0.id == source.id { exists = true } }
-                if !exists { live.sources.push(source.clone()) }
-                live.event_count += 1
-            }
-        }
-        .MemoryApplied { thread_id: ev_thread, turn_id, citations: _citations } => {
-            if ev_thread == thread_id && live.turn_id == turn_id { live.event_count += 1 }
-        }
-        .AttemptRecorded { thread_id: ev_thread, turn_id, attempt: _attempt } => {
-            if ev_thread == thread_id && live.turn_id == turn_id { live.event_count += 1 }
-        }
-        .Followups { thread_id: ev_thread, turn_id, suggestions } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                live.followups = []
-                for s0 in suggestions { live.followups.push(s0.clone()) }
-                live.event_count += 1
-            }
-        }
-        .ApprovalRequired { thread_id: ev_thread, turn_id, item_id, approval_id, server, tool_name, args_preview, reason } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                let seen = false
-                for id in live.seen_approvals { if id == approval_id { seen = true } }
-                if !seen {
-                    live.seen_approvals.push(approval_id.clone())
-                    live.pending_approvals.push(PendingApproval {
-                        thread_id: thread_id.clone()
-                        turn_id: turn_id.clone()
-                        item_id: item_id.clone()
-                        approval_id: approval_id.clone()
-                        server: server.clone()
-                        tool_name: tool_name.clone()
-                        args_preview: args_preview.clone()
-                        reason: reason.clone()
-                    })
-                }
-                live.event_count += 1
-            }
-        }
-        .ApprovalResolved { thread_id: ev_thread, turn_id, item_id: _item_id, approval_id, decision: _decision } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                let kept: Vec<PendingApproval> = []
-                for ap in live.pending_approvals {
-                    if ap.approval_id != approval_id { kept.push(ap.clone()) }
-                }
-                live.pending_approvals = kept
-                let kept_res: Vec<str> = []
-                for r in live.resolving_approvals {
-                    if r != approval_id { kept_res.push(r.clone()) }
-                }
-                live.resolving_approvals = kept_res
-                let kept_notes: Vec<ApprovalNotice> = []
-                for n in live.approval_notices {
-                    if n.approval_id != approval_id { kept_notes.push(n.clone()) }
-                }
-                live.approval_notices = kept_notes
-                remove_pending_approval_request_for_id(mut s, thread_id.clone(), approval_id.clone())
-                live.event_count += 1
-            }
-        }
-        .TurnCompleted { thread_id: ev_thread, turn_id, status, usage: _usage, error } => {
-            if ev_thread == thread_id && live.turn_id == turn_id {
-                match status {
-                    .Completed => live.status = .Completed
-                    .Interrupted => live.status = .Interrupted
-                    .Failed => live.status = .Failed
-                }
-                live.completion_received = true
-                live.final_status_applied = true
-                if error is .Some(err) { live.error = .Some(err.clone()) }
-                live.pending_approvals = []
-                live.resolving_approvals = []
-                remove_pending_approval_requests_for_thread(mut s, thread_id.clone())
-                let stopped = s.stopping_threads.remove(thread_id.clone())
-                live.event_count += 1
-            }
-        }
-        .Unknown { tag: _tag, raw: _raw } => {}
+// Chat owns commands and snapshot reconciliation. Project the runtime's paced
+// event state into the transcript alongside chat's request and prompt metadata.
+fn project_live(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str) {
+    let .Some(reduced) = s.turns.turn(thread_id.clone()) else { return }
+    let .Some(live) = s.live.remove(thread_id.clone()) else { return }
+    let finalized = !live.final_status_applied && reduced.final_status_applied
+    live.turn_id = reduced.turn_id.clone()
+    if reduced.client_message_id is .Some(id) {
+        live.started = true
+        live.client_message_id = id.clone()
     }
-    s.live.insert(thread_id.clone(), live)
+    if reduced.resolved_model_id is .Some(id) { live.model_id = id.clone() }
+    live.completion_received = reduced.completion_received()
+    live.final_status_applied = reduced.final_status_applied
+    live.status = reduced.status
+    live.error = reduced.error.clone()
+    live.followups = reduced.followups.clone()
+
+    let sources: Vec<anvil.contracts.SourceRecord> = []
+    for id in reduced.sources.keys() {
+        if reduced.sources.lookup(id) is .Some(source) { sources.push(source.clone()) }
+    }
+    live.sources = sources
+
+    let items: Vec<ChatItem> = []
+    for item in reduced.items {
+        let .Some(kind) = item.kind else { continue }
+        let role = item.role.unwrap_or(.Work)
+        let row = ChatItem { id: item.id.clone(), kind: kind, role: role, text: item.text.clone(), completed: item.completed }
+        match kind {
+            .ReasoningSummary => {
+                let indices = item.summaries.keys()
+                indices.sort()
+                for index in indices {
+                    if item.summaries.lookup(index) is .Some(summary) { row.text.push(summary.clone()) }
+                }
+            }
+            .ToolCall => row.text = item.tool_output.clone()
+            .Artifact => {
+                for artifact in reduced.artifacts {
+                    if artifact.item_id == item.id {
+                        row.artifact_id = .Some(artifact.id.clone())
+                        row.mime_type = .Some(artifact.mime_type.clone())
+                        row.title = .Some(artifact.title.clone())
+                        row.text = artifact.content.clone()
+                    }
+                }
+            }
+            _ => {}
+        }
+        items.push(move row)
+    }
+    live.items = items
+    let approvals: Vec<PendingApproval> = []
+    for approval in reduced.pending_approvals {
+        approvals.push(PendingApproval {
+            thread_id: thread_id.clone()
+            turn_id: reduced.turn_id.clone()
+            item_id: approval.item_id.clone()
+            approval_id: approval.approval_id.clone()
+            server: approval.server.clone()
+            tool_name: approval.tool_name.clone()
+            args_preview: approval.args_preview.clone()
+            reason: approval.reason.clone()
+        })
+    }
+    live.pending_approvals = approvals
+    if finalized { live.resolving_approvals = [] }
+    s.live.insert(thread_id.clone(), move live)
+    if finalized {
+        remove_pending_approval_requests_for_thread(mut s, thread_id.clone())
+        let _ = s.stopping_threads.remove(thread_id.clone())
+        handle_completion_snapshot(mut s, frame, mut effects, thread_id)
+    }
+}
+
+fn advance_turns(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, now: f64) {
+    if !s.turns.step(now) { return }
+    for thread_id in s.live.keys() {
+        project_live(mut s, frame, mut effects, thread_id.clone())
+    }
     refresh_awaiting(mut s)
-    if s.live.lookup(thread_id.clone()) is .Some(live_now) {
-        if live_now.completion_received && live_now.final_status_applied {
-            let scope_key = thread_scope_key(s.server, thread_id.clone())
-            handle_completion_snapshot(mut s, frame, mut effects, thread_id, scope_key)
-        }
+}
+
+fn apply_packet(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, key: anvil.contracts.RequestKey, seq: u64, event: anvil.contracts.TurnEvent) {
+    let .Some(binding) = s.streams.lookup(seq) else { return }
+    let thread_id = binding.thread_id.clone()
+    if binding.request_id != key.request_id || key.scope.thread_id != .Some(thread_id.clone()) { return }
+    if anvil.runtime.turn_event_thread_id(event.clone()) != .Some(thread_id.clone()) { return }
+    let .Some(live) = s.live.lookup(thread_id.clone()) else { return }
+    let event_turn = anvil.runtime.turn_event_turn_id(event.clone())
+    if live.turn_id.is_empty() {
+        if !(event is .TurnStarted { .. }) { return }
+    } else if event_turn != .Some(live.turn_id.clone()) || live.completion_received || live.final_status_applied {
+        return
     }
+    if event is .ApprovalRequired { approval_id, .. } {
+        if live.seen_approvals.contains(approval_id.clone()) { return }
+    }
+
+    // Reply.seq identifies a reader and is constant for its entire lifetime.
+    // The reducer consumes an increasing ordinal for each accepted packet.
+    let ordinal = s.event_sequence + 1u64
+    if !s.turns.apply_event(thread_id.clone(), ordinal, event.clone(), frame.now_seconds) { return }
+    s.event_sequence = ordinal
+    project_live(mut s, frame, mut effects, thread_id.clone())
+    if s.live.remove(thread_id.clone()) is .Some(next) {
+        next.event_count += 1u64
+        if event is .ApprovalRequired { approval_id, .. } { next.seen_approvals.push(approval_id.clone()) }
+        if event is .ApprovalResolved { approval_id, .. } {
+            let resolving: Vec<str> = []
+            for id in next.resolving_approvals { if id != approval_id { resolving.push(id.clone()) } }
+            next.resolving_approvals = resolving
+            let notices: Vec<ApprovalNotice> = []
+            for note in next.approval_notices { if note.approval_id != approval_id { notices.push(note.clone()) } }
+            next.approval_notices = notices
+            remove_pending_approval_request_for_id(mut s, thread_id.clone(), approval_id.clone())
+        }
+        s.live.insert(thread_id.clone(), move next)
+    }
+    refresh_awaiting(mut s)
 }
 
 fn mark_stream_failed(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, thread_id: str, message: str) {
@@ -810,6 +759,10 @@ fn mark_stream_failed(mut s: State, frame: anvil.contracts.FrameContext, mut eff
         s.live.insert(thread_id.clone(), move live)
         return
     }
+    let _ = s.turns.fail_stream(thread_id.clone(), message.clone())
+    s.live.insert(thread_id.clone(), move live)
+    project_live(mut s, frame, mut effects, thread_id.clone())
+    let .Some(live) = s.live.remove(thread_id.clone()) else { return }
     live.status = .Failed
     live.final_status_applied = true
     live.error = .Some(anvil.contracts.TurnError { code: "stream_error", message: message.clone(), retryable: true })
@@ -820,7 +773,7 @@ fn mark_stream_failed(mut s: State, frame: anvil.contracts.FrameContext, mut eff
     let scope_key = thread_scope_key(s.server, thread_id.clone())
     put_send_error(mut s, scope_key.clone(), message)
     refresh_awaiting(mut s)
-    handle_completion_snapshot(mut s, frame, mut effects, thread_id, scope_key)
+    handle_completion_snapshot(mut s, frame, mut effects, thread_id)
 }
 
 fn handle_closed(mut s: State, frame: anvil.contracts.FrameContext, mut effects: Vec<anvil.contracts.Effect>, seq: u64, error: Option<anvil.contracts.Fault>) {
@@ -832,11 +785,8 @@ fn handle_closed(mut s: State, frame: anvil.contracts.FrameContext, mut effects:
     }
     let live_opt = s.live.lookup(thread_id.clone())
     let .Some(live) = live_opt else { return }
-    if live.completion_received {
-        let scope_key = thread_scope_key(s.server, thread_id.clone())
-        handle_completion_snapshot(mut s, frame, mut effects, thread_id, scope_key)
-        return
-    }
+    // The runtime will request the snapshot when its terminal text has drained.
+    if live.completion_received || live.final_status_applied { return }
     match error {
         .Some(fault) => {
             if fault.kind == .Cancelled || fault.kind == .Superseded {
@@ -1048,6 +998,7 @@ fn handle_approval_reply(mut s: State, p: PendingApprovalRequest, ok: bool) {
     }
     live.resolving_approvals = kept_res
     if ok {
+        let _ = s.turns.complete_approval_resolution(thread_id.clone(), approval_id.clone())
         let kept: Vec<PendingApproval> = []
         for ap in live.pending_approvals {
             if ap.approval_id != approval_id { kept.push(ap.clone()) }
@@ -1089,6 +1040,7 @@ fn handle_approval_failed(mut s: State, p: PendingApprovalRequest, fault: anvil.
     }
     live.resolving_approvals = kept_res
     if expired {
+        let _ = s.turns.complete_approval_resolution(thread_id.clone(), approval_id.clone())
         let kept: Vec<PendingApproval> = []
         for ap in live.pending_approvals {
             if ap.approval_id != approval_id { kept.push(ap.clone()) }
@@ -1211,7 +1163,7 @@ pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contr
     let effects: Vec<anvil.contracts.Effect> = []
     if !sync_frame(mut s, frame) { return effects }
     if msg.owner != .Chat { return effects }
-    if msg.key.scope.generation != s.generation { return effects }
+    if msg.key.scope.generation != s.generation || msg.key.scope.server != s.server { return effects }
     let request_id = msg.key.request_id
     match msg.reply {
         .Thread(resp) => {
@@ -1242,7 +1194,7 @@ pub fn receive(mut s: State, msg: anvil.contracts.BackendMsg, frame: anvil.contr
             }
         }
         .Packet { seq, event } => {
-            apply_packet(mut s, frame, mut effects, seq, event.clone())
+            apply_packet(mut s, frame, mut effects, msg.key.clone(), seq, event.clone())
         }
         .Closed { seq, error } => {
             handle_closed(mut s, frame, mut effects, seq, error.clone())

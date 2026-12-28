@@ -21,9 +21,9 @@ priv fn data_dir() -> str needs { std.sys.Env } {
 
 /// The directory holding the executable, where an installed package keeps its server and fonts.
 priv fn install_dir() -> str needs { std.sys.Env } {
-    let args = std.os.args()
-    if args.is_empty() { return "" }
-    std.path.parent(args[0]) catch { std.NotFound {} => "" }
+    let .Some(bytes) = std.os.argv0_bytes() else { return "" }
+    let path = bytes.to_str() catch { std.Malformed { .. } => return "" }
+    std.path.parent(path.clone()) catch { std.NotFound {} => "" }
 }
 
 /// Reads saved preferences and drafts and resolves the server: environment first, then saved.
@@ -104,7 +104,7 @@ pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.s
     let fonts_dir = std.path.join(install_dir(), "fonts")
     let server = app.server.clone()
     let commands = std.sync.Channel.new<anvil.contracts.Command>(0u64)
-    let replies = std.sync.Channel.new<anvil.contracts.BackendMsg>(0u64)
+    let replies = std.sync.Channel.new<anvil.contracts.BackendMsg>(anvil.runtime.MAX_MESSAGES_PER_POLL)
     let jobs = std.sync.Channel.new<HostJob>(0u64)
     let results = std.sync.Channel.new<HostResult>(0u64)
     let code = scope {
@@ -116,6 +116,7 @@ pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.s
         let result = window_loop(move app, fonts_dir, commands, replies, jobs, results)
         commands.close()
         jobs.close()
+        replies.close()
         // Wakes workers blocked on an open turn stream so the window can exit.
         std.tasks.scope_token().cancel()
         first.join_ok()
@@ -241,9 +242,9 @@ priv fn window_loop(
             }
         }
         let received: u64 = 0u64
-        while received < 64u64 {
+        while received < anvil.runtime.MAX_MESSAGES_PER_POLL && !app.inbox.is_full() {
             match replies.try_recv() {
-                .Ok(message) => app.inbox.push(message)
+                .Ok(message) => { let _ = app.inbox.try_push(message) }
                 .Err(_) => break
             }
             received += 1u64
@@ -258,7 +259,7 @@ priv fn window_loop(
         }
         let now = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
         // Device-flow polling and copy feedback need a clock even when idle.
-        if received > 0u64 || hosted > 0u64 || app.pacing() || now - ticked >= 0.5 {
+        if !app.inbox.is_empty() || hosted > 0u64 || app.pacing() || now - ticked >= 0.5 {
             ticked = now
             ui.dispatch_with(mut w, mut app, .Tick(now), app_draw, app_on)
         }

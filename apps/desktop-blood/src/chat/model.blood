@@ -163,6 +163,8 @@ pub struct State {
     pub threads: Vec<anvil.contracts.ThreadSummary> = []
     pub snapshots: Map<str, anvil.contracts.ThreadSnapshot> = Map.new()
     pub live: Map<str, LiveTurn> = Map.new()
+    pub turns: anvil.runtime.TurnState = anvil.runtime.TurnState {}
+    pub event_sequence: u64 = 0u64
     pub streams: Map<u64, StreamBinding> = Map.new()
     pub thread_stream_seq: Map<str, u64> = Map.new()
     pub stopping_threads: Map<str, str> = Map.new()
@@ -444,6 +446,8 @@ fn retire_generation(mut s: State, frame: anvil.contracts.FrameContext) {
     s.threads = []
     s.snapshots = Map.new()
     s.live = Map.new()
+    s.turns = anvil.runtime.TurnState.new()
+    s.event_sequence = 0u64
     s.streams = Map.new()
     s.thread_stream_seq = Map.new()
     s.stopping_threads = Map.new()

@@ -5,13 +5,14 @@
 //   bun apps/desktop-blood/harness/native_e2e.ts
 
 import { spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dir, "..", "..", "..");
 const exe = join(root, "target", "blood-check", "anvil-blood.exe");
 const out = join(root, "target", "blood-check", "runs", "e2e");
 mkdirSync(out, { recursive: true });
+const profile = mkdtempSync(join(out, "profile-"));
 
 const fixture = spawn("bun", [join(import.meta.dir, "chat_fixture.ts")], {
   stdio: ["pipe", "pipe", "inherit"],
@@ -27,7 +28,10 @@ const url = await new Promise<string>((resolve, reject) => {
   });
 });
 
-const app = spawn(exe, [], { env: { ...process.env, ANVIL_SERVER_URL: url }, stdio: "inherit" });
+const app = spawn(exe, [], {
+  env: { ...process.env, ANVIL_SERVER_URL: url, LOCALAPPDATA: profile },
+  stdio: "inherit",
+});
 app.once("exit", (code, signal) => console.log("app exited early:", code, signal));
 
 async function native(action: string, value = ""): Promise<void> {
@@ -60,13 +64,14 @@ try {
   await native("shot", join(out, "3-streaming.png"));
   const mid = await latestSnapshot();
   console.log("server mid-stream:", JSON.stringify(mid?.turns.map((turn) => turn.status)));
+  failed = mid?.turns.at(-1)?.status !== "running";
   fixture.stdin.write("continue\n");
   await Bun.sleep(2500);
   await native("shot", join(out, "4-completed.png"));
   const done = await latestSnapshot();
   const answer = done?.turns.at(-1)?.items.find((item) => item.kind === "agentMessage")?.content.text;
   console.log("server final:", done?.turns.at(-1)?.status, JSON.stringify(answer));
-  failed = done?.turns.at(-1)?.status !== "completed";
+  failed ||= done?.turns.at(-1)?.status !== "completed";
   await native("close");
   const code = await Promise.race([
     new Promise<number | null>((resolve) => app.once("exit", resolve)),

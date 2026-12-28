@@ -4,9 +4,9 @@ fn live_with_approval(mut s: anvil.chat.State, thread_id: str, turn_id: str, pro
     let f = frame(.Some(thread_id.clone()))
     accept_open(mut s, thread_id.clone(), prompt, turn_id.clone())
     let cmd = command_for_seq(s, thread_id.clone(), 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event(thread_id.clone(), turn_id.clone(), "itm-answer", .AgentMessage) }), f)
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event(thread_id.clone(), turn_id.clone(), "itm-answer", "I need permission before writing.") }), f)
-    let _ = anvil.chat.receive(mut s, backend(cmd, .Packet { seq: 1u64, event: approval_event(thread_id.clone(), turn_id.clone(), "apr_one", "filesystem", "write_file", "{\"path\":\"notes.md\",\"note\":\"<draft> & \\\"quoted\\\"\\nline2\"}", "Writes outside the workspace") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event(thread_id.clone(), turn_id.clone(), "itm-answer", .AgentMessage) }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event(thread_id.clone(), turn_id.clone(), "itm-answer", "I need permission before writing.") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd, .Packet { seq: 1u64, event: approval_event(thread_id.clone(), turn_id.clone(), "apr_one", "filesystem", "write_file", "{\"path\":\"notes.md\",\"note\":\"<draft> & \\\"quoted\\\"\\nline2\"}", "Writes outside the workspace") }), f)
 }
 
 test "03.06 approval required tracks details, literal args and awaiting thread in state and view" {
@@ -29,7 +29,7 @@ test "03.06 approval required tracks details, literal args and awaiting thread i
 
     // Duplicate approvalRequired for the same ID keeps first entry and single card.
     let cmd = command_for_seq(s, "thread-alpha", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(cmd, .Packet { seq: 1u64, event: approval_event("thread-alpha", "turn-alpha", "apr_one", "other", "duplicate_tool", "{}", "Duplicate must be ignored") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd, .Packet { seq: 1u64, event: approval_event("thread-alpha", "turn-alpha", "apr_one", "other", "duplicate_tool", "{}", "Duplicate must be ignored") }), f)
     let live2 = match s.live.lookup("thread-alpha") { .Some(l) => l.clone(), .None => { assert false; return } }
     assert live2.pending_approvals.len() == 1u64
     assert live2.pending_approvals[0u64].server == "filesystem"
@@ -42,10 +42,10 @@ test "03.06 all three approval decisions route exactly once and keep reader open
     let f = frame(.Some("thread-http"))
     accept_open(mut s, "thread-http", "Update notes.md with the release checklist.", "turn-http")
     let cmd = command_for_seq(s, "thread-http", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-http", "turn-http", "itm-http-answer", .AgentMessage) }), f)
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-http", "turn-http", "apr_loop_1", "filesystem", "write_file", "{\"path\":\"notes.md\"}", "Writes outside the workspace") }), f)
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-http", "turn-http", "apr_loop_2", "shell", "run", "{\"cmd\":\"ls\"}", "Runs a command") }), f)
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-http", "turn-http", "apr_loop_3", "filesystem", "delete_file", "{\"path\":\"old.md\"}", "Deletes a file") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-http", "turn-http", "itm-http-answer", .AgentMessage) }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-http", "turn-http", "apr_loop_1", "filesystem", "write_file", "{\"path\":\"notes.md\"}", "Writes outside the workspace") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-http", "turn-http", "apr_loop_2", "shell", "run", "{\"cmd\":\"ls\"}", "Runs a command") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-http", "turn-http", "apr_loop_3", "filesystem", "delete_file", "{\"path\":\"old.md\"}", "Deletes a file") }), f)
 
     let cases: Vec<(str, anvil.contracts.ToolApprovalDecision, str)> = [
         ("apr_loop_1", .Approve, "timeline-approval-approve-apr_loop_1"),
@@ -79,7 +79,7 @@ test "03.06 all three approval decisions route exactly once and keep reader open
     }
     assert !anvil.chat.is_awaiting_approval(s, "thread-http")
     assert s.streams.len() == 1u64
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-http", "turn-http", "itm-http-answer", " Approved and written.") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-http", "turn-http", "itm-http-answer", " Approved and written.") }), f)
     let live2 = match s.live.lookup("thread-http") { .Some(l) => l.clone(), .None => { assert false; return } }
     assert anvil.chat.live_agent_text(live2).contains("Approved and written.")
 }
@@ -100,16 +100,16 @@ test "03.06 double click sends one decision and approved turn finishes into save
     assert live.resolving_approvals.contains("apr_one")
     // Reader delivers deltas during the gated decision.
     let stream_cmd = command_for_seq(s, "thread-double", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(stream_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-double", "turn-double", "itm-answer", " Still streaming while deciding.") }), f)
+    let _ = receive_and_reveal(mut s, backend(stream_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-double", "turn-double", "itm-answer", " Still streaming while deciding.") }), f)
     let live_mid = match s.live.lookup("thread-double") { .Some(l) => l.clone(), .None => { assert false; return } }
     assert anvil.chat.live_agent_text(live_mid).contains("Still streaming while deciding.")
     let _ = anvil.chat.receive(mut s, backend(ap_cmd, .Flag(true)), f)
     assert !anvil.chat.is_awaiting_approval(s, "thread-double")
     assert s.streams.len() == 1u64
 
-    let _ = anvil.chat.receive(mut s, backend(stream_cmd.clone(), .Packet { seq: 1u64, event: approval_resolved_event("thread-double", "turn-double", "apr_one", .Approve) }), f)
-    let _ = anvil.chat.receive(mut s, backend(stream_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-double", "turn-double", "itm-answer", " Approved and finished.") }), f)
-    let comp_eff = anvil.chat.receive(mut s, backend(stream_cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-double", "turn-double", .Completed) }), f)
+    let _ = receive_and_reveal(mut s, backend(stream_cmd.clone(), .Packet { seq: 1u64, event: approval_resolved_event("thread-double", "turn-double", "apr_one", .Approve) }), f)
+    let _ = receive_and_reveal(mut s, backend(stream_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-double", "turn-double", "itm-answer", " Approved and finished.") }), f)
+    let comp_eff = receive_and_reveal(mut s, backend(stream_cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-double", "turn-double", .Completed) }), f)
     let snap_cmd = first_command(comp_eff)
     let _ = anvil.chat.receive(mut s, backend(stream_cmd, .Closed { seq: 1u64, error: .None }), f)
     let saved = anvil.chat.completed_snapshot(summary, "turn-double", "Write the approved file.", "Tool approval recorded and the task finished.")
@@ -156,8 +156,8 @@ test "03.06 expired 404 removes only expired approval and shows status notice" {
     let f = frame(.Some("thread-expire"))
     accept_open(mut s, "thread-expire", "Use two tools.", "turn-expire")
     let cmd = command_for_seq(s, "thread-expire", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-expire", "turn-expire", "apr_expired", "filesystem", "write_file", "{\"path\":\"old.md\"}", "Writes outside the workspace") }), f)
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-expire", "turn-expire", "apr_keep", "shell", "run", "{\"cmd\":\"ls\"}", "Runs a command") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-expire", "turn-expire", "apr_expired", "filesystem", "write_file", "{\"path\":\"old.md\"}", "Writes outside the workspace") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: approval_event("thread-expire", "turn-expire", "apr_keep", "shell", "run", "{\"cmd\":\"ls\"}", "Runs a command") }), f)
     let control = anvil.chat.approval_action_key("apr_expired", .Deny)
     let eff = anvil.chat.update(mut s, anvil.contracts.Intent.Activate { owner: .Chat, control: control.clone(), value: "" }, f)
     let ap_cmd = first_command(eff)
@@ -211,7 +211,7 @@ test "03.06 cancelled turn clears in-flight approval without late resurrection" 
     let ap_cmd = first_command(eff)
     // Interrupt and completion drain while the approval request is still in flight.
     let cmd = command_for_seq(s, "thread-cancel", 1u64, "open_turn")
-    let comp_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-cancel", "turn-cancel", .Interrupted) }), f)
+    let comp_eff = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-cancel", "turn-cancel", .Interrupted) }), f)
     let snap_cmd = first_command(comp_eff)
     assert s.pending_approvals.len() == 0u64
     assert !anvil.chat.is_awaiting_approval(s, "thread-cancel")

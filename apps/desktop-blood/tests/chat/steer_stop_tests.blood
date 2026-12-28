@@ -6,8 +6,8 @@ test "03.05 steer conflict 409 preserves prior reader, sequence, live output and
     let f = frame(.Some("thread-steer"))
     accept_open(mut s, "thread-steer", "Compare SQLite and Postgres.", "turn-old")
     let old_cmd = command_for_seq(s, "thread-steer", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-steer", "turn-old", "itm-old", .AgentMessage) }), f)
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", "Old partial") }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-steer", "turn-old", "itm-old", .AgentMessage) }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", "Old partial") }), f)
 
     let steer_eff = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Focus the comparison on Windows.")), f)
     assert route_count(steer_eff) == 0u64
@@ -31,7 +31,7 @@ test "03.05 steer conflict 409 preserves prior reader, sequence, live output and
     }
     // Old reader and output continue before the steer decision.
     assert s.streams.len() == 1u64
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", " plus output while steer pending") }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", " plus output while steer pending") }), f)
     let live = match s.live.lookup("thread-steer") { .Some(l) => l.clone(), .None => { assert false; return } }
     assert anvil.chat.live_agent_text(live).contains("output while steer pending")
 
@@ -44,11 +44,11 @@ test "03.05 steer conflict 409 preserves prior reader, sequence, live output and
     assert anvil.chat.is_running_thread(s, "thread-steer")
 
     // Old reader still delivers after refusal.
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", " and more old output after refusal") }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", " and more old output after refusal") }), f)
     let live2 = match s.live.lookup("thread-steer") { .Some(l) => l.clone(), .None => { assert false; return } }
     assert anvil.chat.live_agent_text(live2).contains("more old output after refusal")
 
-    let comp_eff = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-steer", "turn-old", .Completed) }), f)
+    let comp_eff = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-steer", "turn-old", .Completed) }), f)
     let snap_cmd = first_command(comp_eff)
     let _ = anvil.chat.receive(mut s, backend(old_cmd, .Closed { seq: 1u64, error: .None }), f)
     let saved = anvil.chat.completed_snapshot(summary, "turn-old", "Compare SQLite and Postgres.", "Old partial plus output while steer pending and more old output after refusal.")
@@ -64,12 +64,12 @@ test "03.05 accepted steer installs new sequence and discards late old output an
     let f = frame(.Some("thread-steer"))
     accept_open(mut s, "thread-steer", "Initial question", "turn-old")
     let old_cmd = command_for_seq(s, "thread-steer", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", "Old provisional answer") }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", "Old provisional answer") }), f)
 
     let steer_eff = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Use bun:sqlite instead.")), f)
     let steer_cmd = first_command(steer_eff)
     // Old stream still renders before acceptance.
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", " plus pending detail") }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", " plus pending detail") }), f)
     let live_pre = match s.live.lookup("thread-steer") { .Some(l) => l.clone(), .None => { assert false; return } }
     assert anvil.chat.live_agent_text(live_pre).contains("plus pending detail")
 
@@ -86,9 +86,9 @@ test "03.05 accepted steer installs new sequence and discards late old output an
     assert !live.started
 
     // Late old packets and completion on the retired sequence are ignored.
-    let stale_eff = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", " STALE_OLD") }), f)
+    let stale_eff = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-steer", "turn-old", "itm-old", " STALE_OLD") }), f)
     assert stale_eff.len() == 0u64
-    let stale_close = anvil.chat.receive(mut s, backend(old_cmd, .Packet { seq: 1u64, event: completed_event("thread-steer", "turn-old", .Completed) }), f)
+    let stale_close = receive_and_reveal(mut s, backend(old_cmd, .Packet { seq: 1u64, event: completed_event("thread-steer", "turn-old", .Completed) }), f)
     assert command_count(stale_close) == 0u64
     let new_close_cmd = command_for_seq(s, "thread-steer", 2u64, "steer_turn")
     let _ = anvil.chat.receive(mut s, backend(new_close_cmd, .Closed { seq: 1u64, error: .None }), f)
@@ -98,11 +98,11 @@ test "03.05 accepted steer installs new sequence and discards late old output an
 
     // The accepted steer reader completes the new branch and reconciles.
     let new_cmd = command_for_seq(s, "thread-steer", 2u64, "steer_turn")
-    let _ = anvil.chat.receive(mut s, backend(new_cmd.clone(), .Packet { seq: 2u64, event: started_event("thread-steer", "turn-new") }), f)
-    let _ = anvil.chat.receive(mut s, backend(new_cmd.clone(), .Packet { seq: 2u64, event: item_started_event("thread-steer", "turn-new", "itm-new", .AgentMessage) }), f)
+    let _ = receive_and_reveal(mut s, backend(new_cmd.clone(), .Packet { seq: 2u64, event: started_event("thread-steer", "turn-new") }), f)
+    let _ = receive_and_reveal(mut s, backend(new_cmd.clone(), .Packet { seq: 2u64, event: item_started_event("thread-steer", "turn-new", "itm-new", .AgentMessage) }), f)
     let answer = "New answer after steering."
-    let _ = anvil.chat.receive(mut s, backend(new_cmd.clone(), .Packet { seq: 2u64, event: delta_event("thread-steer", "turn-new", "itm-new", answer) }), f)
-    let comp_eff = anvil.chat.receive(mut s, backend(new_cmd.clone(), .Packet { seq: 2u64, event: completed_event("thread-steer", "turn-new", .Completed) }), f)
+    let _ = receive_and_reveal(mut s, backend(new_cmd.clone(), .Packet { seq: 2u64, event: delta_event("thread-steer", "turn-new", "itm-new", answer) }), f)
+    let comp_eff = receive_and_reveal(mut s, backend(new_cmd.clone(), .Packet { seq: 2u64, event: completed_event("thread-steer", "turn-new", .Completed) }), f)
     let snap_cmd = first_command(comp_eff)
     let _ = anvil.chat.receive(mut s, backend(new_cmd, .Closed { seq: 2u64, error: .None }), f)
     let saved = anvil.chat.completed_snapshot(summary, "turn-new", "Use bun:sqlite instead.", answer)
@@ -147,7 +147,7 @@ test "03.05 stop twice targets actual turn id and false result reconciles withou
     assert anvil.chat.is_running_thread(s, "thread-stop")
 
     let cmd = command_for_seq(s, "thread-stop", 1u64, "open_turn")
-    let comp_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-stop", "turn-stop", .Interrupted) }), f)
+    let comp_eff = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-stop", "turn-stop", .Interrupted) }), f)
     let snap_cmd = first_command(comp_eff)
     let _ = anvil.chat.receive(mut s, backend(cmd, .Closed { seq: 1u64, error: .None }), f)
     let live = match s.live.lookup("thread-stop") { .Some(l) => l.clone(), .None => { assert false; return } }
@@ -206,7 +206,7 @@ test "03.05 stop during thread switch targets original thread without mutating s
 
     // Alpha completion arrives in background and refreshes alpha only.
     let alpha_cmd = command_for_seq(s, "thread-a", 1u64, "open_turn")
-    let comp_eff = anvil.chat.receive(mut s, backend(alpha_cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-a", "turn-a", .Interrupted) }), fa)
+    let comp_eff = receive_and_reveal(mut s, backend(alpha_cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-a", "turn-a", .Interrupted) }), fa)
     let alpha_snap_cmd = first_command(comp_eff)
     let saved = anvil.chat.turn_record(alpha.clone(), "turn-a", .None, "Alpha question", "Alpha interrupted answer", .Interrupted)
     let snap = anvil.contracts.ThreadSnapshot { thread: alpha, turns: [saved], active_path_turn_ids: ["turn-a"] }
@@ -224,12 +224,12 @@ test "03.05 turn ending during pending steer rejection preserves completed turn 
     let f = frame(.Some("thread-ending"))
     accept_open(mut s, "thread-ending", "Initial prompt", "turn-ending")
     let old_cmd = command_for_seq(s, "thread-ending", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-ending", "turn-ending", "itm-ending", .AgentMessage) }), f)
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-ending", "turn-ending", "itm-ending", "Partial old answer") }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-ending", "turn-ending", "itm-ending", .AgentMessage) }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-ending", "turn-ending", "itm-ending", "Partial old answer") }), f)
 
     let steer_eff = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Course correct after it ends.")), f)
     let steer_cmd = first_command(steer_eff)
-    let comp_eff = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-ending", "turn-ending", .Completed) }), f)
+    let comp_eff = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-ending", "turn-ending", .Completed) }), f)
     let snap_cmd = first_command(comp_eff)
     // Native completion was received while steer open is still waiting.
     let live = match s.live.lookup("thread-ending") { .Some(l) => l.clone(), .None => { assert false; return } }
@@ -249,7 +249,7 @@ test "03.05 lost steer response reconciles saved branch without auto resubmit an
     let f = frame(.Some("thread-lost-steer"))
     accept_open(mut s, "thread-lost-steer", "Initial slow root prompt", "turn-lost-root")
     let old_cmd = command_for_seq(s, "thread-lost-steer", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-lost-steer", "turn-lost-root", "itm-root", "Old partial before lost steer ") }), f)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-lost-steer", "turn-lost-root", "itm-root", "Old partial before lost steer ") }), f)
 
     let steer_eff = anvil.chat.update(mut s, anvil.contracts.Intent.Submit(start_request("Steer prompt lost in transit")), f)
     let steer_cmd = first_command(steer_eff)

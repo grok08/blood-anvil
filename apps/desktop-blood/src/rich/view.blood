@@ -24,11 +24,12 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
         for i in 0..s.items.len() {
             let item_key = s.items[i].key.clone()
             let source = s.items[i].source.clone()
+            let blocks = s.items[i].blocks.clone()
             let dragging = s.selection_dragging
             let lay = layout_item(mut v, s, i, width, dark, now)
             let item_style = v.style(ui.Style { bg: .Some(p.bg) })
             v.col_ctx("rich-item-${item_key}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: item_style }, lay, |mut v, lay| {
-                paint_item(mut v, item_key, source, lay, dragging, p, width)
+                paint_item(mut v, item_key, source, blocks, lay, dragging, p, width)
             })
         }
     }
@@ -77,11 +78,12 @@ pub fn view_item(s: State, item_key: str, frame: anvil.contracts.FrameContext, w
     let p = palette(dark)
     let key = s.items[i].key.clone()
     let source = s.items[i].source.clone()
+    let blocks = s.items[i].blocks.clone()
     let dragging = s.selection_dragging
     let lay = layout_item(mut v, s, i, width, dark, frame.now_seconds)
     let item_style = v.style(ui.Style { bg: .Some(p.bg), color: .Some(p.text) })
     v.col_ctx("rich-item-${key}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: item_style }, lay, |mut v, lay| {
-        paint_item(mut v, key, source, lay, dragging, p, width)
+        paint_item(mut v, key, source, blocks, lay, dragging, p, width)
     })
 }
 
@@ -89,6 +91,7 @@ priv fn paint_item(
     mut v: ui.View<anvil.contracts.Intent>,
     item_key: str,
     source: str,
+    blocks: Vec<MdBlock>,
     lay: ItemLayout,
     dragging: bool,
     p: Palette,
@@ -164,6 +167,22 @@ priv fn paint_item(
         let ctrl = "rich:copy:${item_key}"
         v.button_box("copy-${i}", b.label, .Fixed { pt: b.w }, .Fixed { pt: b.h }, btn_st, view_intent(ctrl, b.block_key))
         v.end(move sg)
+    }
+    // Use the painted citation bounds for a native focus target. The glyphs
+    // remain part of the selectable document, including across a wrapped link.
+    let rendered: Map<str, bool> = Map.new()
+    for run in lay.runs {
+        if run.link_index == NO_LINK || run.w <= 0.0 || run.h <= 0.0 { continue }
+        let link = blocks[run.block_index].links[run.link_index].clone()
+        if link.kind != .Citation { continue }
+        let target = "${run.block_index}:${run.link_index}"
+        if rendered.contains(target.clone()) { continue }
+        rendered.insert(target.clone(), true)
+        let inset = v.style(ui.Style { pad: ui.Insets { left: run.x, top: run.y, right: 0.0, bottom: 0.0 } })
+        let slot = v.open_stack("citation-${target}", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: inset })
+        let invisible = v.style(ui.Style { color: .Some(ui.Color.clear()), bg: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0) })
+        v.button_box("activate", "Source ${link.citation}", .Fixed { pt: run.w }, .Fixed { pt: run.h }, invisible, view_intent("rich:link:${item_key}", target))
+        v.end(move slot)
     }
     v.end(move g)
     v.on_input(|move ev| -> ui.Reply<anvil.contracts.Intent> {

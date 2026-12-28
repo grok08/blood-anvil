@@ -584,31 +584,51 @@ priv fn apply_live_event(mut live: LiveTurn, mut scheduler: StreamScheduler, eve
             true
         }
         .AgentMessageDelta { item_id, delta, .. } => {
-            let _index = ensure_item(mut live, item_id.clone())
+            let index = ensure_item(mut live, item_id.clone())
+            if live.items[index].kind is .None {
+                live.items[index].kind = .Some(.AgentMessage)
+                live.items[index].role = .Some(.Bubble)
+            }
             let updates = scheduler.push_prose(item_id.clone(), delta.clone(), now_secs)
             apply_updates(mut live, move updates)
             true
         }
         .AgentMessageReplace { item_id, text, .. } => {
             let index = ensure_item(mut live, item_id.clone())
+            if live.items[index].kind is .None {
+                live.items[index].kind = .Some(.AgentMessage)
+                live.items[index].role = .Some(.Bubble)
+            }
             let _discarded = scheduler.discard_prose(item_id.clone())
             live.items[index].text = text.clone()
             true
         }
         .ReasoningSummaryDelta { item_id, summary_index, delta, .. } => {
-            let _index = ensure_item(mut live, item_id.clone())
+            let index = ensure_item(mut live, item_id.clone())
+            if live.items[index].kind is .None {
+                live.items[index].kind = .Some(.ReasoningSummary)
+                live.items[index].role = .Some(.Work)
+            }
             let updates = scheduler.push_reasoning(item_id.clone(), summary_index, delta.clone())
             let _changed = apply_updates(mut live, move updates)
             true
         }
         .ToolOutputDelta { item_id, delta, .. } => {
-            let _index = ensure_item(mut live, item_id.clone())
+            let index = ensure_item(mut live, item_id.clone())
+            if live.items[index].kind is .None {
+                live.items[index].kind = .Some(.ToolCall)
+                live.items[index].role = .Some(.Work)
+            }
             let updates = scheduler.push_tool_output(item_id.clone(), delta.clone(), now_secs)
             let _changed = apply_updates(mut live, move updates)
             true
         }
         .ArtifactDelta { item_id, artifact_id, mime_type, title, delta, .. } => {
-            let _item = ensure_item(mut live, item_id.clone())
+            let item = ensure_item(mut live, item_id.clone())
+            if live.items[item].kind is .None {
+                live.items[item].kind = .Some(.Artifact)
+                live.items[item].role = .Some(.Work)
+            }
             let index = ensure_artifact(mut live, artifact_id.clone(), item_id.clone(), mime_type.clone(), title.clone())
             live.artifacts[index].content.push(delta)
             true

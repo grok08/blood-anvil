@@ -139,9 +139,9 @@ test "03.04 live answer renders before final chunk and saved snapshot replaces i
     let first_chunk = "The answer begins streaming before the final chunk arrives."
     let final_answer = "The answer begins streaming before the final chunk arrives. FINAL_TAIL"
     let cmd = command_for_seq(s, "thread-stream", 1u64, "open_turn")
-    let delta_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-stream", "turn-stream", "itm-stream", .AgentMessage) }), f)
+    let delta_eff = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-stream", "turn-stream", "itm-stream", .AgentMessage) }), f)
     assert delta_eff.len() == 0u64
-    let delta_eff2 = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-stream", "turn-stream", "itm-stream", first_chunk) }), f)
+    let delta_eff2 = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-stream", "turn-stream", "itm-stream", first_chunk) }), f)
     assert delta_eff2.len() == 0u64
     assert s.streams.len() == 1u64
     let live = match s.live.lookup("thread-stream") { .Some(l) => l.clone(), .None => { assert false; return } }
@@ -149,7 +149,7 @@ test "03.04 live answer renders before final chunk and saved snapshot replaces i
     assert live.status == .Running
     assert !live.final_status_applied
 
-    let completion_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-stream", "turn-stream", .Completed) }), f)
+    let completion_eff = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-stream", "turn-stream", .Completed) }), f)
     let snap_cmd = first_command(completion_eff)
     assert snap_cmd.op is .Snapshot
     let delta_eff3 = anvil.chat.receive(mut s, backend(cmd, .Closed { seq: 1u64, error: .None }), f)
@@ -182,13 +182,13 @@ test "03.04 stream replacement discards provisional text and corrected answer re
     let f = frame(.Some("thread-correction"))
     accept_open(mut s, "thread-correction", "Replace the draft answer", "turn-correction")
     let cmd = command_for_seq(s, "thread-correction", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-correction", "turn-correction", "itm-correction", .AgentMessage) }), f)
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-correction", "turn-correction", "itm-correction", "Provisional draft should disappear completely") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-correction", "turn-correction", "itm-correction", .AgentMessage) }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-correction", "turn-correction", "itm-correction", "Provisional draft should disappear completely") }), f)
     let live = match s.live.lookup("thread-correction") { .Some(l) => l.clone(), .None => { assert false; return } }
     assert anvil.chat.live_agent_text(live) == "Provisional draft should disappear completely"
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: replace_event("thread-correction", "turn-correction", "itm-correction", "Corrected answer") }), f)
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-correction", "turn-correction", "itm-correction", " after correction") }), f)
-    let corrected_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-correction", "turn-correction", .Completed) }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: replace_event("thread-correction", "turn-correction", "itm-correction", "Corrected answer") }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-correction", "turn-correction", "itm-correction", " after correction") }), f)
+    let corrected_eff = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-correction", "turn-correction", .Completed) }), f)
     let snap_cmd = first_command(corrected_eff)
     let live2 = match s.live.lookup("thread-correction") { .Some(l) => l.clone(), .None => { assert false; return } }
     let text = anvil.chat.live_agent_text(live2)
@@ -221,15 +221,15 @@ test "03.04 background delivery updates hidden thread without changing selection
     assert s.selected_thread == .Some("thread-b")
 
     let answer = "Alpha background answer arrives while beta stays selected."
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-a", "turn-alpha", "itm-alpha", .AgentMessage) }), fa)
-    let _ = anvil.chat.receive(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-a", "turn-alpha", "itm-alpha", answer) }), fa)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-a", "turn-alpha", "itm-alpha", .AgentMessage) }), fa)
+    let _ = receive_and_reveal(mut s, backend(old_cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-a", "turn-alpha", "itm-alpha", answer) }), fa)
     let live_alpha = match s.live.lookup("thread-a") { .Some(l) => l.clone(), .None => { assert false; return } }
     assert anvil.chat.live_agent_text(live_alpha) == answer
     assert s.selected_thread == .Some("thread-b")
     assert anvil.chat.is_running_thread(s, "thread-a")
     assert !anvil.chat.is_running_thread(s, "thread-b")
 
-    let comp_eff = anvil.chat.receive(mut s, backend(old_cmd, .Packet { seq: 1u64, event: completed_event("thread-a", "turn-alpha", .Completed) }), fa)
+    let comp_eff = receive_and_reveal(mut s, backend(old_cmd, .Packet { seq: 1u64, event: completed_event("thread-a", "turn-alpha", .Completed) }), fa)
     let snap_cmd = first_command(comp_eff)
     let saved = anvil.chat.completed_snapshot(alpha.clone(), "turn-alpha", "Alpha background question", answer)
     let _ = anvil.chat.receive(mut s, backend(snap_cmd, .Snapshot(saved)), fa)
@@ -247,10 +247,10 @@ test "03.04 delayed snapshot refresh failure keeps terminal live turn and allows
     let f = frame(.Some("thread-delay"))
     accept_open(mut s, "thread-delay", "Delay the snapshot refresh", "turn-delay")
     let cmd = command_for_seq(s, "thread-delay", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-delay", "turn-delay", "itm-delay", .AgentMessage) }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: item_started_event("thread-delay", "turn-delay", "itm-delay", .AgentMessage) }), f)
     let answer = "The streamed answer is visible before its snapshot arrives."
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-delay", "turn-delay", "itm-delay", answer) }), f)
-    let comp_eff = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-delay", "turn-delay", .Completed) }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-delay", "turn-delay", "itm-delay", answer) }), f)
+    let comp_eff = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: completed_event("thread-delay", "turn-delay", .Completed) }), f)
     let snap_cmd = first_command(comp_eff)
     let _ = anvil.chat.receive(mut s, backend(cmd, .Closed { seq: 1u64, error: .None }), f)
     assert anvil.chat.is_running_thread(s, "thread-delay") == false
@@ -278,8 +278,8 @@ test "03.04 stale snapshot reply cannot erase later reconciled state" {
     let sel_eff = anvil.chat.update(mut s, anvil.contracts.Intent.SelectThread("thread-stale"), f)
     let stale_cmd = first_command(sel_eff)
     let cmd = command_for_seq(s, "thread-stale", 1u64, "open_turn")
-    let _ = anvil.chat.receive(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-stale", "turn-fresh", "itm-fresh", "Fresh answer") }), f)
-    let comp_eff = anvil.chat.receive(mut s, backend(cmd, .Packet { seq: 1u64, event: completed_event("thread-stale", "turn-fresh", .Completed) }), f)
+    let _ = receive_and_reveal(mut s, backend(cmd.clone(), .Packet { seq: 1u64, event: delta_event("thread-stale", "turn-fresh", "itm-fresh", "Fresh answer") }), f)
+    let comp_eff = receive_and_reveal(mut s, backend(cmd, .Packet { seq: 1u64, event: completed_event("thread-stale", "turn-fresh", .Completed) }), f)
     let fresh_cmd = first_command(comp_eff)
     let fresh = anvil.chat.completed_snapshot(summary.clone(), "turn-fresh", "Fresh prompt", "Fresh answer")
     let _ = anvil.chat.receive(mut s, backend(fresh_cmd, .Snapshot(fresh)), f)
