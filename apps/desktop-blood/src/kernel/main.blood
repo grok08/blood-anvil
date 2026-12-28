@@ -23,7 +23,7 @@ priv fn data_dir() -> str needs { std.sys.Env } {
 priv fn install_dir() -> str needs { std.sys.Env } {
     let .Some(bytes) = std.os.argv0_bytes() else { return "" }
     let path = bytes.to_str() catch { std.Malformed { .. } => return "" }
-    std.path.parent(path.clone()) catch { std.NotFound {} => "" }
+    std.path.parent_in(.Windows, path.clone()) catch { std.NotFound {} => "" }
 }
 
 /// Reads saved preferences and drafts and resolves the server: environment first, then saved.
