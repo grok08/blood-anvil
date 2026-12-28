@@ -295,6 +295,9 @@ Copy-Item -LiteralPath (Join-Path $scriptDir 'README.txt') -Destination (Join-Pa
 Copy-Item -LiteralPath (Join-Path $scriptDir 'THIRD_PARTY_NOTICES.txt') -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.txt') -Force
 New-Item -ItemType Directory -Force -Path (Join-Path $stage 'licenses') | Out-Null
 Copy-Item -LiteralPath (Join-Path $repoRoot 'apps\web\public\fonts\openmono-1.001\OFL.txt') -Destination (Join-Path $stage 'licenses\OpenMono-OFL.txt') -Force
+# The desktop loads OpenMono from `fonts` next to its executable.
+New-Item -ItemType Directory -Force -Path (Join-Path $stage 'fonts') | Out-Null
+Copy-Item -Path (Join-Path $repoRoot 'apps\desktop-blood\fixtures\host\fonts\*.ttf') -Destination (Join-Path $stage 'fonts') -Force
 $bloodToolRoot = Join-Path $repoRoot 'target\blood-check'
 foreach ($pair in @(
     @('LICENSE', 'licenses\Blood-LICENSE.txt'),

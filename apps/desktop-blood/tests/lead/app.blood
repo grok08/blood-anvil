@@ -13,6 +13,14 @@ fn lead_reply(mut app: anvil.main.App, command: anvil.contracts.Command, move re
     app.handle(tick)
 }
 
+// Streamed text is paced, so run the clock until everything due is revealed.
+fn lead_drain(mut app: anvil.main.App) {
+    for _ in 0..32u64 {
+        let tick = lead_frame_intent(app)
+        app.handle(tick)
+    }
+}
+
 fn lead_chat_command(app: anvil.main.App, name: str) -> anvil.contracts.Command {
     for command in app.outbox {
         if command.owner == .Chat && command.key.operation == name { return command.clone() }
@@ -42,11 +50,13 @@ test "composer text reaches the server and the streamed answer is rendered" {
     lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .TurnStarted { thread_id: "thread-1", turn_id: "turn-1", client_message_id: "client-1", resolved_model_id: .None, escalated_from_model_id: .None, route: anvil.contracts.RouteDecision { task_type: .QuickFact, effort: .Instant, answer_shape: .ConciseDirect, needs_web_search: false, search_queries: [], needs_code_sandbox: false, memory_depth: .NoMemory, candidate_skill_names: [], should_clarify: false } } })
     lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .AgentMessageDelta { thread_id: "thread-1", turn_id: "turn-1", item_id: "item-1", delta: "Partial " } })
     let key = anvil.rich.scoped_item_key("http://127.0.0.1:3001", "thread-1", "turn-1", "item-1")
+    lead_drain(mut app)
     assert anvil.rich.item_text(app.rich, key.clone()) is .Some(partial) && partial == "Partial "
     assert app.composer.streaming
 
     lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .AgentMessageDelta { thread_id: "thread-1", turn_id: "turn-1", item_id: "item-1", delta: "answer." } })
     lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .TurnCompleted { thread_id: "thread-1", turn_id: "turn-1", status: .Completed, usage: .None, error: .None } })
+    lead_drain(mut app)
     assert anvil.rich.item_text(app.rich, key) is .Some(full) && full == "Partial answer."
     assert !app.composer.streaming
     assert app.shell.selected_thread_id is .Some(selected) && selected == "thread-1"
@@ -113,4 +123,74 @@ test "a message waits for its attachment to finish uploading" {
             assert command.key.operation != "create_thread" && command.key.operation != "open_turn"
         }
     }
+}
+
+test "a long streamed delta is revealed over several frames" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    app.handle(.Tick(0.0))
+    app.handle(anvil.composer.text_activation("hello"))
+    app.handle(anvil.composer.key_activation(.Enter, ui.Mods {}, false))
+    lead_reply(mut app, lead_chat_command(app, "create_thread"), .Thread(anvil.contracts.ThreadResponse { thread: anvil.chat.thread_summary("thread-1", "hello") }))
+    let open = lead_chat_command(app, "open_turn")
+    let seq = open.key.request_id
+    lead_reply(mut app, open.clone(), .Accepted(seq))
+    lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .TurnStarted { thread_id: "thread-1", turn_id: "turn-1", client_message_id: "client-1", resolved_model_id: .None, escalated_from_model_id: .None, route: anvil.contracts.RouteDecision { task_type: .QuickFact, effort: .Instant, answer_shape: .ConciseDirect, needs_web_search: false, search_queries: [], needs_code_sandbox: false, memory_depth: .NoMemory, candidate_skill_names: [], should_clarify: false } } })
+    lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .AgentMessageDelta { thread_id: "thread-1", turn_id: "turn-1", item_id: "item-1", delta: "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" } })
+    let key = anvil.rich.scoped_item_key("http://127.0.0.1:3001", "thread-1", "turn-1", "item-1")
+    app.handle(.Tick(app.now_seconds + 0.017))
+    assert anvil.rich.item_text(app.rich, key.clone()) is .Some(first) && first.len > 0u64 && first.len < 78u64
+    assert app.pacing()
+    lead_drain(mut app)
+    assert anvil.rich.item_text(app.rich, key) is .Some(all) && all.len == 78u64
+    assert !app.pacing()
+}
+
+test "drafts read at startup come back and edits are queued for saving" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    anvil.main.App.load_drafts(mut app, "drafts.tsv", "")
+    app.handle(.Tick(0.0))
+    app.handle(anvil.composer.text_activation("unsent"))
+    let saved: str = ""
+    for job in app.jobs {
+        if job is .SaveDrafts { path: _, write } { saved = write.content.clone() }
+    }
+    assert saved.contains("unsent")
+
+    let next = anvil.main.App.new("http://127.0.0.1:3001")
+    anvil.main.App.load_drafts(mut next, "drafts.tsv", saved)
+    next.handle(.Tick(0.0))
+    assert next.composer.draft_text == "unsent"
+}
+
+test "focus keys resolve to nodes the composed window declares" {
+    assert anvil.main.focus_id(anvil.composer.COMPOSER_INPUT_KEY) is .Some(id) && id == anvil.main.composer_input_id()
+}
+
+test "buttons that cross features reach the feature that handles them" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    app.handle(.Tick(0.0))
+
+    app.handle(.Activate { owner: .Shell, control: "open-model-picker", value: "composer" })
+    assert app.shell.model_picker_open
+
+    app.handle(.Activate { owner: .Answers, control: "open_external_url", value: "https://example.com" })
+    assert app.jobs.len() == 1u64 && app.jobs[0u64] is .OpenUrl(_)
+
+    app.handle(.Activate { owner: .Host, control: "open-artifacts", value: "" })
+    assert app.panel == .Artifacts
+}
+
+test "escape stops the running turn on screen" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    app.handle(.Tick(0.0))
+    app.handle(anvil.composer.text_activation("hello"))
+    app.handle(anvil.composer.key_activation(.Enter, ui.Mods {}, false))
+    lead_reply(mut app, lead_chat_command(app, "create_thread"), .Thread(anvil.contracts.ThreadResponse { thread: anvil.chat.thread_summary("thread-1", "hello") }))
+    let open = lead_chat_command(app, "open_turn")
+    let seq = open.key.request_id
+    lead_reply(mut app, open.clone(), .Accepted(seq))
+    lead_reply(mut app, open.clone(), .Packet { seq: seq, event: .TurnStarted { thread_id: "thread-1", turn_id: "turn-1", client_message_id: "client-1", resolved_model_id: .None, escalated_from_model_id: .None, route: anvil.contracts.RouteDecision { task_type: .QuickFact, effort: .Instant, answer_shape: .ConciseDirect, needs_web_search: false, search_queries: [], needs_code_sandbox: false, memory_depth: .NoMemory, candidate_skill_names: [], should_clarify: false } } })
+    let before = app.outbox.len()
+    app.handle(.Activate { owner: .Preferences, control: anvil.preferences.CONTROL_KEY_ESCAPE.clone(), value: "" })
+    assert app.outbox.len() > before
 }

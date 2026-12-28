@@ -231,7 +231,7 @@ priv fn map_run_src_end(run: Run, display_off: u64) -> u64 {
 
 priv fn run_font(run: Run, base_pt: f32, force_bold: bool, mono: bool) -> ui.Font {
     let face: u8 = if mono || run.flags.code {
-        ui.FACE_MONO
+        anvil.host.FACE_OPENMONO_REGULAR
     } else if run.flags.bold || force_bold {
         ui.FACE_BOLD
     } else if run.flags.italic {
@@ -612,7 +612,7 @@ priv fn layout_code_card(
     let lh = line_height_base(code_pt)
     // Header label.
     let lang_label = if block.open { "${block.language} · streaming" } else { block.language.clone() }
-    let hfont = ui.Font.sized(11.0, ui.FACE_MONO)
+    let hfont = ui.Font.sized(11.0, anvil.host.FACE_OPENMONO_REGULAR)
     let hw = v.measure_text(lang_label, hfont)
     push_laid(mut out, lang_label, pad_x + 10.0, y0 + 6.0, hw, 18.0, block.start, block.start, block_index, NO_LINK, hfont, p.muted, false, false, false, false, mut rects, p)
     // Measure code height first by running placement into scratch? We place directly
@@ -669,7 +669,7 @@ priv fn layout_fallback_card(
         if block.open { "mermaid · source (streaming)" }
         else { "mermaid · source fallback" }
     }
-    let hfont = ui.Font.sized(11.0, ui.FACE_MONO)
+    let hfont = ui.Font.sized(11.0, anvil.host.FACE_OPENMONO_REGULAR)
     let hw = v.measure_text(label, hfont)
     push_laid(mut out, label, pad_x + 10.0, y0 + 5.0, hw, 18.0, block.start, block.start, block_index, NO_LINK, hfont, p.warning, false, false, false, false, mut rects, p)
     let synthetic: Vec<Run> = []
@@ -841,7 +841,7 @@ priv fn layout_mermaid(
         if text.len() == 0u64 { continue }
         let fs = scene.labels[li].font
         let pt = std.num.clamp<f32>(fs.size_pt * scale, 7.0, 18.0)
-        let face: u8 = if fs.mono { ui.FACE_MONO } else if fs.weight >= 600u16 { ui.FACE_BOLD } else if fs.weight >= 500u16 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
+        let face: u8 = if fs.mono { anvil.host.FACE_OPENMONO_REGULAR } else if fs.weight >= 600u16 { ui.FACE_BOLD } else if fs.weight >= 500u16 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }
         let ualign: ui.TextAlign = match scene.labels[li].align {
             .Left => ui.TextAlign.Left
             .Center => ui.TextAlign.Center
@@ -907,7 +907,7 @@ priv fn layout_math_block(
         border_w: 1.0
         border_color: p.border
     })
-    let cap_font = ui.Font.sized(11.0, ui.FACE_MONO)
+    let cap_font = ui.Font.sized(11.0, anvil.host.FACE_OPENMONO_REGULAR)
     let cap_w = v.measure_text("math", cap_font)
     push_laid(mut out, "math".clone(), pad_x + 10.0, y0 + 5.0, cap_w, 18.0, block.start, block.start, block_index, NO_LINK, cap_font, p.muted, false, false, false, false, mut rects, p)
     let baseline = y0 + header_h + 4.0 + mb.ascent
@@ -1090,7 +1090,9 @@ pub fn layout_item(
     let nblocks = s.items[item_i].blocks.len()
     for bi in 0..nblocks {
         let block = s.items[item_i].blocks[bi].clone()
-        let indent_px = block_indent_px(block)
+        // A list marker takes its own column so the item text never overlaps it.
+        let marker_px: f32 = if block.marker.len() > 0u64 { v.measure_text(block.marker, ui.Font.sized(13.0, ui.FACE_MEDIUM)) + 6.0 } else { 0.0 }
+        let indent_px = block_indent_px(block) + marker_px
         let avail_w = if content_w - indent_px > 80.0 { content_w - indent_px } else { 80.0 }
         let x0 = pad_x + indent_px
         let quote_start = rects.len()
@@ -1145,7 +1147,7 @@ pub fn layout_item(
         if block.marker.len() > 0u64 {
             let mfont = ui.Font.sized(13.0, ui.FACE_MEDIUM)
             let mw = v.measure_text(block.marker, mfont)
-            push_laid(mut runs, block.marker.clone(), pad_x + indent_px, cur_y, mw, 20.0, block.start, block.start, bi, NO_LINK, mfont, p.muted, false, false, false, false, mut rects, p)
+            push_laid(mut runs, block.marker.clone(), pad_x + block_indent_px(block), cur_y, mw, 20.0, block.start, block.start, bi, NO_LINK, mfont, p.muted, false, false, false, false, mut rects, p)
         }
         if block.quote_depth > 0u64 {
             for k in quote_start..quote_end { rects[k].h = bh }

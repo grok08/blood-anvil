@@ -486,13 +486,16 @@ priv fn render_work(
 priv fn render_answer_items(
     mut v: ui.View<anvil.contracts.Intent>,
     turn: TurnAnswer,
-    st: Styles
+    st: Styles,
+    answer: |str, str, mut ui.View<anvil.contracts.Intent>| -> bool from { answer },
 ) {
     let ordered = ordered_items(turn)
     for i in 0..ordered.len() {
         let item = ordered[i].clone()
         if item.kind is .Some(.AgentMessage) && item.text.len() > 0 {
-            render_answer_item(mut v, turn.clone(), item, st)
+            if !answer(turn.turn_id.clone(), item.id.clone(), mut v) {
+                render_answer_item(mut v, turn.clone(), item, st)
+            }
         }
     }
 }
@@ -834,7 +837,8 @@ priv fn render_turn(
     mut v: ui.View<anvil.contracts.Intent>,
     turn: TurnAnswer,
     p: Palette,
-    st: Styles
+    st: Styles,
+    answer: |str, str, mut ui.View<anvil.contracts.Intent>| -> bool from { answer },
 ) {
     let thread_id = turn.thread_id.clone()
     let turn_id = turn.turn_id.clone()
@@ -847,7 +851,7 @@ priv fn render_turn(
             render_work(mut v, turn.clone(), p, st)
         }
         render_approvals(mut v, turn.clone(), p, st)
-        render_answer_items(mut v, turn.clone(), st)
+        render_answer_items(mut v, turn.clone(), st, answer)
         render_sources(s, mut v, turn.clone(), p, st)
         render_action_row(s, frame, mut v, turn.clone(), p, st)
     }
@@ -856,13 +860,24 @@ priv fn render_turn(
 /// Feature entry: draw all answer turns for the selected conversation. Pure
 /// render; host/platform calls are never made from this function.
 pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    view_with(s, frame, mut v, |_turn_id, _item_id, mut v| { false })
+}
+
+/// Draws the answers with a caller-supplied renderer for answer text. An item the
+/// renderer declines is drawn as plain prose with citation buttons.
+pub fn view_with(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    mut v: ui.View<anvil.contracts.Intent>,
+    answer: |str, str, mut ui.View<anvil.contracts.Intent>| -> bool from { answer },
+) {
     let p = palette(frame.dark)
     let st = make_styles(mut v, p)
     v.col(root_key(), ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: st.root }) { mut v =>
         v.scroll("answers-transcript", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
             let turns = visible_turns(s)
             for i in 0..turns.len() {
-                render_turn(s, frame, mut v, turns[i].clone(), p, st)
+                render_turn(s, frame, mut v, turns[i].clone(), p, st, answer)
             }
         }
     }

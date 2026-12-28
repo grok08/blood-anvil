@@ -370,7 +370,8 @@ priv fn view_topbar(s: State, frame: anvil.contracts.FrameContext, dark: bool, m
         } else {
             v.col(STATUS_REGION_KEY, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 6.0), style: status_style }) { mut v =>
                 v.text("connection-indicator", connection_label(s), connection_style)
-                let show_details = frame.width >= 640.0 && frame.height >= 520.0
+                // Connection details only matter while something is wrong.
+                let show_details = frame.width >= 640.0 && frame.height >= 520.0 && connection_label(s) != "Connection: Connected"
                 if show_details {
                     v.text("connection-server", server_label(s), caption_style)
                     v.text("status-health", health_label(s), caption_style)

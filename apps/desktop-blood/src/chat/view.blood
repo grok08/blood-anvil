@@ -13,6 +13,9 @@ fn render_items(
         if item.text.len() == 0u64 { continue }
         if item.kind == .AgentMessage {
             answer(turn_id, item.id, item.text, mut v)
+        } else if item.kind == .Artifact {
+            // The source belongs in the artifact card, not the transcript.
+            v.button("timeline-artifact-${item.id}", "Open artifact", anvil.contracts.Intent.Activate { owner: .Host, control: "open-artifacts", value: "" })
         } else {
             v.text("timeline-item-${item.id}", item.text.clone(), ui.StyleId.none())
         }
@@ -134,6 +137,8 @@ fn render_saved(
                 if item.kind == .UserMessage { continue }
                 if item.kind == .AgentMessage && item.content.text.len() > 0u64 {
                     answer(turn_id, item.id, item.content.text, mut v)
+                } else if item.kind == .Artifact {
+                    v.button("timeline-artifact-${item.id}", "Open artifact", anvil.contracts.Intent.Activate { owner: .Host, control: "open-artifacts", value: "" })
                 } else if item.content.text.len() > 0u64 {
                     v.text("timeline-item-${item.id}", item.content.text.clone(), ui.StyleId.none())
                 }

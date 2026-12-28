@@ -263,7 +263,7 @@ test "incomplete unknown missing and live html artifacts stay inert until comple
     let found_doctype_token = false
     let ti: u64 = 0u64
     while ti < token_limit {
-        let tpath = html_path(thread.clone(), turn.clone(), "art-valid".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-valid".clone()), anvil.artifacts.html_source_key(valid_prefix.clone()), "${valid_prefix}-html-token-${ti}".clone()])
+        let tpath = html_path(thread.clone(), turn.clone(), "art-valid".clone(), [anvil.artifacts.preview_key(thread.clone(), turn.clone(), "art-valid".clone()), anvil.artifacts.html_source_key(valid_prefix.clone()), "${valid_prefix}-html-line-0".clone(), "${valid_prefix}-html-token-${ti}".clone()])
         if std.text.lower(w.a11y.speak(tpath.clone())).contains("doctype") { found_doctype_token = true }
         ti += 1u64
     }

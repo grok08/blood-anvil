@@ -11,6 +11,7 @@ import {
   type ModelStreamExecutor,
   type ModelStreamMessage,
   type TurnMcpClient,
+  type TurnResearcher,
 } from "../../../packages/engine/src/index.ts";
 import { createMemoryCurator } from "../../../packages/memory/src/index.ts";
 import { createModelGateway } from "../../../packages/models/src/index.ts";
@@ -111,6 +112,79 @@ const streamExecutor: ModelStreamExecutor = (req) => {
       yield { type: "text-delta", text: "Fast completed answer for the second thread." };
       return;
     }
+    if (lastUser.includes("CHART_TURN")) {
+      yield {
+        type: "text-delta",
+        text: [
+          "Here is the chart.",
+          "",
+          "```anvil-chart",
+          JSON.stringify({
+            type: "bar",
+            title: "Fixture sales",
+            xLabel: "Quarter",
+            yLabel: "Units",
+            data: [
+              { x: "Q1", y: 12 },
+              { x: "Q2", y: 30 },
+              { x: "Q3", y: 21 },
+            ],
+          }),
+          "```",
+        ].join("\n"),
+      };
+      return;
+    }
+    if (lastUser.includes("SVG_TURN")) {
+      yield {
+        type: "text-delta",
+        text: '```svg\n<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="#2b66c4"/><circle cx="60" cy="40" r="24" fill="#fff"/></svg>\n```',
+      };
+      return;
+    }
+    if (lastUser.includes("HTML_TURN")) {
+      yield { type: "text-delta", text: "```html\n<!doctype html><html><head><title>Demo</title></head><body><h1>Demo</h1><script>fetch('https://example.com/x')</script></body></html>\n```" };
+      return;
+    }
+    if (lastUser.includes("SOURCE_TURN")) {
+const search = req.tools?.["web_search"]?.execute as unknown as
+        | ((input: { queries: string[] }, options: { toolCallId: string; messages: []; abortSignal: AbortSignal }) => Promise<unknown>)
+        | undefined;
+      if (search) {
+        await search({ queries: ["fixture release notes"] }, { toolCallId: "tc_fixture_search", messages: [], abortSignal: req.abortSignal });
+      }
+      yield { type: "text-delta", text: "The first note is confirmed [1] and the second adds detail [2]." };
+      return;
+    }
+    if (lastUser.includes("RICH_TURN")) {
+      yield {
+        type: "text-delta",
+        text: [
+          "# Heading",
+          "",
+          "Some **bold**, *italic*, `inline code` and a [link](https://example.com).",
+          "",
+          "| Name | Value |",
+          "| --- | --- |",
+          "| alpha | 1 |",
+          "| beta | 2 |",
+          "",
+          "```ts",
+          "const answer: number = 42;",
+          "```",
+          "",
+          "$$E = mc^2$$",
+          "",
+          "```mermaid",
+          "graph TD; A-->B; B-->C;",
+          "```",
+          "",
+          "- first",
+          "- second",
+        ].join("\n"),
+      };
+      return;
+    }
     if (lastUser.includes("SLOW_TURN")) {
       yield { type: "reasoning-delta", text: "Planning slow fixture turn." };
       yield { type: "text-delta", text: "Slow partial answer before " };
@@ -175,7 +249,31 @@ const streamExecutor: ModelStreamExecutor = (req) => {
   };
 };
 
-const engine = new TurnEngine({ gateway, skills, memory, mcp, streamExecutor });
+// Canned sources so citation and source views can be exercised without a network.
+const researcher: TurnResearcher = {
+  providerName: "fixture-search",
+  async research() {
+    const sources = [1, 2].map((id) => ({
+      source: {
+        id,
+        url: `https://example.com/release-${id}`,
+        title: `Fixture source ${id}`,
+        domain: "example.com",
+        snippet: `Release note ${id} from the fixture.`,
+        extractedChars: 40,
+        kind: "web" as const,
+      },
+      markdown: `Release note ${id} from the fixture.`,
+    }));
+    return {
+      sources,
+      attempts: [],
+      evidencePromptBlock: sources.map((s) => `[${s.source.id}] ${s.source.title}\n${s.markdown}`).join("\n\n"),
+    };
+  },
+};
+
+const engine = new TurnEngine({ gateway, skills, memory, mcp, streamExecutor, researcher });
 const app = createAnvilServerApp({
   repo,
   engine,

@@ -2,6 +2,9 @@ namespace anvil.main
 
 // Application entry: the native window loop and its worker pool.
 
+const DRAFTS_FILE: str = "drafts.tsv"
+const MAX_DRAFTS_BYTES: u64 = 1_048_576u64
+
 pub fn server_url() -> str needs { std.sys.Env } {
     match std.sys.Env.var_non_empty(anvil.contracts.SERVER_ENV_VAR) {
         .Some(url) => url
@@ -9,21 +12,47 @@ pub fn server_url() -> str needs { std.sys.Env } {
     }
 }
 
-/// Reads saved preferences and resolves the server: environment first, then saved.
-priv fn start_app() -> App needs { std.sys.Env, std.sys.Fs } {
-    let env = std.sys.Env.var_non_empty(anvil.contracts.SERVER_ENV_VAR)
-    let path = match std.sys.Env.var_non_empty("LOCALAPPDATA") {
-        .Some(dir) => anvil.preferences.preferences_path(std.path.join(dir, anvil.preferences.PREFERENCES_DIR_ID))
+priv fn data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("LOCALAPPDATA") {
+        .Some(dir) => std.path.join(dir, anvil.preferences.PREFERENCES_DIR_ID)
         .None => ""
     }
+}
+
+/// The directory holding the executable, where an installed package keeps its server and fonts.
+priv fn install_dir() -> str needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() { return "" }
+    std.path.parent(args[0]) catch { std.NotFound {} => "" }
+}
+
+/// Reads saved preferences and drafts and resolves the server: environment first, then saved.
+priv fn start_app() -> App needs { std.sys.Env, std.sys.Fs } {
+    let env = std.sys.Env.var_non_empty(anvil.contracts.SERVER_ENV_VAR)
+    let dir = data_dir()
     let app = App.new(server_url())
-    if path.is_empty() { return app }
+    if dir.is_empty() { return app }
+    let path = anvil.preferences.preferences_path(dir.clone())
     let loaded = anvil.preferences.load_preferences_file(path.clone())
     match anvil.preferences.resolve_startup_server(.None, env, loaded.preferences.server_url.clone()) {
         .Ok(resolved) => App.load_preferences(mut app, path, loaded, resolved)
         .Err(_) => app.notice = .Some("The configured server address is not valid.")
     }
+    let drafts = std.path.join(dir, DRAFTS_FILE)
+    App.load_drafts(mut app, drafts.clone(), read_drafts(drafts))
     app
+}
+
+priv fn read_drafts(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, MAX_DRAFTS_BYTES)?
+        match try bytes.to_str() {
+            .Ok(text) => text.clone()
+            .Err(_) => ""
+        }
+    } catch {
+        std.sys.IoError { .. } => ""
+    }
 }
 
 /// The environment for child dialogs; workers cannot read it themselves.
@@ -37,9 +66,42 @@ priv fn dialog_environment() -> Vec<str> needs { std.sys.Env } {
     entries
 }
 
+/// An installed package owns its local server unless another one is configured.
+priv fn managed_config(app: App) -> Option<anvil.release.ServerConfig> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty(anvil.contracts.SERVER_ENV_VAR) is .Some(_) { return .None }
+    if app.server != anvil.contracts.default_server_url() { return .None }
+    let data = data_dir()
+    if data.is_empty() { return .None }
+    match anvil.release.lookup_installation(install_dir()) {
+        .Installed(package) => {
+            try {
+                .Some(anvil.release.ServerConfig.for_app_data(package, anvil.release.MANAGED_ORIGIN, data)?)
+            } catch {
+                anvil.release.ManagedError { .. } => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn start_managed(mut app: App) -> Option<anvil.release.Supervisor> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let .Some(config) = managed_config(app) else { return .None }
+    let supervisor = anvil.release.new_supervisor(config)
+    anvil.release.start(mut supervisor)
+    let status = anvil.release.status(supervisor)
+    if status.kind == .Ready {
+        app.server = status.origin.clone()
+    } else {
+        app.notice = .Some(status.message.clone())
+    }
+    .Some(move supervisor)
+}
+
 pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost } {
     let app = start_app()
+    let owned = start_managed(mut app)
     let environment = dialog_environment()
+    let fonts_dir = std.path.join(install_dir(), "fonts")
     let server = app.server.clone()
     let commands = std.sync.Channel.new<anvil.contracts.Command>(0u64)
     let replies = std.sync.Channel.new<anvil.contracts.BackendMsg>(0u64)
@@ -51,7 +113,7 @@ pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.s
         let third = fork { serve(commands, replies, server.clone()) }
         let fourth = fork { serve(commands, replies, server.clone()) }
         let host = fork { serve_host(jobs, results, environment.clone()) }
-        let result = window_loop(move app, commands, replies, jobs, results)
+        let result = window_loop(move app, fonts_dir, commands, replies, jobs, results)
         commands.close()
         jobs.close()
         // Wakes workers blocked on an open turn stream so the window can exit.
@@ -67,11 +129,27 @@ pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.s
     std.sync.Channel.release(move replies)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move results)
+    match move owned {
+        .Some(supervisor) => anvil.release.close(move supervisor)
+        .None => {}
+    }
     code
+}
+
+/// Registers OpenMono from the package or the source tree, else a system monospace face.
+priv fn load_fonts(mut sh: ui.Window, fonts_dir: str) needs { ui.WindowHost, std.sys.Fs } {
+    for ix in 0..anvil.host.openmono_face_count() {
+        let face = anvil.host.openmono_face(ix)
+        let packaged = std.path.join(fonts_dir, face.file_name)
+        let path = if anvil.host.file_exists(packaged.clone()) { Option<str>.Some(packaged) } else { anvil.host.resolve_font_path(face.file_name) }
+        let loaded = if path is .Some(found) { sh.font(face.face, found, face.window_weight) } else { false }
+        if !loaded { let _ = sh.font(face.face, "Consolas", face.window_weight) }
+    }
 }
 
 priv fn window_loop(
     move start: App,
+    fonts_dir: str,
     commands: std.sync.Channel<anvil.contracts.Command>,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     jobs: std.sync.Channel<HostJob>,
@@ -93,14 +171,30 @@ priv fn window_loop(
         },
     )
     if !sh.is_open() { return 2u8 }
+    load_fonts(mut sh, fonts_dir)
     let w = ui.Scene.open<anvil.contracts.Intent>(SCENE_CAPACITY, anvil.host.WINDOW_WIDTH, anvil.host.WINDOW_HEIGHT)
     let started = std.sys.Clock.now()
     let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, anvil.host.zero_host_event())
     let _ = w.step_host_with(app, mut sh, app_draw)
     ui.dispatch_with(mut w, mut app, .Tick(0.0), app_draw, app_on)
     let ticked = 0.0
+    let scale = 100u64
+    let scrolled = 0u64
+    let bottom: f32 = 0.0
+    let settle = false
     loop {
         flush(mut app, commands, jobs, sh.host_handle())
+        if anvil.composer.take_paste_request(mut app.composer) {
+            if sh.clipboard_read() is .Some(text) {
+                App.paste(mut app, text)
+                ui.dispatch_with(mut w, mut app, .Tick(app.now_seconds), app_draw, app_on)
+            }
+        }
+        let wanted_scale = app.preferences.preferences.text_scale_percent
+        if wanted_scale != scale {
+            scale = wanted_scale
+            let _ = sh.set_ui_scale(scale * 10u64)
+        }
         let next_dark = app.frame().dark
         if next_dark != dark {
             dark = next_dark
@@ -112,8 +206,40 @@ priv fn window_loop(
             let _ = ui.Window.present(mut sh, mut w, kind, active)
         }
         if w.quit { break }
+
+        // Keep the transcript pinned to new text until the reader scrolls away.
+        let transcript = transcript_id(app.chat.selected_thread.clone().unwrap_or(""))
+        if settle {
+            bottom = w.scroll_of(transcript)
+            settle = false
+        }
+        if app.follow && app.revision != scrolled && app.panel == .Chat && !app.shell.model_picker_open {
+            scrolled = app.revision
+            let column = main_width(app, app.frame())
+            w.input_with(mut app, .Wheel { x: app.width - column * 0.5, y: app.height * 0.4, dy: 1000000.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: true }, app_draw, app_on)
+            settle = true
+            continue
+        }
+
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+        for i in 0..32u64 { into[i] = anvil.host.zero_host_event() }
         if !sh.poll_inputs_with(16u64, mut into, mut w, mut app, ui.OutlineText {}, app_draw, app_on) { break }
+        let wheeled = false
+        for i in 0..32u64 {
+            let event = into[i]
+            if event.kind == ui.engine.EV_SCROLL { wheeled = true }
+            if event.kind == ui.engine.EV_RESIZE {
+                app.width = event.a.to_f32() / 16.0
+                app.height = event.b.to_f32() / 16.0
+            }
+        }
+        if wheeled && app.panel == .Chat {
+            let follow = w.scroll_of(transcript) >= bottom - 2.0
+            if follow != app.follow {
+                app.follow = follow
+                ui.dispatch_with(mut w, mut app, .Tick(app.now_seconds), app_draw, app_on)
+            }
+        }
         let received: u64 = 0u64
         while received < 64u64 {
             match replies.try_recv() {
@@ -132,10 +258,13 @@ priv fn window_loop(
         }
         let now = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
         // Device-flow polling and copy feedback need a clock even when idle.
-        if received > 0u64 || hosted > 0u64 || now - ticked >= 0.5 {
+        if received > 0u64 || hosted > 0u64 || app.pacing() || now - ticked >= 0.5 {
             ticked = now
             ui.dispatch_with(mut w, mut app, .Tick(now), app_draw, app_on)
         }
+    }
+    if anvil.composer.flush_draft_write(mut app.composer) is .Some(write) {
+        if !app.drafts_file.is_empty() { let _ = write_drafts(app.drafts_file.clone(), write.content.clone()) }
     }
     sh.close()
     w.close()

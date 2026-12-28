@@ -19,36 +19,7 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
         v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true }, view_intent("rich:select_all_focused", ""))
         v.key(ui.KeyIn.Escape, ui.Mods {}, view_intent("rich:dismiss", ""))
 
-        // Explicit confirmation for external HTTP(S) navigation.
-        if s.pending_external is .Some(pending) {
-            let banner_st = v.style(ui.Style {
-                bg: .Some(p.surface)
-                border_w: 1.0
-                border: .Some(p.border)
-                radius: 8.0
-                pad: ui.Insets.all(10.0)
-            })
-            let btext_st = v.style(ui.Style {
-                color: .Some(p.text)
-                font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-            })
-            v.col("rich-external-banner", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: banner_st }) { mut v =>
-                let msg = "Open external link? ${pending.label} (${pending.url})"
-                v.text_box("rich-external-text", msg, .Fill, .Hug, btext_st)
-                v.row("rich-external-actions", ui.Box { gap: 8.0, h: .Hug }) { mut v =>
-                    let btn_st = v.style(ui.Style {
-                        bg: .Some(p.bg)
-                        border_w: 1.0
-                        border: .Some(p.border)
-                        color: .Some(p.link)
-                        radius: 5.0
-                        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
-                    })
-                    v.button_box("rich-external-open", "Open external link", .Hug, .Hug, btn_st, view_intent("rich:confirm_external", ""))
-                    v.button_box("rich-external-cancel", "Cancel", .Hug, .Hug, btn_st, view_intent("rich:cancel_external", ""))
-                }
-            }
-        }
+        external_banner(s, frame, mut v)
 
         for i in 0..s.items.len() {
             let item_key = s.items[i].key.clone()
@@ -59,6 +30,42 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
             v.col_ctx("rich-item-${item_key}", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: item_style }, lay, |mut v, lay| {
                 paint_item(mut v, item_key, source, lay, dragging, p, width)
             })
+        }
+    }
+}
+
+/// The confirmation shown before an external link opens. A transcript that draws
+/// items one by one calls this itself.
+pub fn external_banner(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let p = palette(frame.dark)
+    // Explicit confirmation for external HTTP(S) navigation.
+    if s.pending_external is .Some(pending) {
+        let banner_st = v.style(ui.Style {
+            bg: .Some(p.surface)
+            border_w: 1.0
+            border: .Some(p.border)
+            radius: 8.0
+            pad: ui.Insets.all(10.0)
+        })
+        let btext_st = v.style(ui.Style {
+            color: .Some(p.text)
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        })
+        v.col("rich-external-banner", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: banner_st }) { mut v =>
+            let msg = "Open external link? ${pending.label} (${pending.url})"
+            v.text_box("rich-external-text", msg, .Fill, .Hug, btext_st)
+            v.row("rich-external-actions", ui.Box { gap: 8.0, h: .Hug }) { mut v =>
+                let btn_st = v.style(ui.Style {
+                    bg: .Some(p.bg)
+                    border_w: 1.0
+                    border: .Some(p.border)
+                    color: .Some(p.link)
+                    radius: 5.0
+                    font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                })
+                v.button_box("rich-external-open", "Open external link", .Hug, .Hug, btn_st, view_intent("rich:confirm_external", ""))
+                v.button_box("rich-external-cancel", "Cancel", .Hug, .Hug, btn_st, view_intent("rich:cancel_external", ""))
+            }
         }
     }
 }

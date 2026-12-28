@@ -10,6 +10,7 @@ pub enum HostJob {
     ArtifactDialog(anvil.artifacts.ExportDialogRequest)
     ArtifactWrite(anvil.artifacts.ExportWriteJob)
     SavePreferences { path: str, pending: anvil.preferences.PendingSave }
+    SaveDrafts { path: str, write: anvil.composer.DraftWrite }
 }
 
 pub enum HostResult {
@@ -17,6 +18,7 @@ pub enum HostResult {
     ArtifactDialog { id: u64, path: Option<str> }
     ArtifactWritten { job: anvil.artifacts.ExportWriteJob, result: anvil.artifacts.ExportWriteResult }
     PreferencesSaved { revision: u64, error: Option<str> }
+    DraftsSaved { revision: u64, error: Option<str> }
     Notice(str)
 }
 
@@ -98,6 +100,20 @@ priv fn run_job(job: HostJob, environment: Vec<str>, results: std.sync.Channel<H
             }
             report(results, .PreferencesSaved { revision: pending.revision, error: error })
         }
+        .SaveDrafts { path, write } => {
+            report(results, .DraftsSaved { revision: write.revision, error: write_drafts(path, write.content.clone()) })
+        }
+    }
+}
+
+pub fn write_drafts(path: str, content: str) -> Option<str> needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { std.NotFound {} => "" }
+    try {
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(content))?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("Could not save the draft: ${std.sys.IoKind.message(kind)}")
     }
 }
 
