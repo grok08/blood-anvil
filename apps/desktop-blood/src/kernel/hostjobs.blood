@@ -33,33 +33,35 @@ pub fn serve_host(
     jobs: std.sync.Channel<HostJob>,
     results: std.sync.Channel<HostResult>,
     environment: Vec<str>,
-) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    wake_host: u64,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, WindowWake } {
     loop {
         let job = try jobs.recv()
         match job {
-            .Ok(next) => run_job(next, environment, results)
+            .Ok(next) => run_job(next, environment, results, wake_host)
             .Err(_) => break
         }
     }
 }
 
-priv fn report(results: std.sync.Channel<HostResult>, move result: HostResult) {
+priv fn report(results: std.sync.Channel<HostResult>, wake_host: u64, move result: HostResult) needs { WindowWake } {
     let _ = results.send(move result)
+    wake_window(wake_host)
 }
 
-priv fn run_job(job: HostJob, environment: Vec<str>, results: std.sync.Channel<HostResult>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+priv fn run_job(job: HostJob, environment: Vec<str>, results: std.sync.Channel<HostResult>, wake_host: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, WindowWake } {
     match job {
         .PickFiles => {
             match run_dialog(PICK_SCRIPT, "", environment) {
-                .Ok(lines) => report(results, .Picked(lines))
-                .Err(message) => report(results, .Notice(message))
+                .Ok(lines) => report(results, wake_host, .Picked(lines))
+                .Err(message) => report(results, wake_host, .Notice(message))
             }
         }
         .OpenUrl(url) => {
             if !(url.starts_with("https://") || url.starts_with("http://")) {
-                report(results, .Notice("Only web links can be opened."))
+                report(results, wake_host, .Notice("Only web links can be opened."))
             } else if !open_url(url) {
-                report(results, .Notice("Could not open the link."))
+                report(results, wake_host, .Notice("Could not open the link."))
             }
         }
         .SaveFile { suggested, bytes } => {
@@ -73,35 +75,35 @@ priv fn run_job(job: HostJob, environment: Vec<str>, results: std.sync.Channel<H
                         } catch {
                             std.sys.IoError { .. } => false
                         }
-                        report(results, .Notice(if saved { "Saved ${path}" } else { "Could not write ${path}" }))
+                        report(results, wake_host, .Notice(if saved { "Saved ${path}" } else { "Could not write ${path}" }))
                     }
                 }
-                .Err(message) => report(results, .Notice(message))
+                .Err(message) => report(results, wake_host, .Notice(message))
             }
         }
         .ArtifactDialog(request) => {
             let chosen: Option<str> = match run_dialog(SAVE_SCRIPT, request.suggested_name.clone(), environment) {
                 .Ok(lines) => if lines.is_empty() { .None } else { .Some(lines[0].clone()) }
                 .Err(message) => {
-                    report(results, .Notice(message))
+                    report(results, wake_host, .Notice(message))
                     .None
                 }
             }
-            report(results, .ArtifactDialog { id: request.id, path: chosen })
+            report(results, wake_host, .ArtifactDialog { id: request.id, path: chosen })
         }
         .ArtifactWrite(write) => {
             let outcome = anvil.artifacts.write_export_file(write.path.clone(), write.content.clone(), write.overwrite)
-            report(results, .ArtifactWritten { job: write.clone(), result: outcome })
+            report(results, wake_host, .ArtifactWritten { job: write.clone(), result: outcome })
         }
         .SavePreferences { path, pending } => {
             let error: Option<str> = match anvil.preferences.save_preferences_file(path, pending.preferences.clone()) {
                 .Ok(_) => .None
                 .Err(message) => .Some(message.clone())
             }
-            report(results, .PreferencesSaved { revision: pending.revision, error: error })
+            report(results, wake_host, .PreferencesSaved { revision: pending.revision, error: error })
         }
         .SaveDrafts { path, write } => {
-            report(results, .DraftsSaved { revision: write.revision, error: write_drafts(path, write.content.clone()) })
+            report(results, wake_host, .DraftsSaved { revision: write.revision, error: write_drafts(path, write.content.clone()) })
         }
     }
 }

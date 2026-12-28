@@ -571,3 +571,77 @@ test "stream closed errors fail unfinished turns and natural close keeps complet
     assert !state.runtime.is_request_active(natural.key.request_id)
     assert state.next_deadline().is_none()
 }
+
+test "mailbox enforces byte bounds and reserves capacity for control replies" {
+    let key = anvil.contracts.RequestKey {
+        scope: anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 1 },
+        request_id: 7,
+        operation: "stream",
+        entity: "turn-7",
+    }
+    let delta = rt_msg(key.clone(), .Chat, .Packet { seq: 1, event: rt_delta("t1", "trn1", "itm1", "012345678901234567890123456789") })
+    let accepted = rt_msg(key.clone(), .Chat, .Accepted(7))
+    let closed = rt_msg(key.clone(), .Chat, .Closed { seq: 1, error: .None })
+    let box_cap = anvil.runtime.Mailbox.with_limits(4, 10_000, 2)
+    assert box_cap.try_push(delta)
+    assert box_cap.try_push(delta)
+    // Reserve holds last 2 slots exclusively for control replies.
+    assert !box_cap.try_push(delta)
+    assert box_cap.len() == 2
+    assert box_cap.queued_bytes() > 0
+    assert box_cap.try_push(accepted)
+    assert box_cap.try_push(closed)
+    assert box_cap.len() == 4
+    assert !box_cap.try_push(closed)
+    let _ = box_cap.drain(4)
+    assert box_cap.queued_bytes() == 0
+
+    // Byte bound rejects bulk delta when budget is full while allowing control reply headroom.
+    let single_bytes = anvil.runtime.backend_msg_bytes(delta)
+    let box_bytes = anvil.runtime.Mailbox.with_limits(16, single_bytes, 2)
+    assert box_bytes.try_push(delta)
+    assert !box_bytes.try_push(delta)
+    assert box_bytes.try_push(closed)
+}
+
+test "command queue reserves priority capacity for stop steer and approve" {
+    let q = anvil.runtime.CommandQueue.with_limits(2, 10_000, 2)
+    let scope = anvil.contracts.Scope { server: "http://127.0.0.1:3001", generation: 1, thread_id: .Some("t1") }
+    let health = anvil.contracts.Command {
+        key: anvil.contracts.RequestKey { scope: scope.clone(), request_id: 1, operation: "health", entity: "health" },
+        owner: .Shell,
+        op: .Health,
+    }
+    let stop = anvil.contracts.Command {
+        key: anvil.contracts.RequestKey { scope: scope.clone(), request_id: 2, operation: "interrupt", entity: "trn1" },
+        owner: .Chat,
+        op: .Interrupt(anvil.contracts.InterruptTurnRequest { turn_id: .Some("trn1") }),
+    }
+    let steer = anvil.contracts.Command {
+        key: anvil.contracts.RequestKey { scope: scope.clone(), request_id: 3, operation: "steer", entity: "trn1" },
+        owner: .Chat,
+        op: .Steer(anvil.contracts.SteerTurnRequest { expected_turn_id: "trn1", input: "shorter" }),
+    }
+    assert q.try_push(health)
+    assert q.try_push(health)
+    assert !q.try_push(health)
+    assert q.try_push(stop)
+    assert q.try_push(steer)
+    assert !q.try_push(stop)
+    assert q.len() == 4
+    assert q.control_len() == 2
+    // Control commands dequeue ahead of queued bulk commands.
+    match q.pop() {
+        .Some(cmd) => assert cmd.key.request_id == 2
+        .None => assert false
+    }
+    match q.pop() {
+        .Some(cmd) => assert cmd.key.request_id == 3
+        .None => assert false
+    }
+    assert q.control_len() == 0
+    assert q.len() == 2
+    let removed = q.clear()
+    assert removed == 2
+    assert q.queued_bytes() == 0
+}

@@ -4,33 +4,48 @@ namespace anvil.main
 // turn stream until it ends, so the pool is larger than one to keep stop,
 // approval and catalog requests moving while an answer streams.
 
+// Thread-safe wake binding for the Win32 shell inbox (blood_ui_post_event locks s->mu
+// and posts WM_APP_WAKE via PostMessageW).
+shareable extern service WindowWake {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+pub fn wake_window(wake_host: u64) needs { WindowWake } {
+    if wake_host != 0u64 {
+        let _ = WindowWake.post_event(wake_host, ui.engine.EV_TICK.to_u64(), 0u64, 0i64, 0i64)
+    }
+}
+
 pub fn serve(
     commands: std.sync.Channel<anvil.contracts.Command>,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     server: str,
-) needs { std.sys.Net } {
+    wake_host: u64,
+) needs { std.sys.Net, WindowWake } {
     loop {
         let command = try commands.recv()
         match command {
-            .Ok(next) => execute(next, replies, server.clone())
+            .Ok(next) => execute(next, replies, server.clone(), wake_host)
             .Err(_) => break
         }
     }
 }
 
-priv fn send(replies: std.sync.Channel<anvil.contracts.BackendMsg>, command: anvil.contracts.Command, move reply: anvil.contracts.Reply) {
+priv fn send(replies: std.sync.Channel<anvil.contracts.BackendMsg>, wake_host: u64, command: anvil.contracts.Command, move reply: anvil.contracts.Reply) needs { WindowWake } {
     let _ = replies.send(anvil.contracts.BackendMsg { key: command.key.clone(), owner: command.owner, reply: move reply })
+    wake_window(wake_host)
 }
 
 pub fn execute(
     command: anvil.contracts.Command,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     server: str,
-) needs { std.sys.Net } {
+    wake_host: u64,
+) needs { std.sys.Net, WindowWake } {
     try {
-        perform(command.clone(), replies, server)?
+        perform(command.clone(), replies, server, wake_host)?
     } catch {
-        fault => send(replies, command, .Failed(fault))
+        fault => send(replies, wake_host, command, .Failed(fault))
     }
 }
 
@@ -38,7 +53,8 @@ priv fn perform(
     command: anvil.contracts.Command,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     server: str,
-) needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    wake_host: u64,
+) needs { std.sys.Net, WindowWake } fails { anvil.contracts.Fault } {
     // Requests carry their server, so a settings switch needs no new workers.
     let origin = if command.key.scope.server.is_empty() { server.clone() } else { command.key.scope.server.clone() }
     let client = anvil.transport.Client.new(origin)?
@@ -47,69 +63,69 @@ priv fn perform(
         .None => ""
     }
     match command.op.clone() {
-        .Health => send(replies, command, .Health(client.health()?))
-        .Models => send(replies, command, .Models(client.catalog(command.key.entity == anvil.services.MODELS_QUOTA_ENTITY)?))
-        .Projects => send(replies, command, .Projects(anvil.contracts.ProjectsResponse { projects: client.list_projects()? }))
-        .CreateProject(request) => send(replies, command, .Project(anvil.contracts.ProjectResponse { project: client.create_project(request)? }))
-        .UpdateProject(request) => send(replies, command, .Project(anvil.contracts.ProjectResponse { project: client.update_project(command.key.entity.clone(), request)? }))
+        .Health => send(replies, wake_host, command, .Health(client.health()?))
+        .Models => send(replies, wake_host, command, .Models(client.catalog(command.key.entity == anvil.services.MODELS_QUOTA_ENTITY)?))
+        .Projects => send(replies, wake_host, command, .Projects(anvil.contracts.ProjectsResponse { projects: client.list_projects()? }))
+        .CreateProject(request) => send(replies, wake_host, command, .Project(anvil.contracts.ProjectResponse { project: client.create_project(request)? }))
+        .UpdateProject(request) => send(replies, wake_host, command, .Project(anvil.contracts.ProjectResponse { project: client.update_project(command.key.entity.clone(), request)? }))
         .DeleteProject => {
             client.delete_project(command.key.entity.clone())?
-            send(replies, command, .Flag(true))
+            send(replies, wake_host, command, .Flag(true))
         }
-        .Threads => send(replies, command, .Threads(anvil.contracts.ThreadsResponse { threads: client.list_threads()? }))
-        .Snapshot => send(replies, command, .Snapshot(client.get_thread_snapshot(thread_id)?))
-        .CreateThread(request) => send(replies, command, .Thread(anvil.contracts.ThreadResponse { thread: client.create_thread(request)? }))
-        .UpdateThread(request) => send(replies, command, .Thread(anvil.contracts.ThreadResponse { thread: client.update_thread(thread_id, request)? }))
+        .Threads => send(replies, wake_host, command, .Threads(anvil.contracts.ThreadsResponse { threads: client.list_threads()? }))
+        .Snapshot => send(replies, wake_host, command, .Snapshot(client.get_thread_snapshot(thread_id)?))
+        .CreateThread(request) => send(replies, wake_host, command, .Thread(anvil.contracts.ThreadResponse { thread: client.create_thread(request)? }))
+        .UpdateThread(request) => send(replies, wake_host, command, .Thread(anvil.contracts.ThreadResponse { thread: client.update_thread(thread_id, request)? }))
         .DeleteThread => {
             client.delete_thread(thread_id)?
-            send(replies, command, .Flag(true))
+            send(replies, wake_host, command, .Flag(true))
         }
-        .Revert(request) => send(replies, command, .Snapshot(client.revert_thread(thread_id, request)?))
-        .Fork(request) => send(replies, command, .Snapshot(client.fork_thread(thread_id, request)?))
-        .Start(request) => pump(client.open_turn(thread_id, request)?, command, replies)
-        .Steer(request) => pump(client.open_steer(thread_id, request)?, command, replies)
-        .Interrupt(request) => send(replies, command, .Flag(client.interrupt_turn(thread_id, request)?))
-        .Approve(request) => send(replies, command, .Flag(client.resolve_tool_approval(thread_id, command.key.entity.clone(), request)?))
+        .Revert(request) => send(replies, wake_host, command, .Snapshot(client.revert_thread(thread_id, request)?))
+        .Fork(request) => send(replies, wake_host, command, .Snapshot(client.fork_thread(thread_id, request)?))
+        .Start(request) => pump(client.open_turn(thread_id, request)?, command, replies, wake_host)
+        .Steer(request) => pump(client.open_steer(thread_id, request)?, command, replies, wake_host)
+        .Interrupt(request) => send(replies, wake_host, command, .Flag(client.interrupt_turn(thread_id, request)?))
+        .Approve(request) => send(replies, wake_host, command, .Flag(client.resolve_tool_approval(thread_id, command.key.entity.clone(), request)?))
         .Upload { filename, mime, bytes } => {
             let record = client.upload_attachment(command.key.scope.thread_id.clone(), filename, mime, bytes.view_of())?
-            send(replies, command, .Attachment(record))
+            send(replies, wake_host, command, .Attachment(record))
         }
         .Download => {
             let file = client.download_attachment(command.key.entity.clone())?
-            send(replies, command, .Download { mime: file.content_type.clone(), bytes: file.data.clone() })
+            send(replies, wake_host, command, .Download { mime: file.content_type.clone(), bytes: file.data.clone() })
         }
         .DeleteAttachment => {
             client.delete_attachment(command.key.entity.clone())?
-            send(replies, command, .Flag(true))
+            send(replies, wake_host, command, .Flag(true))
         }
         .Memory => {
             let wait = command.key.operation == anvil.memory.OP_MEMORY_REFRESH
-            send(replies, command, .Memory(client.get_memory(command.key.entity.clone(), wait)?))
+            send(replies, wake_host, command, .Memory(client.get_memory(command.key.entity.clone(), wait)?))
         }
-        .Profile(request) => send(replies, command, .Profile(client.update_profile(request)?))
-        .CreateFact(request) => send(replies, command, .Fact(client.create_fact(request)?))
-        .UpdateFact(request) => send(replies, command, .Fact(client.update_fact(command.key.entity.clone(), request)?))
+        .Profile(request) => send(replies, wake_host, command, .Profile(client.update_profile(request)?))
+        .CreateFact(request) => send(replies, wake_host, command, .Fact(client.create_fact(request)?))
+        .UpdateFact(request) => send(replies, wake_host, command, .Fact(client.update_fact(command.key.entity.clone(), request)?))
         .DeleteFact => {
             if command.key.operation == anvil.memory.OP_EPISODE_DELETE {
                 client.delete_episode(command.key.entity.clone())?
             } else {
                 client.delete_fact(command.key.entity.clone())?
             }
-            send(replies, command, .Flag(true))
+            send(replies, wake_host, command, .Flag(true))
         }
-        .Feedback(request) => send(replies, command, .Feedback(client.send_feedback(request)?))
-        .Servers => send(replies, command, .Servers(anvil.contracts.ServersResponse { servers: client.list_servers()? }))
-        .Reload => send(replies, command, .Servers(anvil.contracts.ServersResponse { servers: client.reload_servers()? }))
-        .UpdateServer(request) => send(replies, command, .Servers(anvil.contracts.ServersResponse { servers: client.update_server(command.key.entity.clone(), request)? }))
-        .Providers => send(replies, command, .Providers(anvil.contracts.ProvidersResponse { providers: client.list_providers()? }))
-        .DeviceStart => send(replies, command, .DeviceStart(client.start_device_flow()?))
+        .Feedback(request) => send(replies, wake_host, command, .Feedback(client.send_feedback(request)?))
+        .Servers => send(replies, wake_host, command, .Servers(anvil.contracts.ServersResponse { servers: client.list_servers()? }))
+        .Reload => send(replies, wake_host, command, .Servers(anvil.contracts.ServersResponse { servers: client.reload_servers()? }))
+        .UpdateServer(request) => send(replies, wake_host, command, .Servers(anvil.contracts.ServersResponse { servers: client.update_server(command.key.entity.clone(), request)? }))
+        .Providers => send(replies, wake_host, command, .Providers(anvil.contracts.ProvidersResponse { providers: client.list_providers()? }))
+        .DeviceStart => send(replies, wake_host, command, .DeviceStart(client.start_device_flow()?))
         .DevicePoll(request) => {
             let poll = client.poll_device_flow(request)?
-            send(replies, command, .DevicePoll(anvil.contracts.DevicePollResponse { status: poll.status, account_label: poll.account_label.clone() }))
+            send(replies, wake_host, command, .DevicePoll(anvil.contracts.DevicePollResponse { status: poll.status, account_label: poll.account_label.clone() }))
         }
         .Disconnect => {
             client.disconnect_copilot()?
-            send(replies, command, .Flag(true))
+            send(replies, wake_host, command, .Flag(true))
         }
     }
 }
@@ -118,15 +134,16 @@ priv fn pump(
     move stream: anvil.transport.TurnStream,
     command: anvil.contracts.Command,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
-) needs { std.sys.Net } {
+    wake_host: u64,
+) needs { std.sys.Net, WindowWake } {
     let seq = command.key.request_id
-    send(replies, command.clone(), .Accepted(seq))
+    send(replies, wake_host, command.clone(), .Accepted(seq))
     let failure: Option<anvil.contracts.Fault> = .None
     loop {
         let next = try stream.next()
         match next {
             .Ok(event_opt) => match event_opt {
-                .Some(event) => send(replies, command.clone(), .Packet { seq: seq, event: event.clone() })
+                .Some(event) => send(replies, wake_host, command.clone(), .Packet { seq: seq, event: event.clone() })
                 .None => break
             }
             .Err(fault) => {
@@ -136,5 +153,5 @@ priv fn pump(
         }
     }
     stream.close()
-    send(replies, command, .Closed { seq: seq, error: failure })
+    send(replies, wake_host, command, .Closed { seq: seq, error: failure })
 }

@@ -97,23 +97,45 @@ priv fn start_managed(mut app: App) -> Option<anvil.release.Supervisor> needs { 
     .Some(move supervisor)
 }
 
-pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost } {
+pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, WindowWake } {
     let app = start_app()
     let owned = start_managed(mut app)
     let environment = dialog_environment()
     let fonts_dir = std.path.join(install_dir(), "fonts")
     let server = app.server.clone()
+    let dark = app.frame().dark
+    let sh = ui.Window.open(
+        anvil.host.WINDOW_WIDTH,
+        anvil.host.WINDOW_HEIGHT,
+        anvil.host.PRODUCT_TITLE,
+        anvil.host.window_theme(dark),
+        ui.SurfaceMode.Standard {
+            start_hidden: false
+            unified_toolbar: false
+            tabbed: false
+            min_w_pt: anvil.host.MIN_WINDOW_WIDTH
+            min_h_pt: anvil.host.MIN_WINDOW_HEIGHT
+        },
+    )
+    if !sh.is_open() {
+        match move owned {
+            .Some(supervisor) => anvil.release.close(move supervisor)
+            .None => {}
+        }
+        return 2u8
+    }
+    let wake_host = sh.host_handle()
     let commands = std.sync.Channel.new<anvil.contracts.Command>(0u64)
     let replies = std.sync.Channel.new<anvil.contracts.BackendMsg>(anvil.runtime.MAX_MESSAGES_PER_POLL)
     let jobs = std.sync.Channel.new<HostJob>(0u64)
     let results = std.sync.Channel.new<HostResult>(0u64)
     let code = scope {
-        let first = fork { serve(commands, replies, server.clone()) }
-        let second = fork { serve(commands, replies, server.clone()) }
-        let third = fork { serve(commands, replies, server.clone()) }
-        let fourth = fork { serve(commands, replies, server.clone()) }
-        let host = fork { serve_host(jobs, results, environment.clone()) }
-        let result = window_loop(move app, fonts_dir, commands, replies, jobs, results)
+        let first = fork { serve(commands, replies, server.clone(), wake_host) }
+        let second = fork { serve(commands, replies, server.clone(), wake_host) }
+        let third = fork { serve(commands, replies, server.clone(), wake_host) }
+        let fourth = fork { serve(commands, replies, server.clone(), wake_host) }
+        let host = fork { serve_host(jobs, results, environment.clone(), wake_host) }
+        let result = window_loop(move app, mut sh, dark, fonts_dir, commands, replies, jobs, results)
         commands.close()
         jobs.close()
         replies.close()
@@ -126,6 +148,7 @@ pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.s
         host.join_ok()
         result
     }
+    sh.close()
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move replies)
     std.sync.Channel.release(move jobs)
@@ -150,6 +173,8 @@ priv fn load_fonts(mut sh: ui.Window, fonts_dir: str) needs { ui.WindowHost, std
 
 priv fn window_loop(
     move start: App,
+    mut sh: ui.Window,
+    initial_dark: bool,
     fonts_dir: str,
     commands: std.sync.Channel<anvil.contracts.Command>,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
@@ -157,21 +182,7 @@ priv fn window_loop(
     results: std.sync.Channel<HostResult>,
 ) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost } {
     let app = move start
-    let dark = app.frame().dark
-    let sh = ui.Window.open(
-        anvil.host.WINDOW_WIDTH,
-        anvil.host.WINDOW_HEIGHT,
-        anvil.host.PRODUCT_TITLE,
-        anvil.host.window_theme(dark),
-        ui.SurfaceMode.Standard {
-            start_hidden: false
-            unified_toolbar: false
-            tabbed: false
-            min_w_pt: anvil.host.MIN_WINDOW_WIDTH
-            min_h_pt: anvil.host.MIN_WINDOW_HEIGHT
-        },
-    )
-    if !sh.is_open() { return 2u8 }
+    let dark = initial_dark
     load_fonts(mut sh, fonts_dir)
     anvil.host.register_prose_italics(mut sh)
     let w = ui.Scene.open<anvil.contracts.Intent>(SCENE_CAPACITY, anvil.host.WINDOW_WIDTH, anvil.host.WINDOW_HEIGHT)
@@ -225,7 +236,8 @@ priv fn window_loop(
 
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
         for i in 0..32u64 { into[i] = anvil.host.zero_host_event() }
-        if !sh.poll_inputs_with(16u64, mut into, mut w, mut app, ui.OutlineText {}, app_draw, app_on) { break }
+        let wait_ms = app.next_wait_ms()
+        if !sh.poll_inputs_with(wait_ms, mut into, mut w, mut app, ui.OutlineText {}, app_draw, app_on) { break }
         let wheeled = false
         for i in 0..32u64 {
             let event = into[i]
@@ -259,8 +271,8 @@ priv fn window_loop(
             hosted += 1u64
         }
         let now = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
-        // Device-flow polling and copy feedback need a clock even when idle.
-        if !app.inbox.is_empty() || hosted > 0u64 || app.pacing() || now - ticked >= 0.5 {
+        // Sleep without ticking when settled; workers wake this loop via post_event.
+        if !app.inbox.is_empty() || hosted > 0u64 || app.pacing() || (app.needs_clock() && now - ticked >= 0.25) {
             ticked = now
             ui.dispatch_with(mut w, mut app, .Tick(now), app_draw, app_on)
         }
@@ -268,7 +280,6 @@ priv fn window_loop(
     if anvil.composer.flush_draft_write(mut app.composer) is .Some(write) {
         if !app.drafts_file.is_empty() { let _ = write_drafts(app.drafts_file.clone(), write.content.clone()) }
     }
-    sh.close()
     w.close()
     0u8
 }
@@ -289,7 +300,7 @@ priv fn flush(mut app: App, commands: std.sync.Channel<anvil.contracts.Command>,
 pub const SCENE_CAPACITY: u64 = 4096u64
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+    provide { ui.WindowHost, WindowWake, std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.contains("--scene") { run_scene(args) } else { run_window() }
     }

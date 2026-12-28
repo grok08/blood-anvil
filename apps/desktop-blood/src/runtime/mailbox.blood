@@ -5,43 +5,198 @@ namespace anvil.runtime
 // through explicit pop/take calls); no lock is held during transport I/O.
 
 pub const COMMAND_QUEUE_CAPACITY: u64 = 64
+pub const COMMAND_CONTROL_RESERVE: u64 = 8
+pub const MAX_COMMAND_BYTES: u64 = 33_554_432
 pub const MAX_INBOX_MESSAGES: u64 = 1024
+pub const MAX_INBOX_BYTES: u64 = 16_777_216
+pub const MAX_INBOX_CONTROL_RESERVE: u64 = 64
+pub const CONTROL_BYTES_HEADROOM: u64 = 65_536
 pub const WORKER_CONCURRENCY: u64 = 8
 pub const MAX_MESSAGES_PER_POLL: u64 = 64
+
+priv fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+priv fn opt_str_bytes(value: Option<str>) -> u64 {
+    match value {
+        .Some(text) => text.len()
+        .None => 0u64
+    }
+}
+
+priv fn default_control_reserve(capacity: u64) -> u64 {
+    if capacity >= 16u64 { min_u64(MAX_INBOX_CONTROL_RESERVE, capacity / 8u64) } else { 0u64 }
+}
+
+/// Control replies must never be dropped or starved behind bulk stream packets.
+pub fn is_control_reply(reply: anvil.contracts.Reply) -> bool {
+    match reply {
+        .Accepted(_) | .Closed { .. } | .Failed(_) | .Flag(_) => true
+        .Packet { event, .. } => match event {
+            .TurnStarted { .. } | .ApprovalRequired { .. } | .ApprovalResolved { .. } | .TurnCompleted { .. } => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Conservative byte estimate used for bounded mailbox accounting.
+pub fn reply_bytes(reply: anvil.contracts.Reply) -> u64 {
+    let base: u64 = 64u64
+    match reply {
+        .Download { mime, bytes } => base + mime.len() + bytes.len()
+        .Packet { seq: _, event } => base + match event {
+            .AgentMessageDelta { thread_id, turn_id, item_id, delta } => thread_id.len() + turn_id.len() + item_id.len() + delta.len()
+            .AgentMessageReplace { thread_id, turn_id, item_id, text } => thread_id.len() + turn_id.len() + item_id.len() + text.len()
+            .ReasoningSummaryDelta { thread_id, turn_id, item_id, delta, .. } => thread_id.len() + turn_id.len() + item_id.len() + delta.len()
+            .ToolOutputDelta { thread_id, turn_id, item_id, delta } => thread_id.len() + turn_id.len() + item_id.len() + delta.len()
+            .ArtifactDelta { thread_id, turn_id, item_id, artifact_id, mime_type, title, delta } =>
+                thread_id.len() + turn_id.len() + item_id.len() + artifact_id.len() + mime_type.len() + title.len() + delta.len()
+            .ApprovalRequired { thread_id, turn_id, item_id, approval_id, server, tool_name, args_preview, reason } =>
+                thread_id.len() + turn_id.len() + item_id.len() + approval_id.len() + server.len() + tool_name.len() + args_preview.len() + reason.len()
+            .SourceRegistered { thread_id, turn_id, source } =>
+                thread_id.len() + turn_id.len() + source.url.len() + source.title.len() + source.domain.len() + source.snippet.len()
+            .TurnStarted { thread_id, turn_id, client_message_id, resolved_model_id, escalated_from_model_id, .. } =>
+                thread_id.len() + turn_id.len() + client_message_id.len() + opt_str_bytes(resolved_model_id) + opt_str_bytes(escalated_from_model_id)
+            .TurnStage { thread_id, turn_id, detail, .. } => thread_id.len() + turn_id.len() + opt_str_bytes(detail)
+            .TurnCompleted { thread_id, turn_id, error, .. } => {
+                let err_bytes = match error {
+                    .Some(err) => err.code.len() + err.message.len()
+                    .None => 0u64
+                }
+                thread_id.len() + turn_id.len() + err_bytes
+            }
+            .Unknown { tag, raw } => tag.len() + raw.len()
+            .Followups { thread_id, turn_id, suggestions } => {
+                let total = thread_id.len() + turn_id.len()
+                for s in suggestions { total += s.len() }
+                total
+            }
+            .MemoryApplied { thread_id, turn_id, citations } => {
+                let total = thread_id.len() + turn_id.len()
+                for c in citations { total += c.memory_id.len() + c.summary.len() }
+                total
+            }
+            _ => 128u64
+        }
+        .Snapshot(snapshot) => {
+            let total = base + snapshot.thread.id.len() + snapshot.thread.title.len()
+            for turn in snapshot.turns {
+                total += 128u64 + turn.id.len() + turn.user_text.len()
+                for item in turn.items {
+                    total += 64u64 + item.id.len() + item.content.text.len()
+                }
+                for src in turn.sources {
+                    total += 64u64 + src.url.len() + src.title.len() + src.snippet.len()
+                }
+            }
+            total
+        }
+        .Attachment(record) => base + record.id.len() + record.filename.len() + record.mime_type.len()
+        .Failed(fault) => base + fault.message.len()
+        .Closed { error, .. } => base + match error {
+            .Some(fault) => fault.message.len()
+            .None => 0u64
+        }
+        _ => base + 128u64
+    }
+}
+
+pub fn backend_msg_bytes(message: anvil.contracts.BackendMsg) -> u64 {
+    64u64 + message.key.operation.len() + message.key.entity.len() + message.key.scope.server.len() + reply_bytes(message.reply)
+}
+
+/// Control commands (stop, steer, approve) use dedicated reserved capacity and priority dispatch.
+pub fn is_control_operation(op: anvil.contracts.Operation) -> bool {
+    match op {
+        .Interrupt(_) | .Steer(_) | .Approve(_) => true
+        _ => false
+    }
+}
+
+pub fn command_bytes(command: anvil.contracts.Command) -> u64 {
+    let base: u64 = 64u64 + command.key.operation.len() + command.key.entity.len() + command.key.scope.server.len()
+    match command.op {
+        .Upload { filename, mime, bytes } => base + filename.len() + mime.len() + bytes.len()
+        .Start(req) => base + req.input.len()
+        .Steer(req) => base + req.expected_turn_id.len() + req.input.len()
+        .Interrupt(req) => base + opt_str_bytes(req.turn_id)
+        .Approve(_) => base + 64u64
+        _ => base + 128u64
+    }
+}
 
 pub struct Mailbox {
     queue: std.VecDeque<anvil.contracts.BackendMsg>
     capacity: u64
+    max_bytes: u64 = MAX_INBOX_BYTES
+    queued_bytes: u64 = 0u64
+    reserved_control: u64 = 0u64
     closed: bool = false
 }
 
 pub fn Mailbox.new(capacity: u64) -> Mailbox {
-    Mailbox { queue: std.VecDeque.new<anvil.contracts.BackendMsg>(), capacity: capacity }
+    Mailbox {
+        queue: std.VecDeque.new<anvil.contracts.BackendMsg>()
+        capacity: capacity
+        max_bytes: MAX_INBOX_BYTES
+        queued_bytes: 0u64
+        reserved_control: default_control_reserve(capacity)
+    }
+}
+
+pub fn Mailbox.with_limits(capacity: u64, max_bytes: u64, reserved_control: u64) -> Mailbox {
+    let reserve = min_u64(reserved_control, capacity)
+    Mailbox {
+        queue: std.VecDeque.new<anvil.contracts.BackendMsg>()
+        capacity: capacity
+        max_bytes: max_bytes
+        queued_bytes: 0u64
+        reserved_control: reserve
+    }
 }
 
 pub fn Mailbox.capacity(m: Mailbox) -> u64 { m.capacity }
+pub fn Mailbox.max_bytes(m: Mailbox) -> u64 { m.max_bytes }
+pub fn Mailbox.queued_bytes(m: Mailbox) -> u64 { m.queued_bytes }
+pub fn Mailbox.reserved_control(m: Mailbox) -> u64 { m.reserved_control }
+pub fn Mailbox.remaining_bytes(m: Mailbox) -> u64 { m.max_bytes.saturating_sub(m.queued_bytes) }
 pub fn Mailbox.len(m: Mailbox) -> u64 { m.queue.len() }
 pub fn Mailbox.is_empty(m: Mailbox) -> bool { m.queue.is_empty() }
 pub fn Mailbox.is_closed(m: Mailbox) -> bool { m.closed }
-pub fn Mailbox.is_full(m: Mailbox) -> bool { m.queue.len() >= m.capacity }
+pub fn Mailbox.is_full(m: Mailbox) -> bool { m.queue.len() >= m.capacity || m.queued_bytes >= m.max_bytes }
 pub fn Mailbox.remaining(m: Mailbox) -> u64 { m.capacity.saturating_sub(m.queue.len()) }
 pub fn Mailbox.is_disconnected(m: Mailbox) -> bool { m.closed && m.queue.is_empty() }
 
 pub fn Mailbox.try_push(mut m: Mailbox, message: anvil.contracts.BackendMsg) -> bool {
-    if m.closed || m.queue.len() >= m.capacity { return false }
+    if m.closed { return false }
+    let control = is_control_reply(message.reply)
+    let size = backend_msg_bytes(message)
+    let limit = if control { m.capacity } else { m.capacity.saturating_sub(m.reserved_control) }
+    let byte_limit = if control { m.max_bytes.saturating_add(CONTROL_BYTES_HEADROOM) } else { m.max_bytes }
+    if m.queue.len() >= limit { return false }
+    if m.queued_bytes.saturating_add(size) > byte_limit { return false }
     m.queue.push_back(message.clone())
+    m.queued_bytes = m.queued_bytes.saturating_add(size)
     true
 }
 
 pub fn Mailbox.pop(mut m: Mailbox) -> Option<anvil.contracts.BackendMsg> {
-    m.queue.pop_front()
+    match m.queue.pop_front() {
+        .Some(message) => {
+            m.queued_bytes = m.queued_bytes.saturating_sub(backend_msg_bytes(message))
+            .Some(message)
+        }
+        .None => .None
+    }
 }
 
 pub fn Mailbox.drain(mut m: Mailbox, limit: u64) -> Vec<anvil.contracts.BackendMsg> {
     let out = Vec.new<anvil.contracts.BackendMsg>()
     let count = 0
     while count < limit {
-        match m.queue.pop_front() {
+        match m.pop() {
             .Some(message) => out.push(message)
             .None => break
         }
@@ -56,28 +211,77 @@ pub fn Mailbox.close(mut m: Mailbox) {
 
 pub struct CommandQueue {
     queue: std.VecDeque<anvil.contracts.Command>
+    control_queue: std.VecDeque<anvil.contracts.Command>
     capacity: u64
+    reserved_control: u64 = COMMAND_CONTROL_RESERVE
+    max_bytes: u64 = MAX_COMMAND_BYTES
+    queued_bytes: u64 = 0u64
     closed: bool = false
 }
 
 pub fn CommandQueue.new(capacity: u64) -> CommandQueue {
-    CommandQueue { queue: std.VecDeque.new<anvil.contracts.Command>(), capacity: capacity }
+    CommandQueue {
+        queue: std.VecDeque.new<anvil.contracts.Command>()
+        control_queue: std.VecDeque.new<anvil.contracts.Command>()
+        capacity: capacity
+        reserved_control: COMMAND_CONTROL_RESERVE
+        max_bytes: MAX_COMMAND_BYTES
+        queued_bytes: 0u64
+    }
+}
+
+pub fn CommandQueue.with_limits(capacity: u64, max_bytes: u64, reserved_control: u64) -> CommandQueue {
+    CommandQueue {
+        queue: std.VecDeque.new<anvil.contracts.Command>()
+        control_queue: std.VecDeque.new<anvil.contracts.Command>()
+        capacity: capacity
+        reserved_control: reserved_control
+        max_bytes: max_bytes
+        queued_bytes: 0u64
+    }
 }
 
 pub fn CommandQueue.capacity(q: CommandQueue) -> u64 { q.capacity }
-pub fn CommandQueue.len(q: CommandQueue) -> u64 { q.queue.len() }
-pub fn CommandQueue.is_empty(q: CommandQueue) -> bool { q.queue.is_empty() }
+pub fn CommandQueue.reserved_control(q: CommandQueue) -> u64 { q.reserved_control }
+pub fn CommandQueue.max_bytes(q: CommandQueue) -> u64 { q.max_bytes }
+pub fn CommandQueue.queued_bytes(q: CommandQueue) -> u64 { q.queued_bytes }
+pub fn CommandQueue.len(q: CommandQueue) -> u64 { q.queue.len() + q.control_queue.len() }
+pub fn CommandQueue.control_len(q: CommandQueue) -> u64 { q.control_queue.len() }
+pub fn CommandQueue.is_empty(q: CommandQueue) -> bool { q.queue.is_empty() && q.control_queue.is_empty() }
 pub fn CommandQueue.is_closed(q: CommandQueue) -> bool { q.closed }
 pub fn CommandQueue.remaining(q: CommandQueue) -> u64 { q.capacity.saturating_sub(q.queue.len()) }
+pub fn CommandQueue.control_remaining(q: CommandQueue) -> u64 { q.reserved_control.saturating_sub(q.control_queue.len()) }
 
 pub fn CommandQueue.try_push(mut q: CommandQueue, command: anvil.contracts.Command) -> bool {
-    if q.closed || q.queue.len() >= q.capacity { return false }
+    if q.closed { return false }
+    let size = command_bytes(command)
+    if is_control_operation(command.op) {
+        if q.control_queue.len() >= q.reserved_control { return false }
+        let byte_limit = q.max_bytes.saturating_add(CONTROL_BYTES_HEADROOM)
+        if q.queued_bytes.saturating_add(size) > byte_limit { return false }
+        q.control_queue.push_back(command.clone())
+        q.queued_bytes = q.queued_bytes.saturating_add(size)
+        return true
+    }
+    if q.queue.len() >= q.capacity { return false }
+    if q.queued_bytes.saturating_add(size) > q.max_bytes { return false }
     q.queue.push_back(command.clone())
+    q.queued_bytes = q.queued_bytes.saturating_add(size)
     true
 }
 
 pub fn CommandQueue.pop(mut q: CommandQueue) -> Option<anvil.contracts.Command> {
-    q.queue.pop_front()
+    if q.control_queue.pop_front() is .Some(control) {
+        q.queued_bytes = q.queued_bytes.saturating_sub(command_bytes(control))
+        return .Some(control)
+    }
+    match q.queue.pop_front() {
+        .Some(command) => {
+            q.queued_bytes = q.queued_bytes.saturating_sub(command_bytes(command))
+            .Some(command)
+        }
+        .None => .None
+    }
 }
 
 pub fn CommandQueue.close(mut q: CommandQueue) {
@@ -85,8 +289,10 @@ pub fn CommandQueue.close(mut q: CommandQueue) {
 }
 
 pub fn CommandQueue.clear(mut q: CommandQueue) -> u64 {
-    let removed = q.queue.len()
+    let removed = q.queue.len() + q.control_queue.len()
     q.queue.clear()
+    q.control_queue.clear()
+    q.queued_bytes = 0u64
     removed
 }
 
