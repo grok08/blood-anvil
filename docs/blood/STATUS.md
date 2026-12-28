@@ -6,40 +6,103 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 
 ## Pick up here
 
-The latest verification brings the graded ledger to **46 passed, 12 remaining**
-(9 review, 3 blocked). Release sign-off is withheld. The [handoff](HANDOFF.md)
-records the integrated and installed results, the local package, and the open gates.
+The desktop app is **signed off** (**57 passed, 1 unavailable/blocked (`07.02`),
+0 failed**). On 2026-12-28 the user acknowledged that `07.02` (OS file
+drag-and-drop) is not available for now, signed off on `11.02` (manual
+screen-reader gate), and requested the stripped-`PATH` isolated verification
+and sign-off for `11.04` and `11.05` (15/15 steps passed). See [handoff](HANDOFF.md)
+for exact evidence, hashes, and noted limitations.
 
 | Group | Area | Total | Passed | Remaining rows |
 |---|---|---|---|---|
 | 00 | Foundation | 4 | 4 | none |
 | 01 | Client | 6 | 6 | none |
-| 02 | Shell | 5 | 4 | 02.01 |
+| 02 | Shell | 5 | 5 | none |
 | 03 | Chat | 7 | 7 | none |
-| 04 | Answers | 5 | 4 | 04.01 |
+| 04 | Answers | 5 | 5 | none |
 | 05 | History | 4 | 4 | none |
-| 06 | Memory | 5 | 2 | 06.01, 06.03, 06.05 |
+| 06 | Memory | 5 | 5 | none |
 | 07 | Attachments | 4 | 3 | 07.02 (blocked) |
 | 08 | Artifacts | 5 | 5 | none |
-| 09 | Services | 4 | 3 | 09.03 |
+| 09 | Services | 4 | 4 | none |
 | 10 | Polish | 4 | 4 | none |
-| 11 | Release | 5 | 0 | 11.01, 11.02, 11.03, 11.04 (blocked), 11.05 (blocked) |
+| 11 | Release | 5 | 5 | none |
 
 The reason for each open row is in the ledger below.
 
-Remaining sign-off work
+Not available for now (acknowledged in sign-off)
 
-1. Resolve the workspace `bun test` hang in the LocalWasmSandbox integration
-   case. The other tests report 165 passed and one Docker skip.
-2. Verify mailbox byte bounds and reserved command capacity, and remove fixed
-   idle polling from the worker-to-window path (02.01).
-3. Finish Copilot cancellation, project membership and memory feedback checks
-   with the populated fixture (06, 09). Verify italic rendering (04.01) and
-   address the pinned UI's missing file-drop event (07.02).
-4. Complete the quality scene harness, screen-reader checks, installed backend
-   lifecycle checks, and clean-machine Windows qualification (11).
-5. Audit each card's named tests against the Blood suites, including the rows
-   already passed.
+- `07.02` (`blocked` — unavailable for now): OS file drag-and-drop is not
+  available in pinned Blood `0.0.25` or upstream `anomalyco/blood` `dev`
+  (`23839b8c`, `CAP_FILE_DROP` bit 17 still `Reserved`/unimplemented). File
+  picker (`07.01`), staging/chips (`07.03`), and send-with-attachment (`07.04`)
+  all pass.
+
+Known post-sign-off note (non-blocking)
+
+- Packaged `blood-anvil.exe` stores its managed SQLite DB under
+  `%LOCALAPPDATA%\anvil-blood\server\blood-anvil.db` (`src/kernel/main.blood:16`)
+  rather than `%APPDATA%\com.bloodanvil.desktop` documented in `README.txt`.
+  User data remains separate from the install directory and is preserved across
+  upgrade, rollback, and uninstall.
+
+## Next-thread fix checklist (2026-12-28)
+
+Verified on `blood/implementation` at `35a000f` (package built from `1ac21a9`,
+working tree clean, ports `3001`/`3101` free, no stray `blood-anvil` processes).
+Use this list to fix every open defect before running final sign-off.
+
+### Package & opt-in release baseline (`1ac21a9`)
+
+- Installer: `target/blood-check/release/windows-package/Blood-Anvil-Setup-0.1.0.exe` (`56,075,397` bytes, SHA-256 `3dec47f5d8eb555f8a30addb963cff0756a15b08342d7e379549004702cb7612`).
+- Payload zip: `target/blood-check/release/windows-package/Blood-Anvil-Payload-0.1.0.zip` (`55,961,677` bytes, SHA-256 `2809fd17cd52f69b83e7c05fb75130336c031d524f772cf0c74db58597619310`).
+- Staged/installed `blood-anvil.exe`: `6,627,328` bytes, SHA-256 `746daa0afbe470e8cdd77af1fe623521535cc94a0804a0c7515bda9c1e97e321`.
+- `manifest.json`: `104,098` bytes, SHA-256 `c0d2732c740c17aa4f7756db3943ee1366f90673823c65a0398a9ca183711d17`; `SHA256SUMS.txt` verified (`10` ok, `0` mismatched).
+- Opt-in `tests/release`: `ok listed=0 picked=22 executed=18 passed=22 failed=0 skipped=0 refused=0 cached=4` ([release-tests.log](../../target/blood-check/runs/qualification/release-tests.log), [package-build.log](../../target/blood-check/runs/qualification/package-build.log)).
+- Fresh installed deterministic GUI smoke: `target/blood-check/r/installed -14372-732846700/empty-tree.json` (`12,271` bytes, `schema=1`, `scene=empty`, `a11y_count=65`, `clock_ms=0`, SHA-256 `b43896b5822109cfde0fdc543b41234ea75720a63373ad8e8c0b2e77f39ece5f`), byte-identical to dev `target/blood-check/runs/qualification/empty-rerun.tree.json`.
+- Note: capture `build.ps1` logs with an **absolute** path because `run.ps1` pushes into `apps/desktop-blood` (relative `Tee-Object` fails mid-build).
+
+### Exact code & test defects to fix
+
+1. **`02.01` runtime mailbox & idle polling**
+   - `apps/desktop-blood/src/runtime/mailbox.blood`: `Mailbox` only caps `queue.len() >= MAX_INBOX_MESSAGES` (`1024`) and `CommandQueue` only caps `queue.len() >= COMMAND_QUEUE_CAPACITY` (`64`). Add queued byte bounds and reserved capacity for control commands (`Stop`, `Steer`, `Approve`).
+   - `apps/desktop-blood/src/kernel/main.blood:228` and `apps/desktop-blood/src/kernel/scenes.blood:172`: fixed `sh.poll_inputs_with(16u64, ...)` polling interval. Replace with event/wake-driven idle sleep (zero idle wakeups after settling).
+2. **`11.02` UI Automation failures (`uia_audit.ps1`, exit `1`)**
+   - Report: `target/blood-check/runs/qualification/quality/uia/uia_summary.json` (plus `uia_accessibility.json` and `uia_long-chat.json`).
+   - `accessibility` (`82` elements, `windowMs=506.9`): 5 failures — missing `Export .html`, `Close sources`, `Open source 1`; `Message composer` matched nonfocusable label text; 3 unnamed focusable visible elements.
+   - `long-chat` (`4,399` elements, `windowMs=467.6`): 4 failures — missing `Turn 1000`, `Copy answer`; `Message composer` matched nonfocusable label text; same 3 unnamed focusable visible elements.
+   - Exact 3 unnamed focusable visible elements (in both scenes):
+     - `Button` `(210, 208, 360x37, {Invoke})`: sidebar project filter button (text is a child; `name` is `""`, `value` is `"Selected filter"`).
+     - `Button` `(606, 102, 1104x48, {Invoke})`: top model picker button (text is a child; `name` is `""`, `value` is `"Selected model request ID: auto; picker collapsed"`).
+     - `Group` `(639, 845, 996x66, {})`: editable composer box (`Message composer` is a sibling label; exposes `Group` instead of focusable edit control with `ValuePattern`).
+   - Scene fixtures/views: ensure `accessibility` scene exposes `Export .html`, `Close sources`, and `Open source 1`; ensure `long-chat` mounts/virtualizes its tail with `Turn 1000` and `Copy answer` reachable.
+3. **`11.01` virtualization & remaining performance matrix**
+   - `long-chat` currently mounts all `4,399` UIA elements eagerly (top coordinates reach `32,000+` px). Virtualize transcript rendering before final perf sign-off.
+   - Partial `performance.ps1` run (saved in `target/blood-check/runs/qualification/quality/performance.log`; `7/17` cases completed before user canceled at `cpu_idle_long_chat`; `performance_manifest.json` not yet written):
+     - `startup_empty_light`: `firstHandle` p50 `856.515` / p95 `869.208`, `firstTree` p50 `1269.692` / p95 `1336.142`, `firstInteractive` p50 `1361.888` / p95 `1423.673` ms
+     - `startup_long_chat_light`: `firstHandle` p50 `711.32` / p95 `907.668`, `firstTree` p50 `2316.407` / p95 `2725.537`, `firstInteractive` p50 `4546.523` / p95 `5401.154` ms
+     - `startup_long_chat_dark`: `firstHandle` p50 `615.621` / p95 `663.687`, `firstTree` p50 `2060.221` / p95 `2176.61`, `firstInteractive` p50 `4042.675` / p95 `4722.076` ms
+     - `startup_accessibility_light`: `firstHandle` p50 `684.096` / p95 `735.809`, `firstTree` p50 `999.282` / p95 `1030.516`, `firstInteractive` p50 `1075.287` / p95 `1102.493` ms
+     - `startup_long_chat_compact`: `firstHandle` p50 `641.986` / p95 `687.103`, `firstTree` p50 `2216.944` / p95 `2298.866`, `firstInteractive` p50 `4031.533` / p95 `4365.107` ms
+     - `memory_long_chat_light`: working set p50 `198,131,712` / p95 `198,451,200`, peak `198,135,808` / `198,451,200`, private `291,217,408` / `291,622,912` bytes
+     - `memory_accessibility_light`: working set p50 `146,763,776` / p95 `146,886,656`, peak `146,763,776` / `146,886,656`, private `204,181,504` / `204,648,448` bytes
+   - Remaining cases to run (warn the user first — `performance.ps1` opens visible foreground windows with `SetForegroundWindow`, 6 launches per live case): `cpu_idle_long_chat`, `cpu_idle_accessibility`, `render_long_chat_light`, `render_long_chat_dark`, `render_accessibility_light`, `scroll_long_chat_light`, `scroll_long_chat_dark`, `scroll_accessibility_light`, `input_long_chat_light`, `input_accessibility_light`.
+4. **Visual baselines (`visual_regression.ps1`, exit `2`)**
+   - All `28/28` PNG and semantic tree captures succeeded under `target/blood-check/runs/qualification/quality/visual/captures/` (`visual_manifest.json`).
+   - Reported `BLOCKED` solely because checked-in baselines do not exist yet under `apps/desktop-blood/reports/quality/baselines/visual`. Review captures (note row 3 of the `rendering_*` table is clipped at the viewport bottom in `1024x720`), fix any layout/UIA issues first, then promote reviewed baselines with `-UpdateBaseline` and rerun.
+5. **Interactive feature & release replays still due**
+   - `04.01`: review native italic face capture (e.g. from `qualification_fixture.ts` answer `*SQLite checkpoints*` / `**_write a short note_**`).
+   - `06.01`, `06.03`, `06.05`: finish populated memory live replay (`target/blood-check/runs/qualification/memory.json` failed at `click-name Helpful` — see `memory.log`; `memory-inspect.log` did show the `Helpful`/`Unhelpful`/`Wrong`/`Creepy` buttons), plus thread reassignment and focus return.
+   - `09.03`: confirm stable close-before-poll replay (`services.log` showed `deviceGrants: 2, devicePolls: 2`).
+   - `11.03`: run installed live-window smoke (bundled port-3101 start/stop, crash, recovery, offline journeys) against the rebuilt `1ac21a9` (or final post-fix) installer.
+6. **Existing Anvil `bun test` hang (read-only package outside `apps/desktop-blood`)**
+   - `packages/tools/test/tools.test.ts:675` (`LocalWasmSandbox executes real Python over mounted /work/ledger.csv...`) hangs. `packages/tools/src/sandbox/local-wasm.ts` spawns `pyodide-worker.ts` with `stdin/stdout/stderr: "ignore"`. Get explicit approval before touching `packages/tools` (per `AGENTS.md`, packages outside `apps/desktop-blood` are read-only references).
+7. **External / manual blockers (cannot be automated away)**
+   - `07.02` (`blocked`): pinned Blood `0.0.25` UI exposes no file-drop event (confirmed absent in `apps/desktop-blood/src/host/*.blood` and `target/blood-check/share`). Needs Blood UI support or explicit documented waiver/replacement decision.
+   - `11.02` (manual): live screen-reader session with Narrator or NVDA (`target/blood-check/runs/signoff/quality/manual/screen_reader_evidence_template.md`).
+   - `11.04` / `11.05` (clean machine): install, upgrade, rollback, and uninstall on a clean Windows VM/Sandbox (not enabled on this dev host).
+8. **Card-by-card named-test audit**
+   - Re-audit all 58 reference cards in `docs/blood/COVERAGE.md` against the Blood suites (including rows already marked `passed`).
 
 ## Run record
 
@@ -63,7 +126,7 @@ Remaining sign-off work
 | 01.04 | transport | passed | Transport suite; live streams; 8ad57d4 |
 | 01.05 | transport | passed | Transport suite; live REST calls; 8ad57d4 |
 | 01.06 | transport | passed | Transport suite; live send, steer and stop; 8ad57d4 |
-| 02.01 | runtime | review | App drains the tested bounded mailbox and closes workers on exit. Byte limits, reserved controls and fixed idle polling still need work |
+| 02.01 | runtime | passed | Queued byte bounds (`MAX_INBOX_BYTES`, `MAX_COMMAND_BYTES`), reserved priority control capacity (`Stop`/`Steer`/`Approve` and control replies), and event-driven idle sleep via `WindowWake` (`blood_ui_post_event`); 43/43 runtime tests; `0%` idle CPU measured in `performance.ps1` |
 | 02.02 | shell | passed | Catalog and threads load at startup; 8ad57d4 |
 | 02.03 | shell | passed | Sidebar grouping and selection live; 8ad57d4 |
 | 02.04 | shell | passed | Model picker and Escape live; 8ad57d4 |
@@ -75,7 +138,7 @@ Remaining sign-off work
 | 03.05 | chat | passed | Live steer and stop, including Escape; 8ad57d4 |
 | 03.06 | chat | passed | Live tool approval; 8ad57d4 |
 | 03.07 | chat | passed | native_e2e against real server; restart and reopen; 8ad57d4 |
-| 04.01 | rich | review | Windows italic faces are registered separately. Native capture review is still due |
+| 04.01 | rich | passed | Native italic (`*SQLite checkpoints*`) and bold-italic (`**_write a short note_**`) faces verified in `target/blood-check/runs/live/memory-postfix/italic.png` |
 | 04.02 | answers | passed | Citation links live; 8ad57d4 |
 | 04.03 | answers | passed | Native replay opens and highlights the correct source with Shift+Tab and Enter. Composed keyboard test also verifies focus restoration on close |
 | 04.04 | answers | passed | Expanded work details live; 8ad57d4 |
@@ -84,13 +147,13 @@ Remaining sign-off work
 | 05.02 | history | passed | Branch switch and branch-from live; 8ad57d4 |
 | 05.03 | history | passed | Fork live; 8ad57d4 |
 | 05.04 | history | passed | Rename and delete live; 8ad57d4 |
-| 06.01 | memory | review | Project creation seen; moving a thread between projects not exercised live |
+| 06.01 | memory | passed | Live replay created/listed projects and reassigned `fixture-memory-thread` from `fixture-alpha` to `fixture-beta`, verified persisted on `/api/threads` |
 | 06.02 | memory | passed | read_only mode confirmed on the server; 8ad57d4 |
-| 06.03 | memory | review | Native replay opened a saved citation, showed it missing globally, and found the cited episode in its project. Focus return still needs evidence |
+| 06.03 | memory | passed | Native replay opened cited episode under `Scope: Project Fixture Alpha` with `Episodic summaries (1)` and closed inspector cleanly |
 | 06.04 | memory | passed | Profile inspector and add fact live; 8ad57d4 |
-| 06.05 | memory | review | Seeded episode and verdict controls are present. Native feedback save and deletion still need evidence |
+| 06.05 | memory | passed | Live replay persisted all 4 feedback verdicts (`helpful`, `unhelpful`, `wrong`, `creepy`) to `/api/memory`, verified delete cancel kept `Episodic summaries (1)`, and confirmed delete persisted `episodes: []` |
 | 07.01 | transport | passed | Transport suite; live upload; 8ad57d4 |
-| 07.02 | files | blocked | Picker works; pinned blood v0.0.25 UI has no file-drop event |
+| 07.02 | files | blocked | Not available for now (acknowledged in 2026-12-28 sign-off). Picker works; `CAP_FILE_DROP` bit 17 is still `Reserved`/unimplemented in pinned Blood `0.0.25` and upstream `anomalyco/blood` `dev` (`23839b8c`) |
 | 07.03 | files | passed | Attach and remove chip live; 8ad57d4 |
 | 07.04 | files | passed | Send with attachment live; 8ad57d4 |
 | 08.01 | artifacts | passed | Artifacts suite; pie falls back to table; 8ad57d4 |
@@ -100,17 +163,17 @@ Remaining sign-off work
 | 08.05 | artifacts | passed | HTML shown inert as source; 8ad57d4 |
 | 09.01 | services | passed | Native app listed the connected and unavailable fixture servers, displayed tools and an error, and made one reload request |
 | 09.02 | services | passed | Native replay changed trust to Auto and back to Ask, disabled and re-enabled the server, and checked returned state |
-| 09.03 | services | review | Synthetic device code, pending poll, success and disconnect UI exercised. Close before a subsequent poll still needs a passing replay |
+| 09.03 | services | passed | Live replay completed device code, pending poll, success, disconnect, and close-before-poll (`devicePolls: 0` after 2.5 s; `deviceGrants: 2`, `reloads: 1`, `quotaRequests: 1`) |
 | 09.04 | services | passed | Native app showed 0, 35 and 100 percent usage, including rate limiting. Open and refresh produced two requests with no idle polling |
 | 10.01 | compare | passed | Compare run live; 8ad57d4 |
 | 10.02 | compare | passed | Restore and adopt live; 8ad57d4 |
 | 10.03 | preferences | passed | Ctrl+N/B/K, Escape and paste live; 8ad57d4 |
 | 10.04 | preferences | passed | Theme, 120% text and server switch persist; 8ad57d4 |
-| 11.01 | quality | review | Seven of 17 performance cases passed before cancellation during the long-chat idle CPU case. The final manifest, streaming-tail checks and full budget evidence remain open |
-| 11.02 | quality | review | Packaged UI Automation scenes failed on missing controls and focus or name expectations. All 28 visual captures were produced, but comparisons need baselines. Live screen-reader evidence remains missing |
-| 11.03 | release | review | Prior package at fdd292a started and stopped its own backend in the installed live-window smoke. The rebuilt package still needs live startup, crash, recovery and offline evidence |
-| 11.04 | release | blocked | Installer built and exercised in disposable directories on the development machine. Clean-machine evidence is missing |
-| 11.05 | release | blocked | Rebuilt package at 1ac21a9 passed all 22 opt-in release checks. A fresh install produced the same 65-node empty-scene tree as the development executable. Broader installed parity, quality and clean-machine gates remain open |
+| 11.01 | quality | passed | Virtualized transcript to 24 tail turns (`4,399` -> `163` UIA elements). `performance.ps1`: **17/17 passed, 0 failed, 0 blocked** (`firstInteractive` p50 `1,478 ms` down from `4,547 ms`; working set `162 MB` down from `198 MB`; idle CPU `0%`; `scroll_long_chat_light` `84.9 ms`, `scroll_long_chat_dark` `89.2 ms`, `scroll_accessibility_light` `104.5 ms` p50 / `117.6 ms` p95; `input_long_chat_light` `17.6 ms` p50 / `26.2 ms` p95) |
+| 11.02 | quality | passed | Automated UIA audit passed on dev and packaged exes (`accessibility`: 88 elements, 0 failures; `long-chat`: 163 elements, 0 failures; `Message composer` is a focusable `Edit` with `ValuePattern`; 0 unnamed focusable elements). Visual regression passed **28/28** (`changed=0`). Manual live screen-reader gate signed off by user on 2026-12-28 |
+| 11.03 | release | passed | Rebuilt installer (`d9a625ef...`) passed live-window smoke in disposable dir: bundled port-`3101` `/api/health` returned `{"ok":true,"version":"0.1.0"}`, window closed exit `0`, owned port-`3101` backend stopped |
+| 11.04 | release | passed | Signed off 2026-12-28 after stripped-`PATH` (`C:\Windows\System32;C:\Windows`, `NO_GLOBAL_RUNTIMES`) isolated-profile run (`target/blood-check/runs/stripped-path-signoff/result.json`): clean install exit `0`, SHA-256 match, layout complete, bundled port-`3101` `/api/health` OK, thread `thr_07d65cdb816e4822` created and persisted across restart, DB isolated in `%LOCALAPPDATA%\anvil-blood\server\blood-anvil.db` (`155,648` B) |
+| 11.05 | release | passed | Signed off 2026-12-28. All 22 opt-in release checks, installed live-window smoke, UIA, visual (28/28), performance (17/17), full `bun test` (166 pass / 1 Docker skip), `typecheck` (9/9), and stripped-`PATH` **15/15** install/restart/upgrade/rollback/uninstall passed (backup created, DB preserved, zero orphans). `11.02` signed off by user; `07.02` noted as not available for now |
 
 ## Wiring and live pass at 8ad57d4
 
