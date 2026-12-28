@@ -4,6 +4,43 @@ The lead owns this ledger. The baseline is the independent clone at f5e15c9 plus
 
 Run ID, starting SHA, contract revision, worker assignments and final integration SHA are to be recorded by the lead. States are pending, active, review, passed, failed or blocked. Only reviewed integrated evidence earns passed. Record owner, failure and next action for each blocked row.
 
+## Pick up here
+
+All 58 parity rows have been graded at 8ad57d4: **41 passed, 17 remaining**
+(14 review, 3 blocked). Work was stopped on 2026-12-28 to save credits.
+
+| Group | Area | Total | Passed | Remaining rows |
+|---|---|---|---|---|
+| 00 | Foundation | 4 | 4 | none |
+| 01 | Client | 6 | 6 | none |
+| 02 | Shell | 5 | 4 | 02.01 |
+| 03 | Chat | 7 | 6 | 03.03 |
+| 04 | Answers | 5 | 3 | 04.01, 04.03 |
+| 05 | History | 4 | 4 | none |
+| 06 | Memory | 5 | 2 | 06.01, 06.03, 06.05 |
+| 07 | Attachments | 4 | 3 | 07.02 (blocked) |
+| 08 | Artifacts | 5 | 5 | none |
+| 09 | Services | 4 | 0 | 09.01, 09.02, 09.03, 09.04 |
+| 10 | Polish | 4 | 4 | none |
+| 11 | Release | 5 | 0 | 11.01, 11.02, 11.03, 11.04 (blocked), 11.05 (blocked) |
+
+The reason for each open row is in the ledger below.
+
+Next steps:
+
+1. Find the failing `bun test` case. The last run, which was stopped from
+   outside while hung, reported 165 passed, 1 skipped, 1 failed. Killing its
+   pyodide worker may have caused the failure (unconfirmed). A rerun with
+   `bun test --timeout 30000` was cut off before reporting a result.
+2. Make citation links keyboard focusable (04.03) and compose the runtime
+   mailbox and turn reducer (02.01, 03.03).
+3. Live-check MCP, usage, project membership and applied memory with fixtures
+   that contain data (06, 09).
+4. Build the Windows package and qualify it on a clean machine (11). 07.02
+   needs a file-drop event that the pinned blood UI does not have.
+5. Audit each card's named tests against the Blood suites, including the rows
+   already passed.
+
 ## Run record
 
 - Run ID: `blood-wave-a-2026-12-27`
@@ -92,14 +129,6 @@ Live runs used `harness/live.ts` against the chat fixture.
 Known gaps beyond the open rows: memory form fields are only boxed when focused,
 the Answers panel is blank with no turns, deleting a project leaves its unsent
 draft, and history shows internal turn IDs.
-
-### Next steps
-
-1. Audit each card's named tests against the Blood suites.
-2. Live-check MCP, usage, project membership and applied memory with fixtures
-   that contain data.
-3. Make citation links keyboard focusable and compose the runtime reducer.
-4. Build the Windows package and qualify it on a clean machine.
 
 ## First composed path, 2026-12-28
 
