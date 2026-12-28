@@ -61,14 +61,14 @@ foreach ($row in $fixtureData.rows) {
 if ($cases.Count -eq 0) { throw "No benchmark cases matched filters Kind='$Kind' CaseId='$CaseId'" }
 
 $sceneTargets = @{
-    'long-chat' = @('Message composer', 'Turn 1000', 'Copy answer')
-    'accessibility' = @('Message composer', 'Approval required', 'Accessibility review')
+    'long-chat' = @('Message composer', 'turn 1000', 'Copy answer')
+    'accessibility' = @('Message composer', 'Approval required', 'Anvil Accessibility Guide')
     'rendering' = @('Message composer', 'Conversation', 'Anvil')
     'empty' = @('Message composer', 'Anvil', 'New chat')
 }
 $sceneScrollTargets = @{
-    'long-chat' = 'Turn 1000'
-    'accessibility' = 'Accessibility review'
+    'long-chat' = 'turn 1000'
+    'accessibility' = 'Update notes.md'
     'rendering' = 'Conversation'
     'empty' = 'Anvil'
 }
@@ -298,8 +298,13 @@ function Invoke-ScrollMeasurement {
     }
     $rectWin = New-Object BloodQualityWin32+RECT
     [void][BloodQualityWin32]::GetWindowRect($session.handle, [ref]$rectWin)
+    $targetRect = Get-QualityElementRect $target
     $screenX = [int](($rectWin.Left + $rectWin.Right) / 2)
     $screenY = [int](($rectWin.Top + $rectWin.Bottom) / 2)
+    if (-not $targetRect.IsEmpty -and $targetRect.Top -ge $rectWin.Top -and $targetRect.Bottom -le $rectWin.Bottom -and $targetRect.Left -ge $rectWin.Left -and $targetRect.Right -le $rectWin.Right) {
+        $screenX = [int](($targetRect.Left + $targetRect.Right) / 2)
+        $screenY = [int](($targetRect.Top + $targetRect.Bottom) / 2)
+    }
     $lParamValue = [int64](($screenY -band 0xffff)) * 65536 + [int64](($screenX -band 0xffff))
     $lParam = [IntPtr]$lParamValue
     $deltaSign = 1

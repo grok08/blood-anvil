@@ -8,6 +8,6 @@ close_sources | accessibility | Close sources | true | true | open source drawer
 source_open | accessibility | Open source 1 | true | true | source drawer exposes an external-open action
 composer_input | accessibility | Message composer | false | true | editable composer must be focusable
 stop_generating | accessibility | Stop generating | true | true | streaming state exposes stop control
-long_chat_tail | long-chat | Turn 1000 | false | false | virtualized long transcript mounts its tail
+long_chat_tail | long-chat | turn 1000 | false | false | virtualized long transcript mounts its tail
 long_chat_tail_copy | long-chat | Copy answer | true | true | mounted tail action row is reachable
 long_chat_composer | long-chat | Message composer | false | true | long transcript keeps composer reachable
