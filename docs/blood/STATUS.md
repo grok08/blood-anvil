@@ -75,6 +75,37 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 | 11.04 | release | review | provisional packaging tests, integrated qualification pending |
 | 11.05 | release | review | provisional packaging tests, integrated qualification pending |
 
+## Lane wiring, 2026-12-29
+
+The kernel now composes answers, history, memory, files, artifacts, services,
+preferences and compare alongside the first path, with their REST operations in
+transport and the workers. `kernel/hostjobs.blood` runs file dialogs, URL open,
+file writes and preference saves on a separate task. No contract revision.
+
+`verify.ps1` passed check, test (551 passed, 251 executed, 300 cached, 0 failed)
+and build. `native_e2e.ts` passed. A live window against the chat fixture showed
+stop, a follow-up turn, steer, tool approval, restart and reopen of a saved
+thread, wheel scroll, and every panel opening.
+
+Not exercised live: file and save dialogs, attachment upload, URL open, theme
+persistence, server switch, compare run, service sub-views, memory inspector,
+and the Answers panel buttons.
+
+No row is passed. Host, shell, rich, compare and artifacts still lack row review.
+
+### Next steps
+
+1. Review and record the host, shell, rich, compare and artifacts rows.
+2. Exercise the items not yet run live.
+3. Close shell 02.05 scroll follow and jump-to-latest. New turns land below the
+   fold.
+4. Known gaps: keyboard shortcuts are unwired, text scale is not applied, no
+   drag and drop, no paste, composer focus requests are ignored, fonts and drafts
+   are not loaded or persisted, the window is
+   assumed to be 1024 by 720, the Artifacts panel is blank with no artifacts,
+   the status panel takes much of the height. The sidebar was once seen
+   collapsed on the Answers panel and did not reproduce.
+
 ## First composed path, 2026-12-28
 
 All 18 lanes are committed. Host, shell, rich, compare and artifacts rows still
@@ -90,18 +121,6 @@ in `target/blood-check/runs/e2e/`. `tests/lead/app.blood` passed 2/2.
 Checked on the composed source: `bun test` 166 passed, 1 skipped, 0 failed, and
 typecheck passed. `verify.ps1` passed check, test (548 passed, 248 executed,
 300 cached, 0 failed) and build, and the repeat harness run passed.
-
-### Next steps
-
-1. Review and record the host, shell, rich, compare and artifacts rows.
-2. Exercise stop, steer, approval, a second turn and reopening a saved thread
-   in the live window.
-3. Wire answers, history, memory, files, artifacts, services, preferences and
-   compare. Workers reject their operations as unavailable today.
-4. Close shell 02.05 scroll follow and jump-to-latest.
-5. Known gaps: paste is not handled, focus requests for the composer are
-   ignored, layout assumes 1024 by 720 because no window size is read, fonts and
-   drafts are not loaded or persisted, the status panel takes much of the height.
 
 ## Takeover at a518749
 

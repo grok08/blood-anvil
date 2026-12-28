@@ -9,6 +9,21 @@ pub struct App {
     pub composer: anvil.composer.State
     pub chat: anvil.chat.State
     pub rich: anvil.rich.State
+    pub answers: anvil.answers.State
+    pub history: anvil.history.State
+    pub memory: anvil.memory.State
+    pub files: anvil.files.State
+    pub artifacts: anvil.artifacts.State
+    pub services: anvil.services.State
+    pub preferences: anvil.preferences.State
+    pub compare: anvil.compare.State
+    pub panel: anvil.contracts.Feature = .Chat
+    pub generation: u64 = 1u64
+    pub jobs: Vec<HostJob> = []
+    pub preferences_file: str = ""
+    pub pending_send: Option<str> = .None
+    pub dialog_ids: Vec<u64> = []
+    pub theme_seen: anvil.preferences.ThemePreference = .Light
     pub inbox: Vec<anvil.contracts.BackendMsg> = []
     pub outbox: Vec<anvil.contracts.Command> = []
     pub clipboard: Option<str> = .None
@@ -28,21 +43,39 @@ pub fn App.new(server: str) -> App {
         composer: anvil.composer.initial()
         chat: anvil.chat.initial()
         rich: anvil.rich.initial()
+        answers: anvil.answers.initial()
+        history: anvil.history.initial()
+        memory: anvil.memory.initial()
+        files: anvil.files.initial()
+        artifacts: anvil.artifacts.initial()
+        services: anvil.services.initial()
+        preferences: anvil.preferences.initial()
+        compare: anvil.compare.initial()
     }
+}
+
+/// Applies the preferences read at startup, before the first frame.
+pub fn App.load_preferences(mut a: App, path: str, loaded: anvil.preferences.PreferencesLoad, resolved: anvil.preferences.ResolvedServer) {
+    a.preferences_file = path.clone()
+    a.server = resolved.origin.clone()
+    a.theme_seen = loaded.preferences.theme
+    a.shell.theme_override = .Some(loaded.preferences.theme.is_dark())
+    if loaded.warning is .Some(warning) { a.notice = .Some(warning.clone()) }
+    anvil.preferences.apply_loaded(mut a.preferences, loaded, resolved)
 }
 
 pub fn App.frame(a: App) -> anvil.contracts.FrameContext {
     anvil.contracts.FrameContext {
         scope: anvil.contracts.Scope {
             server: a.server.clone()
-            generation: 1u64
+            generation: a.generation
             thread_id: a.chat.selected_thread.clone()
         }
         now_seconds: a.now_seconds
         width: a.width
         height: a.height
         dark: anvil.shell.effective_dark(a.shell, anvil.contracts.FrameContext {
-            scope: anvil.contracts.Scope { server: a.server.clone(), generation: 1u64 }
+            scope: anvil.contracts.Scope { server: a.server.clone(), generation: a.generation }
             now_seconds: a.now_seconds
             width: a.width
             height: a.height
@@ -62,6 +95,9 @@ pub fn App.handle(mut a: App, intent: anvil.contracts.Intent) {
         for message in messages {
             a.deliver(message.clone())
         }
+        let frame = a.frame()
+        a.apply(anvil.services.update(mut a.services, intent.clone(), frame.clone()))
+        a.apply(anvil.answers.update(mut a.answers, intent.clone(), frame))
     } else {
         a.route(intent)
     }
@@ -71,32 +107,149 @@ pub fn App.handle(mut a: App, intent: anvil.contracts.Intent) {
 priv fn App.route(mut a: App, intent: anvil.contracts.Intent) {
     let frame = a.frame()
     match intent.clone() {
-        .SelectThread(_) => {
-            a.apply(anvil.shell.update(mut a.shell, intent.clone(), frame.clone()))
+        .Navigate(feature) => a.navigate(feature)
+        .SelectThread(id) => a.select_thread(id.clone())
+        .Submit(request) => a.submit(request.clone())
+        .Steer(request) => a.steer(request.clone())
+        .Stop(_) => {
+            a.apply(anvil.preferences.update(mut a.preferences, intent.clone(), frame.clone()))
             a.apply(anvil.chat.update(mut a.chat, intent, frame))
         }
-        .Submit(_) | .Steer(_) | .Stop(_) => {
-            a.apply(anvil.chat.update(mut a.chat, intent, frame))
-        }
-        .Activate { owner, control, value: _ } => {
-            if owner == .Shell {
-                a.apply(anvil.shell.update(mut a.shell, intent, frame.clone()))
-                if control == "new-chat" {
-                    a.apply(anvil.chat.update(mut a.chat, .SelectThread(""), frame))
-                }
-            } else if owner == .Composer {
-                if control == anvil.chat.COMMIT_DRAFT_CONTROL {
-                    let _ = anvil.composer.acknowledge_latest_submission(mut a.composer, true, .None)
-                } else {
-                    a.apply(anvil.composer.update(mut a.composer, intent, frame))
-                }
-            } else if owner == .Chat {
-                a.apply(anvil.chat.update(mut a.chat, intent, frame))
-            } else if owner == .Rich {
-                a.apply(anvil.rich.update(mut a.rich, intent, frame))
+        .Activate { owner, control, value } => a.activate(owner.clone(), control.clone(), value.clone())
+        .Tick(_) => {}
+    }
+}
+
+priv fn App.navigate(mut a: App, feature: anvil.contracts.Feature) {
+    a.panel = feature
+    let frame = a.frame()
+    let intent: anvil.contracts.Intent = .Navigate(feature)
+    if feature == .Memory {
+        a.apply(anvil.memory.update(mut a.memory, intent, frame))
+    } else if feature == .Preferences {
+        a.apply(anvil.preferences.update(mut a.preferences, intent, frame))
+    } else if feature == .History {
+        a.apply(anvil.history.update(mut a.history, .Activate { owner: .History, control: anvil.history.CONTROL_REFRESH_THREADS.clone(), value: "" }, frame))
+    }
+}
+
+priv fn App.select_thread(mut a: App, id: str) {
+    let frame = a.frame()
+    let intent: anvil.contracts.Intent = .SelectThread(id.clone())
+    a.apply(anvil.shell.update(mut a.shell, intent.clone(), frame.clone()))
+    a.apply(anvil.chat.update(mut a.chat, intent.clone(), frame.clone()))
+    let next = a.frame()
+    a.artifacts = anvil.artifacts.initial()
+    a.apply(anvil.answers.update(mut a.answers, intent.clone(), next.clone()))
+    a.apply(anvil.history.update(mut a.history, intent.clone(), next.clone()))
+    a.apply(anvil.memory.update(mut a.memory, intent.clone(), next.clone()))
+    a.apply(anvil.files.update(mut a.files, intent.clone(), next.clone()))
+    a.apply(anvil.preferences.update(mut a.preferences, intent.clone(), next.clone()))
+    a.apply(anvil.compare.update(mut a.compare, intent, next))
+    if a.chat.snapshots.lookup(id) is .Some(snapshot) { a.seed_snapshot(snapshot.clone()) }
+}
+
+priv fn App.new_chat(mut a: App) {
+    a.select_thread("")
+    a.panel = .Chat
+}
+
+priv fn App.submit(mut a: App, request: anvil.contracts.StartTurnRequest) {
+    let frame = a.frame()
+    let next = request.clone()
+    let key = anvil.files.frame_key(frame.clone())
+    if !anvil.files.entries_for_key(a.files, key).is_empty() {
+        match anvil.files.prepare_submission(mut a.files, frame.clone(), request) {
+            .Some(enriched) => next = enriched.clone()
+            .None => {
+                a.finish_send(.Some(anvil.contracts.Fault { kind: .InvalidRequest, message: "Wait for attachments to finish uploading." }))
+                return
             }
         }
-        .Navigate(_) | .Tick(_) => {}
+    }
+    a.pending_send = next.client_message_id.clone()
+    a.panel = .Chat
+    a.apply(anvil.chat.update(mut a.chat, .Submit(next), frame))
+}
+
+priv fn App.steer(mut a: App, request: anvil.contracts.SteerTurnRequest) {
+    let frame = a.frame()
+    let next = request.clone()
+    let key = anvil.files.frame_key(frame.clone())
+    if !anvil.files.entries_for_key(a.files, key).is_empty() {
+        match anvil.files.prepare_steer(mut a.files, frame.clone(), request) {
+            .Some(enriched) => next = enriched.clone()
+            .None => {
+                a.finish_send(.Some(anvil.contracts.Fault { kind: .InvalidRequest, message: "Wait for attachments to finish uploading." }))
+                return
+            }
+        }
+    }
+    a.pending_send = next.client_message_id.clone()
+    a.apply(anvil.chat.update(mut a.chat, .Steer(next), frame))
+}
+
+priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, value: str) {
+    let frame = a.frame()
+    let intent: anvil.contracts.Intent = .Activate { owner: owner, control: control.clone(), value: value.clone() }
+    match owner {
+        .Shell => {
+            if control == anvil.services.REFRESH_CATALOG_CONTROL {
+                a.reload_shell()
+                return
+            }
+            a.apply(anvil.shell.update(mut a.shell, intent, frame))
+            if control == "new-chat" { a.new_chat() }
+        }
+        .Composer => {
+            if control == anvil.chat.COMMIT_DRAFT_CONTROL {
+                a.finish_send(.None)
+            } else if control == anvil.memory.ROUTE_COMPOSER_DRAFT_INCOGNITO_ON {
+                let _ = anvil.composer.set_draft_incognito(mut a.composer, true)
+            } else if control == anvil.memory.ROUTE_COMPOSER_DRAFT_INCOGNITO_OFF {
+                let _ = anvil.composer.set_draft_incognito(mut a.composer, false)
+            } else {
+                if control == anvil.composer.COMPOSER_CONTROL_BRANCH_CANCEL {
+                    let _ = anvil.history.cancel_branch_parent(mut a.history)
+                }
+                a.apply(anvil.composer.update(mut a.composer, intent, frame))
+            }
+        }
+        .Chat => a.apply(anvil.chat.update(mut a.chat, intent, frame))
+        .Rich => a.apply(anvil.rich.update(mut a.rich, intent, frame))
+        .Answers => a.apply(anvil.answers.update(mut a.answers, intent, frame))
+        .History => a.apply(anvil.history.update(mut a.history, intent, frame))
+        .Memory => a.apply(anvil.memory.update(mut a.memory, intent, frame))
+        .Files => {
+            if control == anvil.files.CONTROL_ATTACH || control == "composer-attach" {
+                a.jobs.push(.PickFiles)
+            } else {
+                a.apply(anvil.files.update(mut a.files, intent, frame))
+            }
+        }
+        .Artifacts => a.apply(anvil.artifacts.update(mut a.artifacts, intent, frame))
+        .Services => a.apply(anvil.services.update(mut a.services, intent, frame))
+        .Preferences => {
+            let selected = a.preferences.selected_thread_id.clone()
+            let new_chats = a.preferences.new_chat_seq
+            a.apply(anvil.preferences.update(mut a.preferences, intent, frame))
+            if a.preferences.new_chat_seq != new_chats {
+                a.new_chat()
+            } else if a.preferences.selected_thread_id is .Some(id) && !(selected is .Some(old) && old == id) {
+                a.select_thread(id.clone())
+                a.panel = .Chat
+            }
+            if a.panel == .Preferences && !a.preferences.settings_open { a.panel = .Chat }
+        }
+        .Compare => a.apply(anvil.compare.update(mut a.compare, intent, frame))
+        .Host => {
+            if control == anvil.answers.EXPORT_CONTROL {
+                a.jobs.push(.SaveFile { suggested: "answer.md", bytes: std.bytes.of_str(value) })
+            } else if control == anvil.services.OPEN_URL_CONTROL || control == "open-external-url" {
+                a.jobs.push(.OpenUrl(value.clone()))
+            }
+        }
+        _ => {}
     }
 }
 
@@ -117,26 +270,191 @@ priv fn App.apply(mut a: App, effects: Vec<anvil.contracts.Effect>) {
 
 priv fn App.deliver(mut a: App, message: anvil.contracts.BackendMsg) {
     let frame = a.frame()
-    if message.owner == .Shell {
-        a.apply(anvil.shell.receive(mut a.shell, message, frame))
-    } else if message.owner == .Chat {
-        let request_id = message.key.request_id
-        let was_send = a.chat.pending_creates.contains(request_id)
-            || a.chat.pending_opens.contains(request_id)
-            || a.chat.pending_steers.contains(request_id)
-        let failure: Option<anvil.contracts.Fault> = match message.reply.clone() {
-            .Failed(fault) => .Some(fault)
-            _ => .None
+    match message.owner {
+        .Shell => {
+            a.apply(anvil.preferences.receive(mut a.preferences, message.clone(), frame.clone()))
+            a.apply(anvil.shell.receive(mut a.shell, message, frame))
         }
-        a.apply(anvil.chat.receive(mut a.chat, message, frame))
-        if was_send && failure is .Some(fault) {
-            let _ = anvil.composer.acknowledge_latest_submission(mut a.composer, false, .Some(fault.clone()))
+        .Chat => a.deliver_chat(message)
+        .Composer => a.apply(anvil.composer.receive(mut a.composer, message, frame))
+        .Answers => a.apply(anvil.answers.receive(mut a.answers, message, frame))
+        .History => {
+            let changed = message.reply is .Thread(_) || message.reply is .Flag(_)
+            if message.reply is .Snapshot(snapshot) { a.install_snapshot(snapshot.clone()) }
+            a.apply(anvil.history.receive(mut a.history, message, frame))
+            if changed { a.reload_shell() }
         }
+        .Memory => {
+            let changed = message.reply is .Project(_) || message.reply is .Thread(_) || message.reply is .Flag(_)
+            a.apply(anvil.memory.receive(mut a.memory, message, frame))
+            if changed { a.reload_shell() }
+        }
+        .Files => {
+            if message.reply is .Download { mime: _, bytes } {
+                a.jobs.push(.SaveFile { suggested: a.attachment_name(message.key.entity.clone()), bytes: bytes.clone() })
+            }
+            a.apply(anvil.files.receive(mut a.files, message, frame))
+        }
+        .Artifacts => a.apply(anvil.artifacts.receive(a.artifacts, message, frame))
+        .Services => a.apply(anvil.services.receive(mut a.services, message, frame))
+        .Preferences => a.apply(anvil.preferences.receive(mut a.preferences, message, frame))
+        .Compare => {
+            if message.reply is .Snapshot(snapshot) { a.install_snapshot(snapshot.clone()) }
+            a.apply(anvil.compare.receive(mut a.compare, message, frame))
+        }
+        _ => {}
     }
     a.sync()
 }
 
-/// Pushes chat's authoritative turn state into the composer, renderer and sidebar.
+priv fn App.deliver_chat(mut a: App, message: anvil.contracts.BackendMsg) {
+    let frame = a.frame()
+    let request_id = message.key.request_id
+    let was_send = a.chat.pending_creates.contains(request_id)
+        || a.chat.pending_opens.contains(request_id)
+        || a.chat.pending_steers.contains(request_id)
+    let failure: Option<anvil.contracts.Fault> = match message.reply.clone() {
+        .Failed(fault) => .Some(fault)
+        _ => .None
+    }
+    match message.reply.clone() {
+        .Packet { seq: _, event } => {
+            anvil.artifacts.apply_turn_event(mut a.artifacts, event.clone())
+            let _ = anvil.answers.apply_event(mut a.answers, event.clone())
+        }
+        _ => {}
+    }
+    let snapshot: Option<anvil.contracts.ThreadSnapshot> = match message.reply.clone() {
+        .Snapshot(value) => .Some(value)
+        _ => .None
+    }
+    a.apply(anvil.chat.receive(mut a.chat, message, frame))
+    if snapshot is .Some(value) { a.seed_snapshot(value.clone()) }
+    if was_send && failure is .Some(fault) {
+        a.finish_send(.Some(fault.clone()))
+    }
+}
+
+/// Settles the draft, its attachments and any answer-panel request after a send.
+priv fn App.finish_send(mut a: App, failure: Option<anvil.contracts.Fault>) {
+    let frame = a.frame()
+    anvil.answers.clear_pending_submission(mut a.answers)
+    let cid = std.mem.replace(mut a.pending_send, .None)
+    match failure {
+        .Some(fault) => {
+            let _ = anvil.composer.acknowledge_latest_submission(mut a.composer, false, .Some(fault.clone()))
+            if cid is .Some(id) {
+                a.apply(anvil.files.on_submission_rejected(mut a.files, frame, id.clone(), fault.clone()))
+            }
+        }
+        .None => {
+            let _ = anvil.composer.acknowledge_latest_submission(mut a.composer, true, .None)
+            if a.chat.selected_thread is .Some(thread_id) {
+                let _ = anvil.history.clear_branch_parent_on_acceptance(mut a.history, thread_id.clone())
+            }
+            if cid is .Some(id) {
+                a.apply(anvil.files.on_submission_accepted(mut a.files, frame, id.clone()))
+            }
+        }
+    }
+}
+
+/// Takes a server-authoritative snapshot from a history or comparison change.
+priv fn App.install_snapshot(mut a: App, snapshot: anvil.contracts.ThreadSnapshot) {
+    let id = snapshot.thread.id.clone()
+    if a.chat.live.lookup(id.clone()) is .Some(live) {
+        if live.status == .Running && !live.final_status_applied { return }
+    }
+    let _ = a.chat.live.remove(id.clone())
+    a.chat.snapshots.insert(id, snapshot.clone())
+    a.seed_snapshot(snapshot)
+}
+
+/// Gives the read-only panels the saved turns of the selected conversation.
+priv fn App.seed_snapshot(mut a: App, snapshot: anvil.contracts.ThreadSnapshot) {
+    let selected = a.chat.selected_thread is .Some(id) && id == snapshot.thread.id
+    if !selected { return }
+    anvil.answers.load_snapshot(mut a.answers, snapshot.clone())
+    anvil.memory.sync_thread_snapshot(mut a.memory, snapshot.clone())
+    for turn in snapshot.turns {
+        anvil.artifacts.load_saved_turn(mut a.artifacts, snapshot.thread.id.clone(), turn.clone())
+    }
+    let frame = a.frame()
+    a.apply(anvil.files.observe_snapshot(mut a.files, frame, snapshot))
+}
+
+priv fn App.reload_shell(mut a: App) {
+    let frame = a.frame()
+    a.apply(anvil.shell.update(mut a.shell, .Activate { owner: .Shell, control: "retry-connection", value: "" }, frame))
+}
+
+priv fn App.attachment_name(a: App, attachment_id: str) -> str {
+    for snapshot in a.chat.snapshots.values() {
+        for turn in snapshot.turns {
+            for record in turn.attachments {
+                if record.id == attachment_id { return record.filename.clone() }
+            }
+        }
+    }
+    "attachment".clone()
+}
+
+/// Drops every server-bound state and reconnects to another server.
+priv fn App.switch_server(mut a: App, next: str) {
+    a.server = next.clone()
+    a.generation += 1u64
+    let theme = a.shell.theme_override
+    a.shell = anvil.shell.initial()
+    a.shell.theme_override = theme
+    a.composer = anvil.composer.initial()
+    a.chat = anvil.chat.initial()
+    a.rich = anvil.rich.initial()
+    a.answers = anvil.answers.initial()
+    a.history = anvil.history.initial()
+    a.memory = anvil.memory.initial()
+    a.files = anvil.files.initial()
+    a.artifacts = anvil.artifacts.initial()
+    a.services = anvil.services.initial()
+    a.compare = anvil.compare.initial()
+    a.pending_send = .None
+    a.rich_thread = ""
+    a.was_streaming = false
+    a.reload_shell()
+}
+
+/// Turns replies from the host worker back into lane state.
+pub fn App.receive_host(mut a: App, result: HostResult) needs { std.sys.Fs } {
+    let frame = a.frame()
+    match result {
+        .Picked(paths) => a.apply(anvil.files.on_files_picked(mut a.files, frame, paths.clone()))
+        .ArtifactDialog { id, path } => {
+            if anvil.artifacts.resolve_export_dialog(mut a.artifacts, id, path.clone()) is .Some(write) {
+                a.jobs.push(.ArtifactWrite(write.clone()))
+            }
+        }
+        .ArtifactWritten { job, result } => anvil.artifacts.complete_export_write(mut a.artifacts, job.clone(), result.clone())
+        .PreferencesSaved { revision, error } => {
+            let reply: anvil.contracts.Reply = match error {
+                .Some(message) => .Failed(anvil.contracts.Fault { kind: .Unavailable, message: message.clone() })
+                .None => .Flag(true)
+            }
+            a.deliver(anvil.contracts.BackendMsg {
+                key: anvil.contracts.RequestKey {
+                    scope: frame.scope.clone()
+                    request_id: revision
+                    operation: anvil.preferences.PREFERENCES_SAVE_OPERATION.clone()
+                    entity: ""
+                }
+                owner: .Preferences
+                reply: reply
+            })
+        }
+        .Notice(message) => a.notice = .Some(message.clone())
+    }
+    a.sync()
+}
+
+/// Pushes chat's authoritative turn state into the other lanes.
 pub fn App.sync(mut a: App) {
     let frame = a.frame()
     let streaming = false
@@ -150,10 +468,11 @@ pub fn App.sync(mut a: App) {
         }
     }
     let steer_ready = turn_id is .Some(_)
-    anvil.composer.set_turn_state(mut a.composer, streaming, steer_ready, turn_id, stopping)
+    anvil.composer.set_turn_state(mut a.composer, streaming, steer_ready, turn_id.clone(), stopping)
     anvil.composer.set_model(mut a.composer, a.shell.selected_model.clone(), anvil.shell.selected_model_label(a.shell))
     a.apply(anvil.composer.sync_frame(mut a.composer, frame.clone()))
     a.sync_answers()
+    anvil.files.sync_context(mut a.files, frame.clone())
 
     let thread = a.chat.selected_thread.clone()
     let finished = a.was_streaming && !streaming
@@ -163,10 +482,64 @@ pub fn App.sync(mut a: App) {
         if !shown {
             a.apply(anvil.shell.update(mut a.shell, .SelectThread(id.clone()), frame.clone()))
         }
+        anvil.answers.set_active_turn(mut a.answers, id.clone(), turn_id)
+        // History learns the thread list later, so the selection is offered until it sticks.
+        if !(a.history.selected_thread_id is .Some(current) && current == id) {
+            a.apply(anvil.history.update(mut a.history, .SelectThread(id.clone()), frame.clone()))
+        }
+        anvil.history.set_thread_active(mut a.history, id.clone(), streaming)
+        anvil.composer.set_branch_parent(mut a.composer, anvil.history.parent_for_next_send(a.history, id.clone()))
     }
+    a.sync_preferences(streaming)
+    a.sync_exports()
     if finished {
         // Titles and new conversations only reach the sidebar through a reload.
-        a.apply(anvil.shell.update(mut a.shell, .Activate { owner: .Shell, control: "retry-connection", value: "" }, frame))
+        a.reload_shell()
+        if thread is .Some(id) {
+            if a.chat.snapshots.lookup(id.clone()) is .Some(snapshot) { a.seed_snapshot(snapshot.clone()) }
+        }
+    }
+}
+
+priv fn App.sync_preferences(mut a: App, streaming: bool) {
+    if a.shell.threads is .Some(threads) {
+        anvil.preferences.set_threads_from_summaries(mut a.preferences, threads.clone())
+    }
+    let frame = a.frame()
+    anvil.preferences.set_live_work(mut a.preferences, anvil.preferences.LiveWork {
+        running_live_turn: streaming
+        pending_live_turn: a.pending_send is .Some(_)
+        uploading_attachment: anvil.files.has_uploading(a.files, frame.clone())
+    })
+    let wanted = a.preferences.preferences.theme
+    if wanted != a.theme_seen {
+        a.theme_seen = wanted
+        a.shell.theme_override = .Some(wanted.is_dark())
+    } else if a.shell.theme_override is .Some(dark) && dark != wanted.is_dark() {
+        // The top bar toggle changed the theme; remember it.
+        let next: anvil.preferences.ThemePreference = if dark { .Dark } else { .Light }
+        let _ = anvil.preferences.set_theme_preference(mut a.preferences, next)
+        a.theme_seen = next
+    }
+    if anvil.preferences.take_pending_save(mut a.preferences) is .Some(pending) {
+        if !a.preferences_file.is_empty() {
+            a.jobs.push(.SavePreferences { path: a.preferences_file.clone(), pending: pending.clone() })
+        }
+    }
+    if anvil.preferences.take_server_switch(mut a.preferences) is .Some(change) {
+        a.switch_server(change.next.clone())
+    }
+}
+
+priv fn App.sync_exports(mut a: App) {
+    for request in anvil.artifacts.take_export_dialogs(mut a.artifacts) {
+        if !a.dialog_ids.contains(request.id) {
+            a.dialog_ids.push(request.id)
+            a.jobs.push(.ArtifactDialog(request.clone()))
+        }
+    }
+    for write in anvil.artifacts.take_export_writes(mut a.artifacts) {
+        a.jobs.push(.ArtifactWrite(write.clone()))
     }
 }
 
@@ -227,21 +600,100 @@ priv fn conversation(a: App, mut v: ui.View<anvil.contracts.Intent>) {
     let tokens = anvil.shell.tokens(frame.dark)
     let style = v.style(ui.Style { color: .Some(tokens.fg), bg: .Some(tokens.bg), pad: ui.Insets.xy(16.0, 8.0) })
     v.col("conversation", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: style }) { mut v =>
+        v.row("panel-bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            panel_button(a, "panel-chat", "Chat", .Chat, mut v)
+            panel_button(a, "panel-answers", "Answers", .Answers, mut v)
+            panel_button(a, "panel-history", "History", .History, mut v)
+            panel_button(a, "panel-memory", "Memory", .Memory, mut v)
+            panel_button(a, "panel-files", "Files", .Files, mut v)
+            panel_button(a, "panel-artifacts", "Artifacts", .Artifacts, mut v)
+            panel_button(a, "panel-services", "Services", .Services, mut v)
+            panel_button(a, "panel-preferences", "Settings", .Preferences, mut v)
+            panel_button(a, "panel-compare", "Compare", .Compare, mut v)
+        }
+        if a.notice is .Some(notice) {
+            v.text("app-notice", notice.clone(), ui.StyleId.none())
+        }
         let thread_id = match a.chat.selected_thread.clone() {
             .Some(id) => id
             .None => ""
         }
-        if thread_id.is_empty() {
-            v.text("conversation-empty", "Ask a question to start a new conversation.", ui.StyleId.none())
+        if a.panel == .Chat {
+            if thread_id.is_empty() {
+                v.text("conversation-empty", "Ask a question to start a new conversation.", ui.StyleId.none())
+            }
+            v.col("conversation-transcript", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                anvil.chat.view_with(a.chat, frame.clone(), mut v, |turn_id, item_id, _text, mut v| {
+                    let key = anvil.rich.scoped_item_key(a.server.clone(), thread_id.clone(), turn_id, item_id)
+                    anvil.rich.view_item(a.rich, key, frame.clone(), ANSWER_WIDTH, mut v)
+                })
+            }
+            if !anvil.files.entries_for_key(a.files, anvil.files.frame_key(frame.clone())).is_empty() {
+                anvil.files.view(a.files, frame.clone(), mut v)
+            }
+            anvil.composer.view(a.composer, frame.clone(), mut v)
+        } else {
+            v.scroll("panel-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+                panel(a, frame.clone(), mut v)
+            }
         }
-        v.col("conversation-transcript", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-            anvil.chat.view_with(a.chat, frame.clone(), mut v, |turn_id, item_id, _text, mut v| {
-                let key = anvil.rich.scoped_item_key(a.server.clone(), thread_id.clone(), turn_id, item_id)
-                anvil.rich.view_item(a.rich, key, frame.clone(), ANSWER_WIDTH, mut v)
-            })
-        }
-        anvil.composer.view(a.composer, frame.clone(), mut v)
     }
+}
+
+priv fn panel_button(a: App, key: str, label: str, feature: anvil.contracts.Feature, mut v: ui.View<anvil.contracts.Intent>) {
+    let shown = if a.panel == feature { "• ${label}" } else { label.clone() }
+    v.button(key, shown, .Navigate(feature))
+}
+
+priv fn panel(a: App, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    match a.panel {
+        .Answers => anvil.answers.view(a.answers, frame, mut v)
+        .History => anvil.history.view(a.history, frame, mut v)
+        .Memory => anvil.memory.view(a.memory, frame, mut v)
+        .Files => files_panel(a, frame, mut v)
+        .Artifacts => anvil.artifacts.view(a.artifacts, frame, mut v)
+        .Services => {
+            v.row("services-open", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button("services-mcp", "MCP servers", .Activate { owner: .Services, control: anvil.services.OPEN_MCP_CONTROL.clone(), value: "" })
+                v.button("services-copilot", "GitHub Copilot", .Activate { owner: .Services, control: anvil.services.OPEN_COPILOT_CONTROL.clone(), value: "" })
+                v.button("services-quota", "Usage and quota", .Activate { owner: .Services, control: anvil.services.OPEN_QUOTA_CONTROL.clone(), value: "" })
+            }
+            anvil.services.view(a.services, frame, mut v)
+        }
+        .Preferences => anvil.preferences.view(a.preferences, frame, mut v)
+        .Compare => compare_panel(a, frame, mut v)
+        _ => {}
+    }
+}
+
+priv fn files_panel(a: App, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    anvil.files.view(a.files, frame.clone(), mut v)
+    if a.chat.selected_thread is .Some(thread_id) {
+        if a.chat.snapshots.lookup(thread_id.clone()) is .Some(snapshot) {
+            for turn in snapshot.turns {
+                anvil.files.saved_attachment_list(a.files, frame.clone(), turn.id.clone(), turn.attachments.clone(), mut v)
+            }
+        }
+    }
+}
+
+priv fn compare_panel(a: App, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    if a.chat.selected_thread is .Some(thread_id) {
+        if a.chat.snapshots.lookup(thread_id.clone()) is .Some(snapshot) {
+            for turn in snapshot.turns {
+                if turn.status == .Running { continue }
+                let label = "Compare: ${turn.user_text}"
+                v.button("compare-open-${turn.id}", label, .Activate {
+                    owner: .Compare
+                    control: anvil.compare.CONTROL_OPEN.clone()
+                    value: anvil.compare.open_value(thread_id.clone(), turn.id.clone())
+                })
+            }
+        }
+    } else {
+        v.text("compare-empty", "Open a conversation to compare one of its answers.", ui.StyleId.none())
+    }
+    anvil.compare.view(a.compare, frame, mut v)
 }
 
 // The pinned UI library reports no window size, so answers wrap to a fixed column.

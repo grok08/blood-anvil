@@ -1,0 +1,190 @@
+namespace anvil.main
+
+// Platform work the lanes ask for: native dialogs, URL opening, file writes and
+// preference saves. Runs on its own worker so dialogs never block the window.
+
+pub enum HostJob {
+    PickFiles
+    OpenUrl(str)
+    SaveFile { suggested: str, bytes: Vec<u8> }
+    ArtifactDialog(anvil.artifacts.ExportDialogRequest)
+    ArtifactWrite(anvil.artifacts.ExportWriteJob)
+    SavePreferences { path: str, pending: anvil.preferences.PendingSave }
+}
+
+pub enum HostResult {
+    Picked(Vec<str>)
+    ArtifactDialog { id: u64, path: Option<str> }
+    ArtifactWritten { job: anvil.artifacts.ExportWriteJob, result: anvil.artifacts.ExportWriteResult }
+    PreferencesSaved { revision: u64, error: Option<str> }
+    Notice(str)
+}
+
+const PICK_SCRIPT: str = "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $$d=New-Object System.Windows.Forms.OpenFileDialog; $$d.Multiselect=$$true; $$d.Title='Attach files'; if($$d.ShowDialog() -eq 'OK'){$$d.FileNames}"
+
+// The suggested name travels in the environment so it is never parsed as script.
+const SAVE_SCRIPT: str = "Add-Type -AssemblyName System.Windows.Forms; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $$d=New-Object System.Windows.Forms.SaveFileDialog; $$d.FileName=$$env:ANVIL_DIALOG_NAME; $$d.OverwritePrompt=$$true; if($$d.ShowDialog() -eq 'OK'){$$d.FileName}"
+
+const DIALOG_WAIT_NS: u64 = 600_000_000_000u64
+
+pub fn serve_host(
+    jobs: std.sync.Channel<HostJob>,
+    results: std.sync.Channel<HostResult>,
+    environment: Vec<str>,
+) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    loop {
+        let job = try jobs.recv()
+        match job {
+            .Ok(next) => run_job(next, environment, results)
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn report(results: std.sync.Channel<HostResult>, move result: HostResult) {
+    let _ = results.send(move result)
+}
+
+priv fn run_job(job: HostJob, environment: Vec<str>, results: std.sync.Channel<HostResult>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    match job {
+        .PickFiles => {
+            match run_dialog(PICK_SCRIPT, "", environment) {
+                .Ok(lines) => report(results, .Picked(lines))
+                .Err(message) => report(results, .Notice(message))
+            }
+        }
+        .OpenUrl(url) => {
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                report(results, .Notice("Only web links can be opened."))
+            } else if !open_url(url) {
+                report(results, .Notice("Could not open the link."))
+            }
+        }
+        .SaveFile { suggested, bytes } => {
+            match run_dialog(SAVE_SCRIPT, suggested, environment) {
+                .Ok(lines) => {
+                    if !lines.is_empty() {
+                        let path = lines[0].clone()
+                        let saved = try {
+                            std.sys.Fs.write_atomic(path, bytes.view_of())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        report(results, .Notice(if saved { "Saved ${path}" } else { "Could not write ${path}" }))
+                    }
+                }
+                .Err(message) => report(results, .Notice(message))
+            }
+        }
+        .ArtifactDialog(request) => {
+            let chosen: Option<str> = match run_dialog(SAVE_SCRIPT, request.suggested_name.clone(), environment) {
+                .Ok(lines) => if lines.is_empty() { .None } else { .Some(lines[0].clone()) }
+                .Err(message) => {
+                    report(results, .Notice(message))
+                    .None
+                }
+            }
+            report(results, .ArtifactDialog { id: request.id, path: chosen })
+        }
+        .ArtifactWrite(write) => {
+            let outcome = anvil.artifacts.write_export_file(write.path.clone(), write.content.clone(), write.overwrite)
+            report(results, .ArtifactWritten { job: write.clone(), result: outcome })
+        }
+        .SavePreferences { path, pending } => {
+            let error: Option<str> = match anvil.preferences.save_preferences_file(path, pending.preferences.clone()) {
+                .Ok(_) => .None
+                .Err(message) => .Some(message.clone())
+            }
+            report(results, .PreferencesSaved { revision: pending.revision, error: error })
+        }
+    }
+}
+
+priv fn open_url(url: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("rundll32.exe")
+    std.sys.arg(mut cmd, "url.dll,FileProtocolHandler")
+    std.sys.arg(mut cmd, url)
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move spawned {
+        .Some(child) => {
+            std.sys.IoChild.close_stdin(mut child)
+            let waited: bool = try {
+                let _ = std.sys.IoChild.wait_within(mut child, 10_000_000_000u64)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            std.sys.IoChild.abort(move child)
+            waited
+        }
+        .None => false
+    }
+}
+
+/// Runs a single-threaded-apartment PowerShell dialog and returns its output lines.
+priv fn run_dialog(script: str, suggested: str, environment: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Clock } {
+    let entries: std.Vec<str> = Vec.new()
+    for entry in environment { entries.push(entry.clone()) }
+    entries.push("ANVIL_DIALOG_NAME=${suggested}")
+    let cmd = std.sys.command("powershell.exe")
+    std.sys.arg(mut cmd, "-NoProfile")
+    std.sys.arg(mut cmd, "-STA")
+    std.sys.arg(mut cmd, "-Command")
+    std.sys.arg(mut cmd, script)
+    cmd.env = .Some(entries)
+    let output = std.bytes.Bytes.with_capacity(65536u64)
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move spawned {
+        .Some(child) => {
+            std.sys.IoChild.close_stdin(mut child)
+            drain_dialog(mut child, mut output)
+            std.sys.IoChild.abort(move child)
+        }
+        .None => return .Err("Could not open the file dialog.")
+    }
+    let lines: Vec<str> = []
+    match try output.to_str() {
+        .Ok(text) => {
+            for line in text.split("\n") {
+                let trimmed = line.trim()
+                if !trimmed.is_empty() { lines.push(trimmed.clone()) }
+            }
+        }
+        .Err(_) => return .Err("The file dialog returned an unreadable path.")
+    }
+    .Ok(move lines)
+}
+
+// Drains while the dialog is open so a long selection cannot fill the pipe.
+priv fn drain_dialog(mut child: std.sys.IoChild, mut output: std.bytes.Bytes) needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + DIALOG_WAIT_NS
+    while std.sys.Clock.now() < deadline {
+        if read_step(mut child, mut output, 100_000_000u64) > 0u64 { continue }
+        let exited: bool = try {
+            std.sys.IoChild.try_wait(mut child)?.is_some()
+        } catch {
+            std.sys.IoError { .. } => true
+        }
+        if exited {
+            while read_step(mut child, mut output, 100_000_000u64) > 0u64 {}
+            break
+        }
+    }
+}
+
+priv fn read_step(mut child: std.sys.IoChild, mut output: std.bytes.Bytes, timeout_ns: u64) -> u64 {
+    try {
+        std.sys.IoChild.read_stdout_within(mut child, mut output, timeout_ns)?
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+}

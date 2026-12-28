@@ -39,23 +39,78 @@ priv fn perform(
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     server: str,
 ) needs { std.sys.Net } fails { anvil.contracts.Fault } {
-    let client = anvil.transport.Client.new(server)?
+    // Requests carry their server, so a settings switch needs no new workers.
+    let origin = if command.key.scope.server.is_empty() { server.clone() } else { command.key.scope.server.clone() }
+    let client = anvil.transport.Client.new(origin)?
     let thread_id = match command.key.scope.thread_id.clone() {
         .Some(id) => id
         .None => ""
     }
     match command.op.clone() {
         .Health => send(replies, command, .Health(client.health()?))
-        .Models => send(replies, command, .Models(client.catalog(false)?))
+        .Models => send(replies, command, .Models(client.catalog(command.key.entity == anvil.services.MODELS_QUOTA_ENTITY)?))
         .Projects => send(replies, command, .Projects(anvil.contracts.ProjectsResponse { projects: client.list_projects()? }))
+        .CreateProject(request) => send(replies, command, .Project(anvil.contracts.ProjectResponse { project: client.create_project(request)? }))
+        .UpdateProject(request) => send(replies, command, .Project(anvil.contracts.ProjectResponse { project: client.update_project(command.key.entity.clone(), request)? }))
+        .DeleteProject => {
+            client.delete_project(command.key.entity.clone())?
+            send(replies, command, .Flag(true))
+        }
         .Threads => send(replies, command, .Threads(anvil.contracts.ThreadsResponse { threads: client.list_threads()? }))
         .Snapshot => send(replies, command, .Snapshot(client.get_thread_snapshot(thread_id)?))
         .CreateThread(request) => send(replies, command, .Thread(anvil.contracts.ThreadResponse { thread: client.create_thread(request)? }))
+        .UpdateThread(request) => send(replies, command, .Thread(anvil.contracts.ThreadResponse { thread: client.update_thread(thread_id, request)? }))
+        .DeleteThread => {
+            client.delete_thread(thread_id)?
+            send(replies, command, .Flag(true))
+        }
+        .Revert(request) => send(replies, command, .Snapshot(client.revert_thread(thread_id, request)?))
+        .Fork(request) => send(replies, command, .Snapshot(client.fork_thread(thread_id, request)?))
         .Start(request) => pump(client.open_turn(thread_id, request)?, command, replies)
         .Steer(request) => pump(client.open_steer(thread_id, request)?, command, replies)
         .Interrupt(request) => send(replies, command, .Flag(client.interrupt_turn(thread_id, request)?))
         .Approve(request) => send(replies, command, .Flag(client.resolve_tool_approval(thread_id, command.key.entity.clone(), request)?))
-        _ => fail anvil.contracts.Fault { kind: .Unavailable, message: "This action is not available in this build yet." }
+        .Upload { filename, mime, bytes } => {
+            let record = client.upload_attachment(command.key.scope.thread_id.clone(), filename, mime, bytes.view_of())?
+            send(replies, command, .Attachment(record))
+        }
+        .Download => {
+            let file = client.download_attachment(command.key.entity.clone())?
+            send(replies, command, .Download { mime: file.content_type.clone(), bytes: file.data.clone() })
+        }
+        .DeleteAttachment => {
+            client.delete_attachment(command.key.entity.clone())?
+            send(replies, command, .Flag(true))
+        }
+        .Memory => {
+            let wait = command.key.operation == anvil.memory.OP_MEMORY_REFRESH
+            send(replies, command, .Memory(client.get_memory(command.key.entity.clone(), wait)?))
+        }
+        .Profile(request) => send(replies, command, .Profile(client.update_profile(request)?))
+        .CreateFact(request) => send(replies, command, .Fact(client.create_fact(request)?))
+        .UpdateFact(request) => send(replies, command, .Fact(client.update_fact(command.key.entity.clone(), request)?))
+        .DeleteFact => {
+            if command.key.operation == anvil.memory.OP_EPISODE_DELETE {
+                client.delete_episode(command.key.entity.clone())?
+            } else {
+                client.delete_fact(command.key.entity.clone())?
+            }
+            send(replies, command, .Flag(true))
+        }
+        .Feedback(request) => send(replies, command, .Feedback(client.send_feedback(request)?))
+        .Servers => send(replies, command, .Servers(anvil.contracts.ServersResponse { servers: client.list_servers()? }))
+        .Reload => send(replies, command, .Servers(anvil.contracts.ServersResponse { servers: client.reload_servers()? }))
+        .UpdateServer(request) => send(replies, command, .Servers(anvil.contracts.ServersResponse { servers: client.update_server(command.key.entity.clone(), request)? }))
+        .Providers => send(replies, command, .Providers(anvil.contracts.ProvidersResponse { providers: client.list_providers()? }))
+        .DeviceStart => send(replies, command, .DeviceStart(client.start_device_flow()?))
+        .DevicePoll(request) => {
+            let poll = client.poll_device_flow(request)?
+            send(replies, command, .DevicePoll(anvil.contracts.DevicePollResponse { status: poll.status, account_label: poll.account_label.clone() }))
+        }
+        .Disconnect => {
+            client.disconnect_copilot()?
+            send(replies, command, .Flag(true))
+        }
     }
 }
 

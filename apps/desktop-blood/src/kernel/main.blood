@@ -9,37 +9,76 @@ pub fn server_url() -> str needs { std.sys.Env } {
     }
 }
 
-pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.tasks.Tasks, ui.WindowHost } {
-    let server = server_url()
+/// Reads saved preferences and resolves the server: environment first, then saved.
+priv fn start_app() -> App needs { std.sys.Env, std.sys.Fs } {
+    let env = std.sys.Env.var_non_empty(anvil.contracts.SERVER_ENV_VAR)
+    let path = match std.sys.Env.var_non_empty("LOCALAPPDATA") {
+        .Some(dir) => anvil.preferences.preferences_path(std.path.join(dir, anvil.preferences.PREFERENCES_DIR_ID))
+        .None => ""
+    }
+    let app = App.new(server_url())
+    if path.is_empty() { return app }
+    let loaded = anvil.preferences.load_preferences_file(path.clone())
+    match anvil.preferences.resolve_startup_server(.None, env, loaded.preferences.server_url.clone()) {
+        .Ok(resolved) => App.load_preferences(mut app, path, loaded, resolved)
+        .Err(_) => app.notice = .Some("The configured server address is not valid.")
+    }
+    app
+}
+
+/// The environment for child dialogs; workers cannot read it themselves.
+priv fn dialog_environment() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        let key = pair.0
+        let value = pair.1
+        if key != "ANVIL_DIALOG_NAME" { entries.push("${key}=${value}") }
+    }
+    entries
+}
+
+pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost } {
+    let app = start_app()
+    let environment = dialog_environment()
+    let server = app.server.clone()
     let commands = std.sync.Channel.new<anvil.contracts.Command>(0u64)
     let replies = std.sync.Channel.new<anvil.contracts.BackendMsg>(0u64)
+    let jobs = std.sync.Channel.new<HostJob>(0u64)
+    let results = std.sync.Channel.new<HostResult>(0u64)
     let code = scope {
         let first = fork { serve(commands, replies, server.clone()) }
         let second = fork { serve(commands, replies, server.clone()) }
         let third = fork { serve(commands, replies, server.clone()) }
         let fourth = fork { serve(commands, replies, server.clone()) }
-        let result = window_loop(commands, replies, server.clone())
+        let host = fork { serve_host(jobs, results, environment.clone()) }
+        let result = window_loop(move app, commands, replies, jobs, results)
         commands.close()
+        jobs.close()
         // Wakes workers blocked on an open turn stream so the window can exit.
         std.tasks.scope_token().cancel()
         first.join_ok()
         second.join_ok()
         third.join_ok()
         fourth.join_ok()
+        host.join_ok()
         result
     }
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move replies)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
     code
 }
 
 priv fn window_loop(
+    move start: App,
     commands: std.sync.Channel<anvil.contracts.Command>,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
-    server: str,
-) -> u8 needs { std.sys.Clock, ui.WindowHost } {
-    let app = App.new(server)
-    let dark = false
+    jobs: std.sync.Channel<HostJob>,
+    results: std.sync.Channel<HostResult>,
+) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    let app = move start
+    let dark = app.frame().dark
     let sh = ui.Window.open(
         anvil.host.WINDOW_WIDTH,
         anvil.host.WINDOW_HEIGHT,
@@ -59,8 +98,9 @@ priv fn window_loop(
     let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, anvil.host.zero_host_event())
     let _ = w.step_host_with(app, mut sh, app_draw)
     ui.dispatch_with(mut w, mut app, .Tick(0.0), app_draw, app_on)
+    let ticked = 0.0
     loop {
-        flush(mut app, commands, sh.host_handle())
+        flush(mut app, commands, jobs, sh.host_handle())
         let next_dark = app.frame().dark
         if next_dark != dark {
             dark = next_dark
@@ -82,8 +122,18 @@ priv fn window_loop(
             }
             received += 1u64
         }
-        if received > 0u64 {
-            let now = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
+        let hosted: u64 = 0u64
+        while hosted < 16u64 {
+            match results.try_recv() {
+                .Ok(result) => App.receive_host(mut app, result)
+                .Err(_) => break
+            }
+            hosted += 1u64
+        }
+        let now = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
+        // Device-flow polling and copy feedback need a clock even when idle.
+        if received > 0u64 || hosted > 0u64 || now - ticked >= 0.5 {
+            ticked = now
             ui.dispatch_with(mut w, mut app, .Tick(now), app_draw, app_on)
         }
     }
@@ -92,9 +142,12 @@ priv fn window_loop(
     0u8
 }
 
-priv fn flush(mut app: App, commands: std.sync.Channel<anvil.contracts.Command>, host: u64) needs { ui.WindowHost } {
+priv fn flush(mut app: App, commands: std.sync.Channel<anvil.contracts.Command>, jobs: std.sync.Channel<HostJob>, host: u64) needs { ui.WindowHost } {
     for command in std.mem.take(mut app.outbox) {
         let _ = commands.send(command.clone())
+    }
+    for job in std.mem.take(mut app.jobs) {
+        let _ = jobs.send(job.clone())
     }
     if app.clipboard is .Some(text) {
         ui.WindowHost.clipboard_write(host, std.bytes.of_str(text).view_of())

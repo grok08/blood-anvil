@@ -7,6 +7,8 @@ using System;
 using System.Runtime.InteropServices;
 public static class Win {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
@@ -28,6 +30,15 @@ switch ($Action) {
         Send 0x202 0 $pos
     }
     'type' { foreach ($c in $Value.ToCharArray()) { Send 0x102 ([int]$c) 1 } }
+    'wheel' {
+        # x,y,notches: positive notches scroll towards the top.
+        $x, $y, $notches = $Value.Split(',')
+        $point = New-Object Win+POINT
+        $point.X = [int]([double]$x * $scale); $point.Y = [int]([double]$y * $scale)
+        [void][Win]::ClientToScreen($handle, [ref]$point)
+        Send 0x200 0 (([int]([double]$y * $scale) -shl 16) -bor [int]([double]$x * $scale))
+        Send 0x20A ([long](120 * [int]$notches) -shl 16) (($point.Y -shl 16) -bor ($point.X -band 0xFFFF))
+    }
     'enter' { Send 0x100 0x0D 1; Send 0x101 0x0D 0xC0000001L }
     'close' { Send 0x10 0 0 }
     'shot' {

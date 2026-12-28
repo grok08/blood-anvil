@@ -66,3 +66,51 @@ test "a refused message keeps the draft for retry" {
     lead_reply(mut app, create, .Failed(anvil.contracts.Fault { kind: .Transport, message: "server offline" }))
     assert app.composer.draft_text == "keep me"
 }
+
+test "opening a panel loads it and the attach button asks for a file dialog" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    app.handle(.Tick(0.0))
+    let before = app.outbox.len()
+
+    app.handle(.Navigate(.Memory))
+    assert app.panel == .Memory
+    assert app.outbox.len() > before
+
+    app.handle(.Activate { owner: .Composer, control: "composer-attach", value: "" })
+    assert app.jobs.len() == 1u64
+    assert app.jobs[0u64] is .PickFiles
+}
+
+test "history selects the open conversation once it learns the thread list" {
+    let app = anvil.main.App.new("http://127.0.0.1:3001")
+    app.handle(.Tick(0.0))
+    app.handle(anvil.composer.text_activation("hello"))
+    app.handle(anvil.composer.key_activation(.Enter, ui.Mods {}, false))
+    let summary = anvil.chat.thread_summary("thread-1", "hello")
+    lead_reply(mut app, lead_chat_command(app, "create_thread"), .Thread(anvil.contracts.ThreadResponse { thread: summary.clone() }))
+
+    app.handle(.Navigate(.History))
+    for command in app.outbox {
+        if command.owner == .History && command.key.operation == "threads" {
+            lead_reply(mut app, command.clone(), .Threads(anvil.contracts.ThreadsResponse { threads: [summary.clone()] }))
+            break
+        }
+    }
+
+    assert app.history.selected_thread_id is .Some(selected) && selected == "thread-1"
+}
+
+test "a message waits for its attachment to finish uploading" {
+    provide { std.sys.Host } {
+        let app = anvil.main.App.new("http://127.0.0.1:3001")
+        app.handle(.Tick(0.0))
+        anvil.main.App.receive_host(mut app, .Picked(["fixtures/lead/steps.txt"]))
+        app.handle(anvil.composer.text_activation("see attached"))
+        app.handle(anvil.composer.key_activation(.Enter, ui.Mods {}, false))
+
+        assert app.composer.draft_text == "see attached"
+        for command in app.outbox {
+            assert command.key.operation != "create_thread" && command.key.operation != "open_turn"
+        }
+    }
+}

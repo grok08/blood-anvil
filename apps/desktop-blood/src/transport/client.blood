@@ -1826,6 +1826,139 @@ pub fn Client.delete_attachment(c: Client, attachment_id: str) -> () needs { std
     require_deleted(body)?
 }
 
+// ---------------------------------------------------------------------------
+// Memory, MCP and provider operations
+// ---------------------------------------------------------------------------
+
+priv fn call_text(c: Client, method: str, path: str, payload: Option<str>) -> str needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let body = match payload {
+        .Some(text) => json_exchange(c, method, path, text_to_bytes(text), true)?
+        .None => json_exchange(c, method, path, empty_bytes(), false)?
+    }
+    body_text(body)?
+}
+
+priv fn item_path(prefix: str, id: str) -> str fails { anvil.contracts.Fault } {
+    require_nonempty(id, "id must not be empty")?
+    let path: str = prefix.clone()
+    path.push(encode_rfc3986(id))
+    path
+}
+
+/// `scope_key` is "global" or "project:<id>".
+pub fn Client.get_memory(c: Client, scope_key: str, wait: bool) -> anvil.contracts.MemoryInspectorSnapshot needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let project = if scope_key.starts_with("project:") { scope_key[8..].clone() } else { "global".clone() }
+    let path = item_path("/api/memory?projectId=", project)?
+    if wait { path.push("&wait=1") }
+    let text = call_text(c, "GET", path, .None)?
+    try {
+        anvil.schema.decode_memory_snapshot(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+}
+
+pub fn Client.update_profile(c: Client, request: anvil.contracts.UpdateUserProfileRequest) -> anvil.contracts.UserProfile needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let text = call_text(c, "PUT", "/api/memory/profile", .Some(anvil.schema.encode_update_user_profile(request)))?
+    try {
+        anvil.schema.decode_profile(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+}
+
+priv fn fact_from(text: str) -> anvil.contracts.TemporalFact fails { anvil.contracts.Fault } {
+    try {
+        anvil.schema.decode_fact(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+}
+
+pub fn Client.create_fact(c: Client, request: anvil.contracts.CreateTemporalFactRequest) -> anvil.contracts.TemporalFact needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let text = call_text(c, "POST", "/api/memory/facts", .Some(anvil.schema.encode_create_temporal_fact(request)))?
+    fact_from(text)?
+}
+
+pub fn Client.update_fact(c: Client, fact_id: str, request: anvil.contracts.UpdateTemporalFactRequest) -> anvil.contracts.TemporalFact needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = item_path("/api/memory/facts/", fact_id)?
+    let text = call_text(c, "PATCH", path, .Some(anvil.schema.encode_update_temporal_fact(request)))?
+    fact_from(text)?
+}
+
+pub fn Client.delete_fact(c: Client, fact_id: str) -> () needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = item_path("/api/memory/facts/", fact_id)?
+    let body = json_exchange(c, "DELETE", path, empty_bytes(), false)?
+    require_deleted(body)?
+}
+
+pub fn Client.delete_episode(c: Client, episode_id: str) -> () needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = item_path("/api/memory/episodes/", episode_id)?
+    let body = json_exchange(c, "DELETE", path, empty_bytes(), false)?
+    require_deleted(body)?
+}
+
+pub fn Client.send_feedback(c: Client, request: anvil.contracts.CreateMemoryFeedbackRequest) -> anvil.contracts.MemoryFeedback needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let text = call_text(c, "POST", "/api/memory/feedback", .Some(anvil.schema.encode_create_memory_feedback(request)))?
+    try {
+        anvil.schema.decode_feedback(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+}
+
+priv fn servers_from(text: str) -> Vec<anvil.contracts.McpServerStatus> fails { anvil.contracts.Fault } {
+    try {
+        anvil.schema.decode_servers(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+}
+
+pub fn Client.list_servers(c: Client) -> Vec<anvil.contracts.McpServerStatus> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    servers_from(call_text(c, "GET", "/api/mcp/servers", .None)?)?
+}
+
+pub fn Client.reload_servers(c: Client) -> Vec<anvil.contracts.McpServerStatus> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    servers_from(call_text(c, "POST", "/api/mcp/reload", .None)?)?
+}
+
+pub fn Client.update_server(c: Client, name: str, request: anvil.contracts.UpdateMcpServerRequest) -> Vec<anvil.contracts.McpServerStatus> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let path = item_path("/api/mcp/servers/", name)?
+    servers_from(call_text(c, "PATCH", path, .Some(anvil.schema.encode_update_mcp_server(request)))?)?
+}
+
+pub fn Client.list_providers(c: Client) -> Vec<anvil.contracts.ProviderAuthStatus> needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let text = call_text(c, "GET", "/api/providers/auth", .None)?
+    try {
+        anvil.schema.decode_providers(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+}
+
+pub fn Client.start_device_flow(c: Client) -> anvil.contracts.CopilotDeviceFlowStart needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let text = call_text(c, "POST", "/api/providers/github-copilot/device/start", .None)?
+    try {
+        anvil.schema.decode_device_start(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+}
+
+pub fn Client.poll_device_flow(c: Client, request: anvil.contracts.DevicePollRequest) -> anvil.contracts.CopilotDeviceFlowPoll needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let text = call_text(c, "POST", "/api/providers/github-copilot/device/poll", .Some(anvil.schema.encode_device_poll(request)))?
+    try {
+        anvil.schema.decode_device_poll(text)?
+    } catch {
+        anvil.schema.CodecError { path: p, message: _ } => fail codec_fault(p)
+    }
+}
+
+pub fn Client.disconnect_copilot(c: Client) -> () needs { std.sys.Net } fails { anvil.contracts.Fault } {
+    let _ = call_text(c, "DELETE", "/api/providers/github-copilot/auth", .None)?
+}
+
 priv fn scalar_len_at(s: str, i: u64) -> u64 {
     if i >= s.len() {
         return 0
