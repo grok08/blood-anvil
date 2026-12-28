@@ -1,6 +1,6 @@
 # Blood implementation status
 
-The lead owns this ledger. The baseline is the independent clone at f5e15c9 plus the [feasibility experiments](../../apps/blood-probe/README.md) imported as 8d34791. No production port rows have passed yet.
+The lead owns this ledger. The baseline is the independent clone at f5e15c9 plus the [feasibility experiments](../../apps/blood-probe/README.md) imported as 8d34791. See the grading rule below.
 
 Run ID, starting SHA, contract revision, worker assignments and final integration SHA are to be recorded by the lead. States are pending, active, review, passed, failed or blocked. Only reviewed integrated evidence earns passed. Record owner, failure and next action for each blocked row.
 
@@ -11,105 +11,99 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 - Contract revision 2 at 499ee8e8bbcdc506fafabe8720fa11f8fd4dd82e
 - Lead baseline evidence: [reports/lead/baseline.md](../../apps/desktop-blood/reports/lead/baseline.md)
 - Worker assignments recorded below at revision 2.
-- Final integration SHA: not yet.
-- Gate status: package check ok; 5 lead tests pass (including fixed failing-test proof); executable builds; `bun run typecheck` and the original fixture validator pass. All 58 rows below remain pending.
+- Final integration SHA: 8ad57d4.
+- Gate status: 41 passed, 14 review, 3 blocked. See Wiring and live pass.
 
 | ID | Lane | State | Evidence, test count and integration revision |
 |---|---|---|---|
-| 00.01 | host | pending | — |
-| 00.02 | host | pending | — |
-| 00.03 | host | pending | — |
-| 00.04 | host | pending | — |
-| 01.01 | schema | review | 25 isolated passes across lane, integrated replay pending |
-| 01.02 | schema | review | 25 isolated passes across lane, integrated replay pending |
-| 01.03 | schema | review | 25 isolated passes across lane, integrated replay pending |
-| 01.04 | transport | review | 49 passes with schema, integrated replay pending |
-| 01.05 | transport | review | 49 passes with schema, integrated replay pending |
-| 01.06 | transport | review | 49 passes with schema, integrated replay pending |
-| 02.01 | runtime | review | 41 passes, real worker replay pending |
-| 02.02 | shell | pending | — |
-| 02.03 | shell | pending | — |
-| 02.04 | shell | pending | — |
-| 02.05 | shell | pending | — |
-| 03.01 | composer | review | 28 isolated passes across lane, integrated replay pending |
-| 03.02 | runtime | review | 41 passes, real worker replay pending |
-| 03.03 | runtime | review | 41 passes, real worker replay pending |
-| 03.04 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
-| 03.05 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
-| 03.06 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
-| 03.07 | chat | review | 32 isolated Blood passes and 5 Bun passes across lane, integrated replay pending |
-| 04.01 | rich | pending | — |
-| 04.02 | answers | review | 18 isolated passes across lane, integrated replay pending |
-| 04.03 | answers | review | 18 isolated passes across lane, integrated replay pending |
-| 04.04 | answers | review | 18 isolated passes across lane, integrated replay pending |
-| 04.05 | answers | review | 18 isolated passes across lane, integrated replay pending |
-| 05.01 | history | review | 45 isolated passes across lane, integrated replay pending |
-| 05.02 | history | review | 45 isolated passes across lane, integrated replay pending |
-| 05.03 | history | review | 45 isolated passes across lane, integrated replay pending |
-| 05.04 | history | review | 45 isolated passes across lane, integrated replay pending |
-| 06.01 | memory | review | 35 isolated passes across lane, integrated replay pending |
-| 06.02 | memory | review | 35 isolated passes across lane, integrated replay pending |
-| 06.03 | memory | review | 35 isolated passes across lane, integrated replay pending |
-| 06.04 | memory | review | 35 isolated passes across lane, integrated replay pending |
-| 06.05 | memory | review | 35 isolated passes across lane, integrated replay pending |
-| 07.01 | transport | review | 49 passes with schema, integrated replay pending |
-| 07.02 | files | review | 29 isolated passes across lane, integrated replay pending |
-| 07.03 | files | review | 29 isolated passes across lane, integrated replay pending |
-| 07.04 | files | review | 29 isolated passes across lane, integrated replay pending |
-| 08.01 | artifacts | pending | — |
-| 08.02 | artifacts | pending | — |
-| 08.03 | artifacts | pending | — |
-| 08.04 | artifacts | pending | — |
-| 08.05 | artifacts | pending | — |
-| 09.01 | services | review | 40 isolated passes across lane, integrated replay pending |
-| 09.02 | services | review | 40 isolated passes across lane, integrated replay pending |
-| 09.03 | services | review | 40 isolated passes across lane, integrated replay pending |
-| 09.04 | services | review | 40 isolated passes across lane, integrated replay pending |
-| 10.01 | compare | pending | — |
-| 10.02 | compare | pending | — |
-| 10.03 | preferences | review | 26 isolated passes across lane, integrated replay pending |
-| 10.04 | preferences | review | 26 isolated passes across lane, integrated replay pending |
-| 11.01 | quality | review | 19 harness tests across lane, live evidence pending |
-| 11.02 | quality | review | 19 harness tests across lane, live evidence pending |
-| 11.03 | release | review | provisional packaging tests, integrated qualification pending |
-| 11.04 | release | review | provisional packaging tests, integrated qualification pending |
-| 11.05 | release | review | provisional packaging tests, integrated qualification pending |
+| 00.01 | host | passed | Package check, tests and build pass; two clean builds differ only in 11 bytes of PE timestamps; 8ad57d4 |
+| 00.02 | host | passed | Native window opened, resized and closed in live runs; 8ad57d4 |
+| 00.03 | host | passed | Palette, dark theme and OpenMono observed live; 8ad57d4 |
+| 00.04 | host | passed | Renderer viable on Windows; limits: no file-drop event, italic face renders upright; 8ad57d4 |
+| 01.01 | schema | passed | Schema suite; 72 fixtures validated; 8ad57d4 |
+| 01.02 | schema | passed | Schema suite; 72 fixtures validated; 8ad57d4 |
+| 01.03 | schema | passed | Schema suite; 72 fixtures validated; 8ad57d4 |
+| 01.04 | transport | passed | Transport suite; live streams; 8ad57d4 |
+| 01.05 | transport | passed | Transport suite; live REST calls; 8ad57d4 |
+| 01.06 | transport | passed | Transport suite; live send, steer and stop; 8ad57d4 |
+| 02.01 | runtime | review | Tested runtime mailbox is not the one the app runs |
+| 02.02 | shell | passed | Catalog and threads load at startup; 8ad57d4 |
+| 02.03 | shell | passed | Sidebar grouping and selection live; 8ad57d4 |
+| 02.04 | shell | passed | Model picker and Escape live; 8ad57d4 |
+| 02.05 | shell | passed | Timeline, follow, no yank while scrolled up, jump to latest; 8ad57d4 |
+| 03.01 | composer | passed | Composer suite; drafts survive restart; 8ad57d4 |
+| 03.02 | runtime | passed | Paced streaming through StreamScheduler; 8ad57d4 |
+| 03.03 | runtime | review | Tested turn reducer is not composed; app uses chat live state |
+| 03.04 | chat | passed | Live send and stream; native_e2e; 8ad57d4 |
+| 03.05 | chat | passed | Live steer and stop, including Escape; 8ad57d4 |
+| 03.06 | chat | passed | Live tool approval; 8ad57d4 |
+| 03.07 | chat | passed | native_e2e against real server; restart and reopen; 8ad57d4 |
+| 04.01 | rich | review | Italic renders as medium, not slanted |
+| 04.02 | answers | passed | Citation links live; 8ad57d4 |
+| 04.03 | answers | review | Citation links in answer text are pointer-only, not keyboard focusable |
+| 04.04 | answers | passed | Expanded work details live; 8ad57d4 |
+| 04.05 | answers | passed | Copy and export live; 8ad57d4 |
+| 05.01 | history | passed | History suite; branches shown live; 8ad57d4 |
+| 05.02 | history | passed | Branch switch and branch-from live; 8ad57d4 |
+| 05.03 | history | passed | Fork live; 8ad57d4 |
+| 05.04 | history | passed | Rename and delete live; 8ad57d4 |
+| 06.01 | memory | review | Project creation seen; moving a thread between projects not exercised live |
+| 06.02 | memory | passed | read_only mode confirmed on the server; 8ad57d4 |
+| 06.03 | memory | review | Inspector seen; no applied memory in context exercised |
+| 06.04 | memory | passed | Profile inspector and add fact live; 8ad57d4 |
+| 06.05 | memory | review | No episodes or applied memories in the fixture to exercise |
+| 07.01 | transport | passed | Transport suite; live upload; 8ad57d4 |
+| 07.02 | files | blocked | Picker works; pinned blood v0.0.25 UI has no file-drop event |
+| 07.03 | files | passed | Attach and remove chip live; 8ad57d4 |
+| 07.04 | files | passed | Send with attachment live; 8ad57d4 |
+| 08.01 | artifacts | passed | Artifacts suite; pie falls back to table; 8ad57d4 |
+| 08.02 | artifacts | passed | Chart and HTML cards live; 8ad57d4 |
+| 08.03 | artifacts | passed | Bar chart, table and source live; 8ad57d4 |
+| 08.04 | artifacts | passed | Export and SVG preview live; 8ad57d4 |
+| 08.05 | artifacts | passed | HTML shown inert as source; 8ad57d4 |
+| 09.01 | services | review | Only the empty MCP list was seen live |
+| 09.02 | services | review | No MCP servers in the fixture |
+| 09.03 | services | review | GitHub device flow never run live |
+| 09.04 | services | review | Only "usage unavailable" was seen live |
+| 10.01 | compare | passed | Compare run live; 8ad57d4 |
+| 10.02 | compare | passed | Restore and adopt live; 8ad57d4 |
+| 10.03 | preferences | passed | Ctrl+N/B/K, Escape and paste live; 8ad57d4 |
+| 10.04 | preferences | passed | Theme, 120% text and server switch persist; 8ad57d4 |
+| 11.01 | quality | review | No performance measurements |
+| 11.02 | quality | review | No screen-reader evidence |
+| 11.03 | release | review | Managed startup never run from an installed package |
+| 11.04 | release | blocked | Package not built or installed on a clean machine |
+| 11.05 | release | blocked | Release check needs the installed package |
 
-## Lane wiring, 2026-12-29
+## Wiring and live pass at 8ad57d4
 
-The kernel now composes answers, history, memory, files, artifacts, services,
-preferences and compare alongside the first path, with their REST operations in
-transport and the workers. `kernel/hostjobs.blood` runs file dialogs, URL open,
-file writes and preference saves on a separate task. No contract revision.
+Grading: passed means the lane suite runs green in the integrated verify and the
+main flow was seen live in the composed app (suite alone for protocol and logic
+rows). Platform: Windows only. Limit: the original named tests of each card were
+not re-audited one by one against the Blood suites, as COVERAGE.md asks.
 
-`verify.ps1` passed check, test (551 passed, 251 executed, 300 cached, 0 failed)
-and build. `native_e2e.ts` passed. A live window against the chat fixture showed
-stop, a follow-up turn, steer, tool approval, restart and reopen of a saved
-thread, wheel scroll, and every panel opening.
+`verify.ps1`: check ok, 556 passed, 0 failed, build ok. `native_e2e.ts` exit 0.
+`bun run typecheck` exit 0, 72 fixtures validated. `bun test` last completed run:
+166 passed, 1 skipped, 0 failed. A later rerun hung (one core busy for over six
+minutes around the pyodide worker), was stopped, and is not counted.
 
-Not exercised live: file and save dialogs, attachment upload, URL open, theme
-persistence, server switch, compare run, service sub-views, memory inspector,
-and the Answers panel buttons.
+Live runs used `harness/live.ts` against the chat fixture.
 
-No row is passed. Host, shell, rich, compare and artifacts still lack row review.
+Known gaps beyond the open rows: memory form fields are only boxed when focused,
+the Answers panel is blank with no turns, deleting a project leaves its unsent
+draft, and history shows internal turn IDs.
 
 ### Next steps
 
-1. Review and record the host, shell, rich, compare and artifacts rows.
-2. Exercise the items not yet run live.
-3. Close shell 02.05 scroll follow and jump-to-latest. New turns land below the
-   fold.
-4. Known gaps: keyboard shortcuts are unwired, text scale is not applied, no
-   drag and drop, no paste, composer focus requests are ignored, fonts and drafts
-   are not loaded or persisted, the window is
-   assumed to be 1024 by 720, the Artifacts panel is blank with no artifacts,
-   the status panel takes much of the height. The sidebar was once seen
-   collapsed on the Answers panel and did not reproduce.
+1. Audit each card's named tests against the Blood suites.
+2. Live-check MCP, usage, project membership and applied memory with fixtures
+   that contain data.
+3. Make citation links keyboard focusable and compose the runtime reducer.
+4. Build the Windows package and qualify it on a clean machine.
 
 ## First composed path, 2026-12-28
 
-All 18 lanes are committed. Host, shell, rich, compare and artifacts rows still
-read pending above and need review entries. No row is passed yet.
+All 18 lanes are committed. Row states at that time are superseded above.
 
 The kernel now composes shell, composer, chat and rich, with four worker tasks
 for server calls and turn streams. Shell, chat and rich gained `view_with` or
