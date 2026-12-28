@@ -101,6 +101,33 @@ pub fn App.pacing(a: App) -> bool {
     a.chat.turns.next_deadline() is .Some(_)
 }
 
+/// True while a background deadline (stream reveal, device-flow poll, or copy feedback) needs clock ticks.
+pub fn App.needs_clock(a: App) -> bool {
+    if a.pacing() { return true }
+    if anvil.services.copilot_next_deadline(a.services) is .Some(_) { return true }
+    a.answers.copied_until > 0.0 && a.now_seconds < a.answers.copied_until
+}
+
+/// Idle-sleep interval passed to `Window.poll_inputs_with`. Sleeps up to the host cap
+/// when nothing needs a periodic clock so settled windows produce zero idle polls.
+pub fn App.next_wait_ms(a: App) -> u64 {
+    if a.pacing() { return 16u64 }
+    let wait: u64 = 2000u64
+    if anvil.services.copilot_next_deadline(a.services) is .Some(deadline) {
+        let delta = deadline - a.now_seconds
+        let ms = if delta <= 0.0 { 16u64 } else { (delta * 1000.0).to_u64() }
+        let bounded = if ms < 16u64 { 16u64 } else if ms > 2000u64 { 2000u64 } else { ms }
+        if bounded < wait { wait = bounded }
+    }
+    if a.answers.copied_until > 0.0 && a.now_seconds < a.answers.copied_until {
+        let delta = a.answers.copied_until - a.now_seconds
+        let ms = if delta <= 0.0 { 16u64 } else { (delta * 1000.0).to_u64() }
+        let bounded = if ms < 16u64 { 16u64 } else if ms > 2000u64 { 2000u64 } else { ms }
+        if bounded < wait { wait = bounded }
+    }
+    wait
+}
+
 pub fn App.paste(mut a: App, text: str) {
     anvil.composer.paste_text(mut a.composer, text)
     a.sync()
@@ -116,7 +143,7 @@ priv fn conversation_id() -> ui.Id {
 }
 
 pub fn composer_input_id() -> ui.Id {
-    conversation_id().child(anvil.composer.COMPOSER_REGION_KEY).child("composer-card").child(anvil.composer.COMPOSER_INPUT_KEY)
+    conversation_id().child(anvil.composer.COMPOSER_REGION_KEY).child("composer-card").child("composer-editor-shell").child(anvil.composer.COMPOSER_INPUT_KEY)
 }
 
 pub fn transcript_id(thread_id: str) -> ui.Id {
@@ -361,6 +388,8 @@ priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, v
             if control == "open-artifacts" {
                 a.panel = .Artifacts
                 a.revision += 1u64
+            } else if control == "copy-answer" {
+                a.clipboard = .Some(value.clone())
             } else if control == JUMP_CONTROL {
                 a.follow = true
                 a.revision += 1u64
@@ -705,7 +734,10 @@ priv fn App.sync_answers(mut a: App) {
     let live_opt = a.chat.live.lookup(thread_id.clone())
     if live_opt is .Some(live) { live_turn = live.turn_id.clone() }
     if a.chat.snapshots.lookup(thread_id.clone()) is .Some(snapshot) {
-        for turn in snapshot.turns {
+        let total = snapshot.turns.len()
+        let start = if total > anvil.chat.MAX_MOUNTED_TURNS { total - anvil.chat.MAX_MOUNTED_TURNS } else { 0u64 }
+        for idx in start..total {
+            let turn = snapshot.turns[idx]
             if turn.id == live_turn { continue }
             for item in turn.items {
                 if item.kind != .AgentMessage { continue }
@@ -810,6 +842,12 @@ priv fn conversation(a: App, mut v: ui.View<anvil.contracts.Intent>) {
             }
             if !a.follow && !thread_id.is_empty() {
                 v.button("timeline-jump-latest", "Jump to latest", .Activate { owner: .Host, control: JUMP_CONTROL.clone(), value: "" })
+            }
+            if a.answers.sources.open {
+                anvil.answers.sources_drawer(a.answers, frame.clone(), mut v)
+            }
+            if !a.artifacts.cards.is_empty() {
+                anvil.artifacts.html_export_actions(a.artifacts, frame.clone(), mut v)
             }
             if !anvil.files.entries_for_key(a.files, anvil.files.frame_key(frame.clone())).is_empty() {
                 anvil.files.view(a.files, frame.clone(), mut v)

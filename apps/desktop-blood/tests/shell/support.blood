@@ -129,7 +129,7 @@ pub fn sidebar_toggle_id() -> ui.Id { topbar_primary_id().child(anvil.shell.SIDE
 pub fn theme_toggle_id() -> ui.Id { topbar_primary_id().child(anvil.shell.THEME_TOGGLE_KEY) }
 pub fn model_trigger_id() -> ui.Id { topbar_header_id().child(anvil.shell.MODEL_PICKER_TRIGGER_KEY) }
 pub fn status_region_id() -> ui.Id { topbar_id().child(anvil.shell.STATUS_REGION_KEY) }
-pub fn retry_id() -> ui.Id { status_region_id().child(anvil.shell.RETRY_KEY) }
+pub fn retry_id() -> ui.Id { status_region_id().child("status-primary").child(anvil.shell.RETRY_KEY) }
 pub fn sidebar_pane_id() -> ui.Id { root_id().child(anvil.shell.SIDEBAR_PANE_KEY) }
 pub fn sidebar_rail_id() -> ui.Id { sidebar_pane_id().child(anvil.shell.SIDEBAR_RAIL_KEY) }
 pub fn sidebar_content_id() -> ui.Id { sidebar_rail_id().child("sidebar-scroll").child("sidebar-scroll-content") }

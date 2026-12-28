@@ -39,7 +39,7 @@ priv fn region_id() -> ui.Id {
 }
 
 priv fn input_id() -> ui.Id {
-    region_id().child("composer-card").child(anvil.composer.COMPOSER_INPUT_KEY)
+    region_id().child("composer-card").child("composer-editor-shell").child(anvil.composer.COMPOSER_INPUT_KEY)
 }
 
 priv fn action_id(key: str) -> ui.Id {
@@ -93,7 +93,7 @@ test "composer scene renders deterministic controls in both themes" {
         assert w.rect_of(note_control_id()) is .Some(_)
         assert w.a11y.node(input_id()) is .Some(_)
         let label_id = region_id().child("composer-card").child("composer-label")
-        assert w.a11y.speak(label_id).contains("Message composer")
+        assert w.a11y.speak(label_id).contains("Compose message")
         let note_id = note_control_id()
         assert w.a11y.speak(note_id).contains("Enter to send")
         // The verify control carries both its visible Verify: On state and the action label.
@@ -101,12 +101,11 @@ test "composer scene renders deterministic controls in both themes" {
         let speak = w.a11y.speak(verify_id)
         assert speak.contains("Verify: On")
         assert speak.contains("Turn verification off")
-        // Multiline draft renders as separate line labels inside the native editor layer.
-        let editor_text = region_id().child("composer-card").child(anvil.composer.COMPOSER_INPUT_KEY).child("composer-text")
-        let line0 = editor_text.child("composer-line-0")
-        let line1 = editor_text.child("composer-line-1")
-        assert w.a11y.speak(line0).contains("Review the scoped draft before sending.")
-        assert w.a11y.speak(line1).contains("Second line stays on its own row.")
+        // Multiline draft exposes a named TextField node with both lines in its accessible text.
+        let input_speak = w.a11y.speak(input_id())
+        assert input_speak.contains("Message composer")
+        assert input_speak.contains("Review the scoped draft before sending.")
+        assert input_speak.contains("Second line stays on its own row.")
         let model_id = model_slot_id().child("composer-model-value")
         assert w.a11y.speak(model_id).contains("Deepseek v4.1 Flash")
         // Scene state has persistence disabled and deterministic state.

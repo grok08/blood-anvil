@@ -523,18 +523,22 @@ priv fn render_sources(
     let count_label = if ordered.len() == 1 { "1 source" } else { "${ordered.len()} sources" }
     let toggle_key = sources_toggle_key(thread_id, turn_id)
     let open_word = if is_open { "open" } else { "closed" }
+    let toggle_label = count_label.clone()
+    let domain_count = if ordered.len() < 3u64 { ordered.len() } else { 3u64 }
+    for i in 0..domain_count {
+        toggle_label.push(" · ")
+        toggle_label.push(ordered[i].domain.clone())
+    }
     v.col("sources-${thread_id}-${turn_id}", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-        v.col(toggle_key.clone(), ui.Box { w: .Hug, h: .Hug, style: st.button }) { mut v =>
-            v.on_click(activate2(CTRL_SOURCES_TOGGLE, thread_id.clone(), turn_id.clone()))
-            v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "Sources drawer ${open_word} for this turn")
-            v.row("row", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-                v.text_box("count", count_label, .Hug, .Hug, st.body_strong)
-                let domain_count = if ordered.len() < 3u64 { ordered.len() } else { 3u64 }
-                for i in 0..domain_count {
-                    v.text_box("domain-${i}", ordered[i].domain.clone(), .Hug, .Hug, st.caption)
-                }
-            }
-        }
+        v.button_box(
+            toggle_key.clone(),
+            toggle_label,
+            .Hug,
+            .Hug,
+            st.button,
+            activate2(CTRL_SOURCES_TOGGLE, thread_id.clone(), turn_id.clone()),
+        )
+        v.describe(if is_open { ui.EXPANDED } else { 0u8 }, "Sources drawer ${open_word} for this turn")
         if is_open {
             let panel_key = sources_panel_key(thread_id, turn_id)
             let close_key = sources_close_key(thread_id, turn_id)
@@ -548,7 +552,7 @@ priv fn render_sources(
                 v.row("header", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
                     v.text_box("heading", "Sources used in this answer", .Fill, .Hug, st.body_strong)
                     v.describe_heading()
-                    v.button_box(close_key.clone(), "Close", .Hug, .Hug, st.button, activate(CTRL_SOURCES_CLOSE, ""))
+                    v.button_box(close_key.clone(), "Close sources", .Hug, .Hug, st.button, activate(CTRL_SOURCES_CLOSE, ""))
                     v.describe(0u8, "Close sources and restore focus to the citation")
                 }
                 for i in 0..ordered.len() {
@@ -575,7 +579,7 @@ priv fn render_sources(
                             let open_key = source_open_key(thread_id, turn_id, source_id)
                             if is_valid_external_url(source.url) {
                                 let open_value = encode_value([thread_id.clone(), turn_id.clone(), "${source_id}"])
-                                v.button_box(open_key, "Open source", .Hug, .Hug, st.button, activate(CTRL_SOURCE_OPEN, open_value))
+                                v.button_box(open_key, "Open source ${source_id}", .Hug, .Hug, st.button, activate(CTRL_SOURCE_OPEN, open_value))
                                 v.describe(0u8, "Open source ${source_id}: ${source.title} (${source.domain}) in the system browser")
                             } else {
                                 render_disabled_button(mut v, open_key, "Link unavailable", "External link unavailable: invalid URL", st)
@@ -859,6 +863,21 @@ priv fn render_turn(
 
 /// Feature entry: draw all answer turns for the selected conversation. Pure
 /// render; host/platform calls are never made from this function.
+/// Renders the active turn's open sources drawer when shown alongside the chat panel.
+pub fn sources_drawer(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    if !s.sources.open { return }
+    let .Some(thread_id) = s.sources.thread_id.clone() else { return }
+    let .Some(turn_id) = s.sources.turn_id.clone() else { return }
+    let p = palette(frame.dark)
+    let st = make_styles(mut v, p)
+    for turn in s.turns {
+        if turn.thread_id == thread_id && turn.turn_id == turn_id {
+            render_sources(s, mut v, turn, p, st)
+            return
+        }
+    }
+}
+
 pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
     view_with(s, frame, mut v, |_turn_id, _item_id, mut v| { false })
 }

@@ -2302,7 +2302,7 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
         })
         v.col("composer-card", ui.Box { h: .Hug, gap: 6.0, style: card_style }) { mut v =>
             let label_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
-            v.text("composer-label", "Message composer", label_style)
+            v.text("composer-label", "Compose message", label_style)
 
             let body_font = ui.Font { line_height: EDITOR_LINE_H, ..ui.Font.sized(15.0, ui.FACE_REGULAR) }
             let inner_w = editor_inner_width(frame.width)
@@ -2311,37 +2311,43 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
             let content_h = EDITOR_PAD_Y * 2.0 + layout.lines.len().to_f32() * EDITOR_LINE_H
             let editor_h = if content_h < 44.0 { 44.0 } else { content_h }
             let editor_w = inner_w + EDITOR_PAD_X * 2.0
-            let editor_style = v.style(ui.Style {
+            let placeholder = if s.streaming { "Add a correction or steer the answer…" } else { "Ask a follow-up…" }
+            let field_bg_style = v.style(ui.Style {
                 radius: 8.0
                 bg: .Some(t.bg)
                 border: .Some(if s.focused { brand_text(dark) } else { t.border })
                 border_w: 1.0
             })
-            let body_style = v.style(ui.Style { font: body_font, color: .Some(t.text) })
-            let placeholder_style = v.style(ui.Style { font: body_font, color: .Some(t.muted) })
-            v.stack(COMPOSER_INPUT_KEY, ui.Box { w: ui.Sizing.Fixed { pt: editor_w }, h: ui.Sizing.Fixed { pt: editor_h }, style: editor_style }) { mut v =>
-                v.canvas_static("composer-paint", ui.Size { w: editor_w, h: editor_h }, |mut c| {
-                    paint_editor_decor(mut c, layout, s, dark)
-                })
-                v.col("composer-text", ui.Box { w: ui.Sizing.Fixed { pt: editor_w }, h: ui.Sizing.Fixed { pt: editor_h }, gap: 0.0, pad: ui.Insets { left: EDITOR_PAD_X, top: EDITOR_PAD_Y, right: EDITOR_PAD_X, bottom: EDITOR_PAD_Y } }) { mut v =>
-                    if display.is_empty() {
-                        let placeholder = if s.streaming { "Add a correction or steer the answer…" } else { "Ask a follow-up…" }
-                        v.text_box("composer-placeholder", placeholder, ui.Sizing.Fixed { pt: inner_w }, ui.Sizing.Fixed { pt: EDITOR_LINE_H }, placeholder_style)
-                    } else {
-                        for i in 0..layout.lines.len() {
-                            let line = layout.lines[i]
-                            let line_text = display[line.start..line.end]
-                            let shown = if line_text.is_empty() { " ".clone() } else { line_text.clone() }
-                            v.text_box("composer-line-${i}", shown, ui.Sizing.Fixed { pt: inner_w }, ui.Sizing.Fixed { pt: EDITOR_LINE_H }, body_style)
-                        }
-                    }
-                }
-            }
+            let field_style = v.style(ui.Style {
+                pad: ui.Insets { left: EDITOR_PAD_X, top: EDITOR_PAD_Y, right: EDITOR_PAD_X, bottom: EDITOR_PAD_Y }
+                radius: 8.0
+                font: body_font
+                color: .Some(if display.is_empty() { t.muted } else { t.text })
+            })
             let composing_active = !s.composing.is_empty()
             let composing_start = sel_start(s)
             let pointer_down = s.pointer_down
-            v.on_input(|move ev| composer_event_reply(move ev, layout, composing_active, composing_start, pointer_down))
-            v.describe(ui.SELECTABLE, s.draft_text.clone())
+            v.stack("composer-editor-shell", ui.Box { w: ui.Sizing.Fixed { pt: editor_w }, h: ui.Sizing.Fixed { pt: editor_h }, style: field_bg_style }) { mut v =>
+                v.canvas_static("composer-paint", ui.Size { w: editor_w, h: editor_h }, |mut c| {
+                    paint_editor_decor(mut c, layout, s, dark)
+                })
+                v.platform_field_with_hint(
+                    COMPOSER_INPUT_KEY,
+                    "Message composer",
+                    placeholder,
+                    display,
+                    ui.FieldSelection { anchor: s.sel_anchor, caret: s.sel_caret },
+                    s.next_save_revision,
+                    true,
+                    ui.FieldSpec {
+                        w: ui.Sizing.Fixed { pt: editor_w }
+                        h: ui.Sizing.Fixed { pt: editor_h }
+                        style: field_style
+                        font: .Some(body_font)
+                    },
+                )
+                v.on_input(|move ev| composer_event_reply(move ev, layout, composing_active, composing_start, pointer_down))
+            }
 
             let slot_style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 8.0, bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0 })
             let slot_text = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })

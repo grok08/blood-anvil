@@ -138,6 +138,38 @@ priv fn mono_block(
     v.text_box(key, text, .Fill, .Hug, st)
 }
 
+/// Renders compact export buttons for completed HTML artifacts when displayed in chat.
+pub fn html_export_actions(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let pal = palette_for(frame.dark)
+    let btn = button_style(mut v, pal, false)
+    let shown = false
+    for card in s.cards {
+        if card.completion == .Complete {
+            if card.mime_type is .Some(mime) {
+                if preview_kind_for_mime(mime.clone()) is .Some(.Html) {
+                    shown = true
+                    break
+                }
+            }
+        }
+    }
+    if !shown { return }
+    v.row("artifact-chat-exports", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        for card in s.cards {
+            if card.completion == .Complete {
+                if card.mime_type is .Some(mime) {
+                    if preview_kind_for_mime(mime.clone()) is .Some(.Html) {
+                        let prefix = card_prefix(s.thread_id.clone(), s.turn_id.clone(), card.id.clone())
+                        let key = export_button_key(prefix.clone(), .HtmlSource)
+                        action_button(mut v, key.clone(), export_label(.HtmlSource), btn, key)
+                        v.describe(0u8, "Export HTML artifact source without rendering it")
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
     let pal = palette_for(frame.dark)
     let root = v.style(ui.Style {

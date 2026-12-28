@@ -106,7 +106,52 @@ priv fn scene_app(opts: AppSceneOptions) -> App needs { std.sys.Fs } fails { Sce
     app.preferences.preferences.text_scale_percent = opts.scale
     let saved: Option<anvil.contracts.ThreadSnapshot> = match opts.name {
         "empty" => .None
-        "accessibility" => { app.chat = anvil.chat.scene_approval(); .None }
+        "accessibility" => {
+            app.chat = anvil.chat.scene_approval()
+            let src = anvil.contracts.SourceRecord {
+                id: 1u32
+                url: "https://example.com/a11y"
+                title: "Anvil Accessibility Guide"
+                domain: "example.com"
+                snippet: "Keyboard and screen-reader reference."
+                extracted_chars: 37u32
+                kind: .Web
+            }
+            app.answers.turns = [
+                anvil.answers.TurnAnswer {
+                    thread_id: "thread-approval"
+                    turn_id: "turn-approval"
+                    user_text: "Update notes.md with the checklist."
+                    is_live: true
+                    status: .Running
+                    sources: [src]
+                }
+            ]
+            app.answers.sources = anvil.answers.SourcesState {
+                open: true
+                thread_id: .Some("thread-approval")
+                turn_id: .Some("turn-approval")
+                highlighted_source_id: .Some(1u32)
+                trigger_key: .None
+            }
+            anvil.artifacts.load_cards(
+                mut app.artifacts,
+                "thread-approval",
+                "turn-approval",
+                [
+                    anvil.artifacts.ArtifactCardModel {
+                        id: "art-a11y-html"
+                        item_id: "item-a11y-html"
+                        artifact_id: .Some("art-a11y-html")
+                        mime_type: .Some(anvil.artifacts.HTML_ARTIFACT_MIME_TYPE.clone())
+                        title: .Some("Checklist Preview")
+                        content: "<p>Accessibility checklist</p>"
+                        completion: .Complete
+                    }
+                ],
+            )
+            .None
+        }
         "long-chat" => .Some(long_chat()?)
         "rendering" => .Some(anvil.chat.completed_snapshot(
             anvil.chat.thread_summary("scene-rendering", "Rendering"), "scene-markdown", "Rendering examples",
@@ -169,7 +214,8 @@ priv fn run_scene(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.
     let started = std.sys.Clock.now()
     loop {
         let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
-        if !sh.poll_inputs_with(16u64, mut into, mut w, mut app, ui.OutlineText {}, app_draw, app_on) || w.quit { break }
+        let wait_ms = if app.pacing() { 16u64 } else { 2000u64 }
+        if !sh.poll_inputs_with(wait_ms, mut into, mut w, mut app, ui.OutlineText {}, app_draw, app_on) || w.quit { break }
         let now = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
         if app.pacing() { ui.dispatch_with(mut w, mut app, .Tick(now), app_draw, app_on) }
         let kind = w.step_host_with(app, mut sh, app_draw)

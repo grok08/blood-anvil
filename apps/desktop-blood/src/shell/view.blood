@@ -176,12 +176,15 @@ priv fn view_rail(s: State, frame: anvil.contracts.FrameContext, dark: bool, mut
                     v.text("project-filters-heading", "Projects", caption_style)
                     let all_selected = s.selected_project_id is .None
                     let all_text = if all_selected { "✓ All threads (${all_threads_count})" } else { "All threads (${all_threads_count})" }
-                    v.col(PROJECT_FILTER_ALL_KEY, ui.Box { w: .Fill, gap: 0.0, pad: ui.Insets.xy(8.0, 4.0), style: if all_selected { filter_selected } else { filter_idle } }) { mut v =>
-                        v.on_click(shell_activate("project-filter", ""))
-                        v.describe_click_label("All threads")
-                        v.describe(if all_selected { ui.SELECTED } else { 0u8 }, if all_selected { "Selected filter" } else { "" })
-                        v.text("label", all_text, label_style)
-                    }
+                    v.button_box(
+                        PROJECT_FILTER_ALL_KEY,
+                        all_text,
+                        .Fill,
+                        .Hug,
+                        if all_selected { filter_selected } else { filter_idle },
+                        shell_activate("project-filter", ""),
+                    )
+                    v.describe(if all_selected { ui.SELECTED } else { 0u8 }, if all_selected { "Selected filter" } else { "" })
                     if s.projects is .Some(projects) {
                         if projects.len() == 0u64 {
                             v.text("project-empty", "No projects yet.", muted_style)
@@ -198,12 +201,15 @@ priv fn view_rail(s: State, frame: anvil.contracts.FrameContext, dark: bool, mut
                             for vid in all_ids { if vid == pid { count = count + 1u64 } }
                             let text = if selected { "✓ $pname ($count)" } else { "$pname ($count)" }
                             let key = "project-filter-$pid"
-                            v.col(key, ui.Box { w: .Fill, gap: 0.0, pad: ui.Insets.xy(8.0, 4.0), style: if selected { filter_selected } else { filter_idle } }) { mut v =>
-                                v.on_click(shell_activate("project-filter", pid.clone()))
-                                v.describe_click_label(pname.clone())
-                                v.describe(if selected { ui.SELECTED } else { 0u8 }, if selected { "Selected filter" } else { "" })
-                                v.text("label", text, label_style)
-                            }
+                            v.button_box(
+                                key,
+                                text,
+                                .Fill,
+                                .Hug,
+                                if selected { filter_selected } else { filter_idle },
+                                shell_activate("project-filter", pid.clone()),
+                            )
+                            v.describe(if selected { ui.SELECTED } else { 0u8 }, if selected { "Selected filter" } else { "" })
                         }
                     } else {
                         let message = match s.projects_status {
@@ -345,19 +351,23 @@ priv fn view_topbar(s: State, frame: anvil.contracts.FrameContext, dark: bool, m
             let trigger_style = if s.model_picker_open { trigger_open } else { trigger_idle }
             let shape = if s.model_picker_open { "expanded" } else { "collapsed" }
             let description = "Selected model request ID: $model_id; picker $shape"
-            let accessible = model_trigger_label(s)
-            v.row(MODEL_PICKER_TRIGGER_KEY, ui.Box { w: .Fill, h: .Fixed(32.0), gap: 8.0, pad: ui.Insets.xy(10.0, 4.0), style: trigger_style, align: .Center }) { mut v =>
-                v.on_click(shell_activate("model-picker-toggle", ""))
-                v.describe_click_label(accessible)
-                v.describe(if s.model_picker_open { ui.EXPANDED } else { 0u8 }, description)
-                v.text("model-trigger-title", title_text.clone(), label_style)
-                if frame.width >= 480.0 {
-                    v.text("model-trigger-hint", hint_text.clone(), caption_style)
-                }
-                if is_default && frame.width >= 640.0 {
-                    v.text("model-trigger-default", "Server default", caption_style)
-                }
+            let trigger_label = title_text.clone()
+            if frame.width >= 480.0 && !hint_text.is_empty() {
+                trigger_label.push(" · ")
+                trigger_label.push(hint_text.clone())
             }
+            if is_default && frame.width >= 640.0 {
+                trigger_label.push(" · Server default")
+            }
+            v.button_box(
+                MODEL_PICKER_TRIGGER_KEY,
+                trigger_label,
+                .Fill,
+                .Fixed(32.0),
+                trigger_style,
+                shell_activate("model-picker-toggle", ""),
+            )
+            v.describe(if s.model_picker_open { ui.EXPANDED } else { 0u8 }, description)
         }
 
         if frame.height < 520.0 {
@@ -368,20 +378,18 @@ priv fn view_topbar(s: State, frame: anvil.contracts.FrameContext, dark: bool, m
                 v.describe_click_label("Retry connection")
             }
         } else {
-            v.col(STATUS_REGION_KEY, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 6.0), style: status_style }) { mut v =>
-                v.text("connection-indicator", connection_label(s), connection_style)
-                // Connection details only matter while something is wrong.
-                let show_details = frame.width >= 640.0 && frame.height >= 520.0 && connection_label(s) != "Connection: Connected"
-                if show_details {
-                    v.text("connection-server", server_label(s), caption_style)
-                    v.text("status-health", health_label(s), caption_style)
-                    v.text("status-catalog", catalog_label(s), caption_style)
-                    v.text("status-projects", projects_label(s), caption_style)
-                    v.text("status-threads", threads_label(s), caption_style)
-                    v.text("status-selection", selected_model_label(s), caption_style)
+            v.col(STATUS_REGION_KEY, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 4.0), style: status_style }) { mut v =>
+                v.row("status-primary", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("connection-indicator", connection_label(s), connection_style)
+                    v.spacer("status-spacer", .Fill, .Fixed(1.0))
+                    v.button_styled(RETRY_KEY, "Retry", retry_style, shell_activate("retry-connection", ""))
+                    v.describe_click_label("Retry connection")
                 }
-                v.button_styled(RETRY_KEY, "Retry", retry_style, shell_activate("retry-connection", ""))
-                v.describe_click_label("Retry connection")
+                // Connection details only matter on offline or error states.
+                let show_details = frame.width >= 640.0 && (s.connection_status == .Offline || s.connection_status == .Error)
+                if show_details {
+                    v.text("connection-server", "${server_label(s)} · ${health_label(s)} · ${catalog_label(s)} · ${projects_label(s)} · ${threads_label(s)}", caption_style)
+                }
             }
         }
         if s.model_fallback_notice is .Some(notice) {

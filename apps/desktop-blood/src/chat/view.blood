@@ -2,6 +2,9 @@ namespace anvil.chat
 
 // Chat lane view: transcript, live items, approvals, stop/steer controls and recovery actions.
 
+/// Maximum saved turns mounted eagerly in the transcript so 1,000-turn threads stay bounded.
+pub const MAX_MOUNTED_TURNS: u64 = 24u64
+
 fn render_items(
     turn_id: str,
     items: Vec<ChatItem>,
@@ -44,9 +47,7 @@ fn render_approval(live: LiveTurn, approval: PendingApproval, mut v: ui.View<anv
     let busy = is_resolving(live, approval_id.clone())
     let card_key = approval_card_key(approval_id.clone())
     v.col(card_key, ui.Box { gap: 4.0 }) { mut v =>
-        v.text("timeline-approval-heading-${approval_id}", "Approval required", ui.StyleId.none())
-        v.text("timeline-approval-server-${approval_id}", approval.server.clone(), ui.StyleId.none())
-        v.text("timeline-approval-tool-${approval_id}", approval.tool_name.clone(), ui.StyleId.none())
+        v.text("timeline-approval-heading-${approval_id}", "Approval required · ${approval.server} · ${approval.tool_name}", ui.StyleId.none())
         v.text("timeline-approval-reason-${approval_id}", approval.reason.clone(), ui.StyleId.none())
         v.text("timeline-approval-args-${approval_id}", approval.args_preview.clone(), ui.StyleId.none())
         if busy {
@@ -55,18 +56,20 @@ fn render_approval(live: LiveTurn, approval: PendingApproval, mut v: ui.View<anv
         if approval_notice_for(live, approval_id.clone()) is .Some(notice) {
             render_approval_notice(notice, mut v)
         }
-        for decision in [anvil.contracts.ToolApprovalDecision.Approve, anvil.contracts.ToolApprovalDecision.AlwaysAllowSession, anvil.contracts.ToolApprovalDecision.Deny] {
-            let label = match decision {
-                .Approve => "Approve"
-                .AlwaysAllowSession => "Always allow in thread"
-                .Deny => "Deny"
-            }
-            let key = approval_action_key(approval_id.clone(), decision)
-            if busy {
-                v.text(key.clone(), label, ui.StyleId.none())
-                v.describe(ui.DISABLED, label)
-            } else {
-                v.button(key.clone(), label, anvil.contracts.Intent.Activate { owner: .Chat, control: key.clone(), value: "" })
+        v.row("timeline-approval-actions-${approval_id}", ui.Box { gap: 6.0 }) { mut v =>
+            for decision in [anvil.contracts.ToolApprovalDecision.Approve, anvil.contracts.ToolApprovalDecision.AlwaysAllowSession, anvil.contracts.ToolApprovalDecision.Deny] {
+                let label = match decision {
+                    .Approve => "Approve"
+                    .AlwaysAllowSession => "Always allow in thread"
+                    .Deny => "Deny"
+                }
+                let key = approval_action_key(approval_id.clone(), decision)
+                if busy {
+                    v.text(key.clone(), label, ui.StyleId.none())
+                    v.describe(ui.DISABLED, label)
+                } else {
+                    v.button(key.clone(), label, anvil.contracts.Intent.Activate { owner: .Chat, control: key.clone(), value: "" })
+                }
             }
         }
     }
@@ -128,19 +131,35 @@ fn render_saved(
     } else {
         for turn in snapshot.turns { ordered.push(turn.clone()) }
     }
-    for turn in ordered {
+    let total = ordered.len()
+    let start = if total > MAX_MOUNTED_TURNS { total - MAX_MOUNTED_TURNS } else { 0u64 }
+    if start > 0u64 {
+        v.text("timeline-virtualized-notice", "Showing latest ${total - start} of ${total} turns (${start} earlier turns hidden).", ui.StyleId.none())
+    }
+    let last_ix = if total > 0u64 { total - 1u64 } else { 0u64 }
+    for idx in start..total {
+        let turn = ordered[idx]
         if live_turn_id.len() > 0u64 && turn.id == live_turn_id { continue }
         let turn_id = turn.id.clone()
+        let copy_text = ""
         v.col("timeline-turn-$turn_id", ui.Box { gap: 4.0 }) { mut v =>
             v.text("timeline-saved-user-$turn_id", "You: ${turn.user_text}", ui.StyleId.none())
             for item in turn.items {
                 if item.kind == .UserMessage { continue }
                 if item.kind == .AgentMessage && item.content.text.len() > 0u64 {
+                    if !copy_text.is_empty() { copy_text.push("\n\n") }
+                    copy_text.push(item.content.text.clone())
                     answer(turn_id, item.id, item.content.text, mut v)
                 } else if item.kind == .Artifact {
                     v.button("timeline-artifact-${item.id}", "Open artifact", anvil.contracts.Intent.Activate { owner: .Host, control: "open-artifacts", value: "" })
                 } else if item.content.text.len() > 0u64 {
                     v.text("timeline-item-${item.id}", item.content.text.clone(), ui.StyleId.none())
+                }
+            }
+            if idx == last_ix && turn.status == .Completed && !copy_text.is_empty() {
+                v.row("timeline-actions-$turn_id", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button("timeline-copy-$turn_id", "Copy answer", anvil.contracts.Intent.Activate { owner: .Host, control: "copy-answer", value: copy_text.clone() })
+                    v.describe(0u8, "Copy the latest answer text")
                 }
             }
             match turn.error {
