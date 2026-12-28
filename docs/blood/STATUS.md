@@ -106,7 +106,7 @@ Remaining sign-off work
 | 10.02 | compare | passed | Restore and adopt live; 8ad57d4 |
 | 10.03 | preferences | passed | Ctrl+N/B/K, Escape and paste live; 8ad57d4 |
 | 10.04 | preferences | passed | Theme, 120% text and server switch persist; 8ad57d4 |
-| 11.01 | quality | review | Packaged 1,000-turn fixture produced startup and memory samples. The performance matrix was still running at the checkpoint. Streaming-tail checks and budgets remain unverified |
+| 11.01 | quality | review | Seven of 17 performance cases passed before cancellation during the long-chat idle CPU case. The final manifest, streaming-tail checks and full budget evidence remain open |
 | 11.02 | quality | review | Packaged UI Automation scenes failed on missing controls and focus or name expectations. All 28 visual captures were produced, but comparisons need baselines. Live screen-reader evidence remains missing |
 | 11.03 | release | review | Prior package at fdd292a started and stopped its own backend in the installed live-window smoke. The rebuilt package still needs live startup, crash, recovery and offline evidence |
 | 11.04 | release | blocked | Installer built and exercised in disposable directories on the development machine. Clean-machine evidence is missing |
