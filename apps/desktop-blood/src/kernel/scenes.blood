@@ -1,0 +1,181 @@
+namespace anvil.main
+
+// Offline acceptance scenes use the composed application view. Scene launches
+// never read the user's profile or start backend workers.
+priv struct AppSceneOptions {
+    name: str = "empty"
+    width: f32 = 1024.0
+    height: f32 = 720.0
+    scale: u64 = 100u64
+    dark: bool = false
+    at_ms: u64 = 0u64
+    settle: bool = false
+    tree: Option<str> = .None
+    snap: Option<str> = .None
+}
+
+priv struct SceneError { message: str }
+
+priv fn scene_uint(value: str) -> u64 fails { SceneError } {
+    std.num.parse_u64(value) catch {
+        std.Malformed { .. } => fail SceneError { message: "invalid scene number: $value" }
+        std.Overflow { .. } => fail SceneError { message: "invalid scene number: $value" }
+    }
+}
+
+priv fn parse_scene_options(args: Vec<str>) -> AppSceneOptions fails { SceneError } {
+    let opts = AppSceneOptions {}
+    let ix = 0u64
+    while ix < args.len() {
+        let flag = args[ix].clone()
+        ix += 1u64
+        if flag == "--settle" { opts.settle = true; continue }
+        if ix >= args.len() { fail SceneError { message: "missing value for $flag" } }
+        let value = args[ix].clone()
+        ix += 1u64
+        match flag {
+            "--scene" => opts.name = value
+            "--tree" => opts.tree = .Some(value)
+            "--snap" => opts.snap = .Some(value)
+            "--at" => opts.at_ms = scene_uint(value)?
+            "--scale" => {
+                let scale = scene_uint(value)?
+                if scale < 75u64 || scale > 200u64 { fail SceneError { message: "scene scale must be 75 through 200" } }
+                opts.scale = scale
+            }
+            "--theme" => {
+                if value != "light" && value != "dark" { fail SceneError { message: "unknown scene theme: $value" } }
+                opts.dark = value == "dark"
+            }
+            "--size" => {
+                let divider = value.find("x") catch { std.NotFound { .. } => fail SceneError { message: "scene size must be WIDTHxHEIGHT" } }
+                let width = scene_uint(value[..divider].clone())?
+                let height = scene_uint(value[divider + 1u64..].clone())?
+                if width < 320u64 || width > 3840u64 || height < 320u64 || height > 2160u64 {
+                    fail SceneError { message: "scene size is outside the supported range" }
+                }
+                opts.width = width.to_f32()
+                opts.height = height.to_f32()
+            }
+            _ => fail SceneError { message: "unknown scene option: $flag" }
+        }
+    }
+    opts
+}
+
+priv fn long_chat() -> anvil.contracts.ThreadSnapshot needs { std.sys.Fs } fails { SceneError } {
+    let text = std.sys.Fs.read_text("apps/desktop-blood/fixtures/quality/long_chat_1000.txt") catch {
+        std.sys.IoError { .. } => fail SceneError { message: "run the long-chat scene from the fork root" }
+        std.Malformed { .. } => fail SceneError { message: "long-chat fixture is not UTF-8" }
+    }
+    let fixture = anvil.quality.parse_fixture(text) catch {
+        anvil.quality.FixtureError { message } => fail SceneError { message: message }
+    }
+    let thread = anvil.chat.thread_summary(fixture.thread_id.clone(), fixture.title.clone())
+    let snapshot = anvil.chat.empty_snapshot(thread.clone())
+    for ordinal in 1u64..=fixture.turn_count {
+        let row = anvil.quality.turn_at(fixture, ordinal) catch {
+            anvil.quality.FixtureError { message } => fail SceneError { message: message }
+        }
+        let turn = anvil.chat.turn_record(thread, row.id.clone(), row.parent_id.clone(), row.prompt, row.answer, .Completed)
+        turn.model_id = fixture.model_id.clone()
+        for id in 1u64..=row.sources {
+            turn.sources.push(anvil.contracts.SourceRecord {
+                id: id.to_u32(), url: "https://example.com/fixture/${id}", title: "Fixture source $id",
+                domain: "example.com", snippet: "Synthetic source for the long chat.", extracted_chars: 35u32, kind: .Web
+            })
+        }
+        for id in 1u64..=row.memory_citations {
+            turn.memory_citations.push(anvil.contracts.MemoryCitation {
+                memory_id: "scene-$ordinal-$id", bucket: .PastConversation, summary: "Synthetic memory $id", confidence: 0.9
+            })
+        }
+        snapshot.active_path_turn_ids.push(row.id.clone())
+        snapshot.thread.active_leaf_turn_id = .Some(row.id.clone())
+        snapshot.turns.push(move turn)
+    }
+    snapshot
+}
+
+priv fn scene_app(opts: AppSceneOptions) -> App needs { std.sys.Fs } fails { SceneError } {
+    let app = App.new(anvil.contracts.default_server_url())
+    app.width = opts.width
+    app.height = opts.height
+    app.now_seconds = opts.at_ms.to_f64() / 1000.0
+    app.shell.theme_override = .Some(opts.dark)
+    app.preferences.preferences.text_scale_percent = opts.scale
+    let saved: Option<anvil.contracts.ThreadSnapshot> = match opts.name {
+        "empty" => .None
+        "accessibility" => { app.chat = anvil.chat.scene_approval(); .None }
+        "long-chat" => .Some(long_chat()?)
+        "rendering" => .Some(anvil.chat.completed_snapshot(
+            anvil.chat.thread_summary("scene-rendering", "Rendering"), "scene-markdown", "Rendering examples",
+            anvil.rich.MARKDOWN_SCENE_SAVED_ANSWER.clone(),
+        ))
+        _ => fail SceneError { message: "unknown application scene: ${opts.name}" }
+    }
+    if saved is .Some(snapshot) {
+        let id = snapshot.thread.id.clone()
+        app.chat.selected_thread = .Some(id.clone())
+        app.chat.threads = [snapshot.thread.clone()]
+        app.install_snapshot(snapshot)
+    }
+    app.sync()
+    app
+}
+
+priv fn write_scene_tree(path: str, w: ui.Scene<anvil.contracts.Intent>, opts: AppSceneOptions) -> bool needs { std.sys.Fs } {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let out = "{\"schema\": 1, \"scene\": "
+    anvil.host.json_push_string(mut out, opts.name)
+    out.push(", \"a11y_count\": ${nodes.len()}, \"clock_ms\": ${opts.at_ms}")
+    anvil.host.append_tree_nodes(mut out, [], nodes, bytes, w.focused(), anvil.host.FontStatus {})
+    out.push("\n}\n")
+    anvil.host.write_text_file(path, out)
+}
+
+priv fn run_scene(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let opts = parse_scene_options(args) catch { SceneError { message } => { std.sys.Stdio.eprintln(message); return 64u8 } }
+    let app = scene_app(opts) catch { SceneError { message } => { std.sys.Stdio.eprintln(message); return 64u8 } }
+    let w = ui.Scene.open<anvil.contracts.Intent>(SCENE_CAPACITY, opts.width, opts.height)
+    defer w.close()
+    w.prefer(.Instant)
+    if opts.snap is .None && (opts.settle || opts.tree is .Some(_)) {
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, app_draw)
+        if opts.tree is .Some(path) { if !write_scene_tree(path, w, opts) { return 4u8 } }
+        return 0u8
+    }
+    let offscreen = opts.snap is .Some(_)
+    let mode = if offscreen { ui.SurfaceMode.Headless { scale: .Scale1x } } else { ui.SurfaceMode.Standard {} }
+    let sh = ui.Window.open(opts.width, opts.height, anvil.host.PRODUCT_TITLE, anvil.host.window_theme(opts.dark), mode)
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    load_fonts(mut sh, std.path.join(install_dir(), "fonts"))
+    anvil.host.register_prose_italics(mut sh)
+    let _ = sh.set_ui_scale(opts.scale * 10u64)
+    let first = w.step_host_with(app, mut sh, app_draw)
+    if opts.snap is .Some(path) {
+        let _ = ui.Window.present_offscreen(mut sh, mut w, first, true)
+        if !anvil.host.ensure_parent_dir(path.clone()) || !sh.screenshot(path) { return 3u8 }
+        if opts.tree is .Some(tree) { if !write_scene_tree(tree, w, opts) { return 4u8 } }
+        return 0u8
+    }
+    let _ = ui.Window.present(mut sh, mut w, first, w.wants_frame())
+    let events = std.buf.filled<ui.engine.HostEvent>(32u64, anvil.host.zero_host_event())
+    let started = std.sys.Clock.now()
+    loop {
+        let into = std.buf.slice_mut<ui.engine.HostEvent>(mut events, 0u64, 32u64)
+        if !sh.poll_inputs_with(16u64, mut into, mut w, mut app, ui.OutlineText {}, app_draw, app_on) || w.quit { break }
+        let now = (std.sys.Clock.now() - started).to_f64() / 1_000_000_000.0
+        if app.pacing() { ui.dispatch_with(mut w, mut app, .Tick(now), app_draw, app_on) }
+        let kind = w.step_host_with(app, mut sh, app_draw)
+        if !(kind is ui.engine.FrameKind.Idle) || w.wants_frame() {
+            let _ = ui.Window.present(mut sh, mut w, kind, w.wants_frame())
+        }
+    }
+    0u8
+}

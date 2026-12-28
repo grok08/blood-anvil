@@ -19,6 +19,7 @@ import { createBuiltinSkillRegistry } from "../../../packages/skills/src/index.t
 import { createAnvilServerApp } from "../../../apps/server/src/app.ts";
 import { SqliteMemoryStore } from "../../../apps/server/src/db/memory-store.ts";
 import { DagRepository } from "../../../apps/server/src/db/repository.ts";
+import { qualificationServices, seedQualificationMemory } from "./qualification_fixture.ts";
 
 const repo = new DagRepository(":memory:");
 // Keep every temporary harness artifact under the fork's ignored build root.
@@ -27,9 +28,12 @@ mkdirSync(harnessTmpRoot, { recursive: true });
 const uploadsDir = mkdtempSync(join(harnessTmpRoot, "uploads-"));
 const memoryStore = new SqliteMemoryStore(repo);
 const memory = createMemoryCurator({ store: memoryStore });
+const qualification = process.env.BLOOD_FIXTURE_QUALIFICATION === "1" ? qualificationServices() : undefined;
+if (qualification) seedQualificationMemory(repo, memoryStore);
 const gateway = createModelGateway({
   openCodeGo: { apiKey: "test-key", baseUrl: "http://127.0.0.1:1" },
-  env: {},
+  env: { ANVIL_AUTH_FILE: join(uploadsDir, "fixture-auth.json") },
+  fetch: qualification?.fetch ?? (async () => new Response(null, { status: 503 })),
 });
 const skills = await createBuiltinSkillRegistry();
 
@@ -281,9 +285,15 @@ const app = createAnvilServerApp({
   skills,
   memoryStore,
   uploadsDir,
+  mcp: qualification?.mcp,
 });
 
-const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: app.fetch });
+const server = Bun.serve({
+  port: 0, hostname: "127.0.0.1",
+  fetch: (request) => qualification && new URL(request.url).pathname === "/fixture/counters"
+    ? Response.json(qualification.counters())
+    : app.fetch(request),
+});
 
 let stopping = false;
 const shutdown = async (): Promise<void> => {

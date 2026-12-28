@@ -41,7 +41,7 @@ function launch(): void {
 async function native(action: string, value = ""): Promise<void> {
   const child = Bun.spawn(
     ["powershell", "-NoProfile", "-File", join(import.meta.dir, "window.ps1"), String(app.pid), action, value],
-    { stdout: "ignore", stderr: "inherit" },
+    { stdout: action === "uia-tree" ? "inherit" : "ignore", stderr: "inherit" },
   );
   if ((await child.exited) !== 0) throw new Error(`window action ${action} failed`);
 }
@@ -68,6 +68,14 @@ async function report(): Promise<void> {
   }
 }
 
+async function reportQualification(): Promise<void> {
+  for (const path of ["/api/threads", "/api/mcp/servers", "/api/providers/auth", "/api/memory", "/fixture/counters"]) {
+    const reply = await fetch(`${url}${path}`);
+    if (!reply.ok) throw new Error(`Fixture report failed for ${path}: ${reply.status}`);
+    console.log(path, JSON.stringify(await reply.json()));
+  }
+}
+
 let failed = false;
 try {
   launch();
@@ -78,6 +86,7 @@ try {
     else if (action === "continue") fixture.stdin!.write("continue\n");
     else if (action === "shot") await native("shot", join(out, `${value}.png`));
     else if (action === "report") await report();
+    else if (action === "report-qualification") await reportQualification();
     else if (action === "close") await close();
     else if (action === "restart") {
       await close();

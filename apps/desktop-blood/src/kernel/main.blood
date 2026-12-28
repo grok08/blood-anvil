@@ -155,7 +155,7 @@ priv fn window_loop(
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     jobs: std.sync.Channel<HostJob>,
     results: std.sync.Channel<HostResult>,
-) -> u8 needs { std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost } {
     let app = move start
     let dark = app.frame().dark
     let sh = ui.Window.open(
@@ -173,6 +173,7 @@ priv fn window_loop(
     )
     if !sh.is_open() { return 2u8 }
     load_fonts(mut sh, fonts_dir)
+    anvil.host.register_prose_italics(mut sh)
     let w = ui.Scene.open<anvil.contracts.Intent>(SCENE_CAPACITY, anvil.host.WINDOW_WIDTH, anvil.host.WINDOW_HEIGHT)
     let started = std.sys.Clock.now()
     let events: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, anvil.host.zero_host_event())
@@ -288,5 +289,8 @@ priv fn flush(mut app: App, commands: std.sync.Channel<anvil.contracts.Command>,
 pub const SCENE_CAPACITY: u64 = 4096u64
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } { run_window() }
+    provide { ui.WindowHost, std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.contains("--scene") { run_scene(args) } else { run_window() }
+    }
 }

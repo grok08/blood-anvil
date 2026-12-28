@@ -9,6 +9,7 @@ public static class Win {
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref POINT p);
+    [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h, ref POINT p);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, string l);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
@@ -48,6 +49,52 @@ switch ($Action) {
         Send 0x20A ([long](120 * [int]$notches) -shl 16) (($point.Y -shl 16) -bor ($point.X -band 0xFFFF))
     }
     'enter' { Send 0x100 0x0D 1; Send 0x101 0x0D 0xC0000001L }
+    { $_ -in 'invoke','click-name','click-prefix','expect','uia-tree' } {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($handle)
+        $condition = [System.Windows.Automation.Condition]::TrueCondition
+        $descendants = [System.Windows.Automation.TreeScope]::Descendants
+        if ($Action -in 'invoke','click-name','expect') {
+            $condition = New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $Value
+        }
+        $elements = $root.FindAll($descendants, $condition)
+        if ($Action -eq 'uia-tree') {
+            foreach ($element in $elements) {
+                $name = $element.Current.Name
+                if ($name) { "$($element.Current.ControlType.ProgrammaticName) $name" }
+            }
+            break
+        }
+        if ($elements.Count -eq 0) { throw "Missing UI Automation element '$Value'" }
+        if ($Action -eq 'expect') { break }
+        $invoked = $false
+        foreach ($element in $elements) {
+            if ($Action -eq 'click-prefix' -and -not $element.Current.Name.StartsWith($Value, [StringComparison]::Ordinal)) { continue }
+            $pattern = $null
+            if ($element.Current.IsEnabled -and $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+                if ($Action -eq 'invoke') {
+                    $pattern.Invoke()
+                } else {
+                    $box = $element.Current.BoundingRectangle
+                    if ($box.IsEmpty) { continue }
+                    $point = New-Object Win+POINT
+                    $point.X = [int]($box.Left + $box.Width / 2)
+                    $point.Y = [int]($box.Top + $box.Height / 2)
+                    if (-not [Win]::ScreenToClient($handle, [ref]$point)) { continue }
+                    $client = New-Object Win+RECT
+                    [void][Win]::GetClientRect($handle, [ref]$client)
+                    if ($point.X -lt 0 -or $point.X -ge $client.Right -or $point.Y -lt 0 -or $point.Y -ge $client.Bottom) { continue }
+                    $pos = ($point.Y -shl 16) -bor $point.X
+                    Send 0x200 0 $pos
+                    Send 0x201 1 $pos
+                    Send 0x202 0 $pos
+                }
+                $invoked = $true
+                break
+            }
+        }
+        if (-not $invoked) { throw "No invokable UI Automation element '$Value'" }
+    }
     'key' {
         # "ctrl+shift+a", "escape", "tab" and so on. Modifier state is set only on
         # the target window's input queue, never injected globally.

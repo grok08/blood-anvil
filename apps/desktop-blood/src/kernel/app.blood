@@ -484,7 +484,7 @@ priv fn App.finish_send(mut a: App, failure: Option<anvil.contracts.Fault>) {
 }
 
 /// Takes a server-authoritative snapshot from a history or comparison change.
-priv fn App.install_snapshot(mut a: App, snapshot: anvil.contracts.ThreadSnapshot) {
+pub fn App.install_snapshot(mut a: App, snapshot: anvil.contracts.ThreadSnapshot) {
     let id = snapshot.thread.id.clone()
     if a.chat.live.lookup(id.clone()) is .Some(live) {
         if live.status == .Running && !live.final_status_applied { return }

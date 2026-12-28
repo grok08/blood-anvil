@@ -341,6 +341,12 @@ pub fn tree_json(
     out.push(json_bool(w.focus_visible()))
     out.push(",\n  \"focused\": ")
     json_push_string(mut out, key_for_bits(pairs, focused.bits))
+    append_tree_nodes(mut out, pairs, nodes, bytes, focused, s.fonts)
+    out.push("\n}\n")
+    out
+}
+
+pub fn append_tree_nodes(mut out: str, pairs: Vec<KeyPair>, nodes: Vec<ui.engine.A11yNode>, bytes: Vec<u8>, focused: ui.Id, fonts: FontStatus) {
     out.push(",\n  \"nodes\": [\n")
     for i in 0..nodes.len() {
         let n = nodes[i]
@@ -382,7 +388,7 @@ pub fn tree_json(
             let kind: u64 = if key == "code-sample-bold" { 1u64 } else if key == "code-sample-italic" { 2u64 } else { 0u64 }
             let face = openmono_face(kind)
             out.push(", \"font\": {\"family\": ")
-            json_push_string(mut out, mono_family(s.fonts, kind))
+            json_push_string(mut out, mono_family(fonts, kind))
             out.push(", \"weight\": ${face.numeric_weight}, \"italic\": ")
             out.push(json_bool(face.italic))
             out.push(", \"size_pt\": 13.0}")
@@ -391,8 +397,7 @@ pub fn tree_json(
         if i + 1u64 < nodes.len() { out.push(",") }
         out.push("\n")
     }
-    out.push("  ]\n}\n")
-    out
+    out.push("  ]")
 }
 
 pub fn ensure_parent_dir(path: str) -> bool needs { std.sys.Fs } {

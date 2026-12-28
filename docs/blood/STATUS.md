@@ -6,8 +6,8 @@ Run ID, starting SHA, contract revision, worker assignments and final integratio
 
 ## Pick up here
 
-The sign-off replay at `fdd292a` brings the graded ledger to **43 passed, 15 remaining**
-(12 review, 3 blocked). Release sign-off is withheld. The [handoff](HANDOFF.md)
+The latest verification brings the graded ledger to **46 passed, 12 remaining**
+(9 review, 3 blocked). Release sign-off is withheld. The [handoff](HANDOFF.md)
 records the integrated and installed results, the local package, and the open gates.
 
 | Group | Area | Total | Passed | Remaining rows |
@@ -21,7 +21,7 @@ records the integrated and installed results, the local package, and the open ga
 | 06 | Memory | 5 | 2 | 06.01, 06.03, 06.05 |
 | 07 | Attachments | 4 | 3 | 07.02 (blocked) |
 | 08 | Artifacts | 5 | 5 | none |
-| 09 | Services | 4 | 0 | 09.01, 09.02, 09.03, 09.04 |
+| 09 | Services | 4 | 3 | 09.03 |
 | 10 | Polish | 4 | 4 | none |
 | 11 | Release | 5 | 0 | 11.01, 11.02, 11.03, 11.04 (blocked), 11.05 (blocked) |
 
@@ -33,8 +33,8 @@ Remaining sign-off work
    case. The other tests report 165 passed and one Docker skip.
 2. Verify mailbox byte bounds and reserved command capacity, and remove fixed
    idle polling from the worker-to-window path (02.01).
-3. Live-check MCP, Copilot, usage, project membership and applied memory with
-   fixtures that contain data (06, 09). Verify italic rendering (04.01) and
+3. Finish Copilot cancellation, project membership and memory feedback checks
+   with the populated fixture (06, 09). Verify italic rendering (04.01) and
    address the pinned UI's missing file-drop event (07.02).
 4. Complete the quality scene harness, screen-reader checks, installed backend
    lifecycle checks, and clean-machine Windows qualification (11).
@@ -75,7 +75,7 @@ Remaining sign-off work
 | 03.05 | chat | passed | Live steer and stop, including Escape; 8ad57d4 |
 | 03.06 | chat | passed | Live tool approval; 8ad57d4 |
 | 03.07 | chat | passed | native_e2e against real server; restart and reopen; 8ad57d4 |
-| 04.01 | rich | review | Italic renders as medium, not slanted |
+| 04.01 | rich | review | Windows italic faces are registered separately. Native capture review is still due |
 | 04.02 | answers | passed | Citation links live; 8ad57d4 |
 | 04.03 | answers | passed | Native replay opens and highlights the correct source with Shift+Tab and Enter. Composed keyboard test also verifies focus restoration on close |
 | 04.04 | answers | passed | Expanded work details live; 8ad57d4 |
@@ -86,9 +86,9 @@ Remaining sign-off work
 | 05.04 | history | passed | Rename and delete live; 8ad57d4 |
 | 06.01 | memory | review | Project creation seen; moving a thread between projects not exercised live |
 | 06.02 | memory | passed | read_only mode confirmed on the server; 8ad57d4 |
-| 06.03 | memory | review | Inspector seen; no applied memory in context exercised |
+| 06.03 | memory | review | Native replay opened a saved citation, showed it missing globally, and found the cited episode in its project. Focus return still needs evidence |
 | 06.04 | memory | passed | Profile inspector and add fact live; 8ad57d4 |
-| 06.05 | memory | review | No episodes or applied memories in the fixture to exercise |
+| 06.05 | memory | review | Seeded episode and verdict controls are present. Native feedback save and deletion still need evidence |
 | 07.01 | transport | passed | Transport suite; live upload; 8ad57d4 |
 | 07.02 | files | blocked | Picker works; pinned blood v0.0.25 UI has no file-drop event |
 | 07.03 | files | passed | Attach and remove chip live; 8ad57d4 |
@@ -98,19 +98,19 @@ Remaining sign-off work
 | 08.03 | artifacts | passed | Bar chart, table and source live; 8ad57d4 |
 | 08.04 | artifacts | passed | Export and SVG preview live; 8ad57d4 |
 | 08.05 | artifacts | passed | HTML shown inert as source; 8ad57d4 |
-| 09.01 | services | review | Only the empty MCP list was seen live |
-| 09.02 | services | review | No MCP servers in the fixture |
-| 09.03 | services | review | GitHub device flow never run live |
-| 09.04 | services | review | Only "usage unavailable" was seen live |
+| 09.01 | services | passed | Native app listed the connected and unavailable fixture servers, displayed tools and an error, and made one reload request |
+| 09.02 | services | passed | Native replay changed trust to Auto and back to Ask, disabled and re-enabled the server, and checked returned state |
+| 09.03 | services | review | Synthetic device code, pending poll, success and disconnect UI exercised. Close before a subsequent poll still needs a passing replay |
+| 09.04 | services | passed | Native app showed 0, 35 and 100 percent usage, including rate limiting. Open and refresh produced two requests with no idle polling |
 | 10.01 | compare | passed | Compare run live; 8ad57d4 |
 | 10.02 | compare | passed | Restore and adopt live; 8ad57d4 |
 | 10.03 | preferences | passed | Ctrl+N/B/K, Escape and paste live; 8ad57d4 |
 | 10.04 | preferences | passed | Theme, 120% text and server switch persist; 8ad57d4 |
-| 11.01 | quality | review | Integrated executable does not load the long-chat measurement scene |
+| 11.01 | quality | review | The offline runner now builds the 1,000-turn fixture. The performance matrix, streaming-tail checks and budgets remain unverified |
 | 11.02 | quality | review | UI Automation scene audit failed and live screen-reader evidence remains missing |
 | 11.03 | release | review | Installed app starts and stops its own backend in the local smoke. Installed crash, recovery and offline journeys still need evidence |
 | 11.04 | release | blocked | Installer built and exercised in disposable directories on the development machine. Clean-machine evidence is missing |
-| 11.05 | release | blocked | Opt-in installed deterministic GUI smoke failed. Quality and clean-machine gates remain open |
+| 11.05 | release | blocked | Prior package failed deterministic GUI smoke. Rebuild with the offline runner and rerun package qualification. Quality and clean-machine gates remain open |
 
 ## Wiring and live pass at 8ad57d4
 

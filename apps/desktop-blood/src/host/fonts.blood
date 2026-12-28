@@ -17,6 +17,15 @@ pub const OPENMONO_LICENSE_FILE: str = "OFL.txt"
 pub const FACE_OPENMONO_REGULAR: u8 = ui.FACE_USER + 0u8
 pub const FACE_OPENMONO_BOLD: u8 = ui.FACE_USER + 1u8
 pub const FACE_OPENMONO_ITALIC: u8 = ui.FACE_USER + 2u8
+pub const FACE_PROSE_ITALIC: u8 = ui.FACE_USER + 3u8
+pub const FACE_PROSE_BOLD_ITALIC: u8 = ui.FACE_USER + 4u8
+
+pub fn register_prose_italics(mut sh: ui.Window) needs { ui.WindowHost, std.sys.Env } {
+    let .Some(windows) = std.sys.Env.var_non_empty("SystemRoot") else { return }
+    let fonts = std.path.join(windows, "Fonts")
+    let _ = sh.font(FACE_PROSE_ITALIC, std.path.join(fonts.clone(), "segoeuii.ttf"), 0u8)
+    let _ = sh.font(FACE_PROSE_BOLD_ITALIC, std.path.join(fonts, "segoeuiz.ttf"), 0u8)
+}
 
 pub const OPENMONO_REGULAR: u64 = 0u64
 pub const OPENMONO_BOLD: u64 = 1u64

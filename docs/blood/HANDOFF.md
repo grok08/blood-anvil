@@ -2,6 +2,12 @@
 
 Release sign-off is withheld. The local Windows package builds, installs in an isolated profile, starts its bundled backend, and stops that backend when the app closes. The full acceptance ledger remains open. [Status ledger](STATUS.md)
 
+## Follow-up checkpoint
+
+The latest source passes all 557 Blood tests and builds the native executable. The integrated offline `--scene empty --settle --tree` command exited zero and saved 65 accessibility nodes. The Windows package recorded below was built before the offline scene runner and italic registration changes. Rebuild it from the current source before replaying the opt-in installed release suite. [Build log](../../target/blood-check/runs/qualification/verify.log) · [Empty scene](../../target/blood-check/runs/qualification/empty-rerun.tree.json)
+
+The populated qualification fixture confirms MCP list and reload, enabled and trust changes, and quota refresh without idle requests. The Copilot flow reached success and displayed the disconnected state. The close-before-poll case still needs a stable replay. The saved memory citation opened in the native inspector and matched the episode under the project scope. The final feedback, deletion and reassignment sequence needs a passing replay. [Services log](../../target/blood-check/runs/qualification/services.log) · [Memory inspector log](../../target/blood-check/runs/qualification/memory-inspect.log)
+
 ## Build
 
 - Branch `blood/implementation`. Tested source `fdd292a6a7d8c5675f521ca7d878ca8deaeb28f2`.

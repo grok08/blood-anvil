@@ -232,10 +232,12 @@ priv fn map_run_src_end(run: Run, display_off: u64) -> u64 {
 priv fn run_font(run: Run, base_pt: f32, force_bold: bool, mono: bool) -> ui.Font {
     let face: u8 = if mono || run.flags.code {
         anvil.host.FACE_OPENMONO_REGULAR
+    } else if run.flags.italic && (run.flags.bold || force_bold) {
+        anvil.host.FACE_PROSE_BOLD_ITALIC
+    } else if run.flags.italic {
+        anvil.host.FACE_PROSE_ITALIC
     } else if run.flags.bold || force_bold {
         ui.FACE_BOLD
-    } else if run.flags.italic {
-        ui.FACE_MEDIUM
     } else {
         ui.FACE_REGULAR
     }
