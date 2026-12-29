@@ -87,6 +87,42 @@ pub fn view_item(s: State, item_key: str, frame: anvil.contracts.FrameContext, w
     })
 }
 
+priv fn a11y_block_text(block: MdBlock) -> str {
+    let out = ""
+    if block.kind == .Code || block.kind == .Mermaid || block.kind == .Math || block.kind == .RawText {
+        if !block.code.is_empty() { return block.code.clone() }
+    }
+    if block.kind == .Table {
+        let first_cell = true
+        for cell in block.header {
+            if !first_cell { out.push(" | ") }
+            first_cell = false
+            for run in cell.runs { out.push(run.text.clone()) }
+        }
+        for row in block.rows {
+            if !out.is_empty() { out.push("\n") }
+            let fc = true
+            for cell in row.cells {
+                if !fc { out.push(" | ") }
+                fc = false
+                for run in cell.runs { out.push(run.text.clone()) }
+            }
+        }
+        return out
+    }
+    if !block.marker.is_empty() {
+        out.push(block.marker.clone())
+        out.push(" ")
+    }
+    for run in block.runs {
+        if !run.text.is_empty() { out.push(run.text.clone()) }
+    }
+    if out.is_empty() && !block.raw.is_empty() {
+        return block.raw.clone()
+    }
+    out
+}
+
 priv fn paint_item(
     mut v: ui.View<anvil.contracts.Intent>,
     item_key: str,
@@ -148,6 +184,47 @@ priv fn paint_item(
                 ctx.tri_solid(ui.canvas.Pt.new(tr.ax, tr.ay), ui.canvas.Pt.new(tr.bx, tr.by), ui.canvas.Pt.new(tr.cx, tr.cy), tr.color, 0u32)
             }
         })
+    }
+    // Expose rendered blocks to UIA without duplicating visible glyphs.
+    let a11y_invisible = v.style(ui.Style {
+        color: .Some(ui.Color.clear())
+        bg: .Some(ui.Color.clear())
+        pad: ui.Insets.all(0.0)
+        skip_text_measure: true
+    })
+    for bi in 0..blocks.len() {
+        let block = blocks[bi].clone()
+        if block.kind == .Rule { continue }
+        let label = a11y_block_text(block.clone())
+        if label.is_empty() { continue }
+        let bx: f32 = 0.0
+        let by: f32 = 0.0
+        let bw: f32 = stack_width
+        let bh: f32 = 16.0
+        let found = false
+        for run in lay.runs {
+            if run.block_index == bi && run.w > 0.0 && run.h > 0.0 {
+                if !found {
+                    bx = run.x
+                    by = run.y
+                    bw = run.w
+                    bh = run.h
+                    found = true
+                } else {
+                    if run.x < bx { bx = run.x }
+                    if run.y < by { by = run.y }
+                    let right = run.x + run.w
+                    if right > bx + bw { bw = right - bx }
+                    let bottom = run.y + run.h
+                    if bottom > by + bh { bh = bottom - by }
+                }
+            }
+        }
+        let a11y_inset = v.style(ui.Style { pad: ui.Insets { left: bx, top: by, right: 0.0, bottom: 0.0 } })
+        let a11y_slot = v.open_stack("a11y-block-${bi}", ui.Box { w: .Fill, h: .Fixed { pt: h }, style: a11y_inset })
+        v.text_box("text", label, .Fixed { pt: bw }, .Fixed { pt: bh }, a11y_invisible)
+        if block.kind == .Heading { v.describe_heading() }
+        v.end(move a11y_slot)
     }
     for i in 0..lay.buttons.len() {
         let b = lay.buttons[i].clone()
