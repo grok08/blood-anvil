@@ -263,11 +263,43 @@ pub fn reset_card_state(mut s: State) {
     s.svg_store = SvgPreviewStore {}
 }
 
+priv fn card_turn_id(s: State, card: ArtifactCardModel) -> str {
+    if !card.turn_id.is_empty() { card.turn_id.clone() } else { s.turn_id.clone() }
+}
+
 pub fn load_saved_turn(mut s: State, thread_id: str, turn: anvil.contracts.TurnRecord) {
     s.thread_id = thread_id.clone()
     s.turn_id = turn.id.clone()
     s.active_live_key = .None
     s.cards = saved_artifact_models(turn)
+    reset_card_state(mut s)
+    rebuild_for_cards(mut s)
+}
+
+/// Loads artifacts from every turn on the active path (or all turns if no path is recorded).
+pub fn load_saved_snapshot(mut s: State, snapshot: anvil.contracts.ThreadSnapshot) {
+    s.thread_id = snapshot.thread.id.clone()
+    s.active_live_key = .None
+    let ordered: Vec<anvil.contracts.TurnRecord> = []
+    if snapshot.active_path_turn_ids.len() > 0u64 {
+        for id in snapshot.active_path_turn_ids {
+            for turn in snapshot.turns {
+                if turn.id == id { ordered.push(turn.clone()); break }
+            }
+        }
+    } else {
+        for turn in snapshot.turns { ordered.push(turn.clone()) }
+    }
+    let all_cards: Vec<ArtifactCardModel> = []
+    let last_turn_id = ""
+    for turn in ordered {
+        last_turn_id = turn.id.clone()
+        for card in saved_artifact_models(turn) {
+            all_cards.push(card.clone())
+        }
+    }
+    s.turn_id = last_turn_id
+    s.cards = all_cards
     reset_card_state(mut s)
     rebuild_for_cards(mut s)
 }
@@ -423,7 +455,8 @@ priv fn refresh_active_live(mut s: State) {
 priv fn find_card_index(s: State, prefix: str) -> Option<u64> {
     let i: u64 = 0u64
     while i < s.cards.len() {
-        let card_prefix_value = card_prefix(s.thread_id, s.turn_id, s.cards[i].id)
+        let turn_id = card_turn_id(s, s.cards[i].clone())
+        let card_prefix_value = card_prefix(s.thread_id, turn_id, s.cards[i].id)
         if card_prefix_value == prefix { return .Some(i) }
         i += 1u64
     }
@@ -449,7 +482,8 @@ priv fn rebuild_for_cards(mut s: State) {
     let outcomes: Vec<SvgOutcomeEntry> = []
     let tokens: Vec<HtmlTokenEntry> = []
     for card in cards {
-        let prefix = card_prefix(s.thread_id, s.turn_id, card.id)
+        let turn_id = card_turn_id(s, card.clone())
+        let prefix = card_prefix(s.thread_id, turn_id.clone(), card.id)
         // Ensure a card UI entry exists.
         let has_ui = false
         for entry in s.card_states {
@@ -458,9 +492,9 @@ priv fn rebuild_for_cards(mut s: State) {
         if !has_ui {
             s.card_states.push(CardUiEntry { prefix: prefix.clone(), ui: CardUiState {} })
         }
-        add_control(mut controls, source_toggle_key(s.thread_id, s.turn_id, card.id), .ToggleSource(prefix.clone()))
-        add_control(mut controls, expand_key(s.thread_id, s.turn_id, card.id), .ToggleExpand(prefix.clone()))
-        add_control(mut controls, copy_key(s.thread_id, s.turn_id, card.id), .CopySource(prefix.clone()))
+        add_control(mut controls, source_toggle_key(s.thread_id, turn_id.clone(), card.id), .ToggleSource(prefix.clone()))
+        add_control(mut controls, expand_key(s.thread_id, turn_id.clone(), card.id), .ToggleExpand(prefix.clone()))
+        add_control(mut controls, copy_key(s.thread_id, turn_id, card.id), .CopySource(prefix.clone()))
 
         let completed = card.completed()
         if completed is .Some(done) {
@@ -533,7 +567,7 @@ priv fn rebuild_for_cards(mut s: State) {
                 let found_prefix = "".clone()
                 let found_format: ExportFormat = .Csv
                 for card in s.cards {
-                    let prefix = card_prefix(s.thread_id, s.turn_id, card.id)
+                    let prefix = card_prefix(s.thread_id, card_turn_id(s, card.clone()), card.id)
                     for fmt in [ExportFormat.Csv, .ChartJson, .Svg, .HtmlSource] {
                         if export_scope_key(prefix.clone(), fmt) == entry.key {
                             found_prefix = prefix.clone()

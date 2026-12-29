@@ -159,7 +159,8 @@ pub fn html_export_actions(s: State, frame: anvil.contracts.FrameContext, mut v:
             if card.completion == .Complete {
                 if card.mime_type is .Some(mime) {
                     if preview_kind_for_mime(mime.clone()) is .Some(.Html) {
-                        let prefix = card_prefix(s.thread_id.clone(), s.turn_id.clone(), card.id.clone())
+                        let turn_id = if !card.turn_id.is_empty() { card.turn_id.clone() } else { s.turn_id.clone() }
+                        let prefix = card_prefix(s.thread_id.clone(), turn_id, card.id.clone())
                         let key = export_button_key(prefix.clone(), .HtmlSource)
                         action_button(mut v, key.clone(), export_label(.HtmlSource), btn, key)
                         v.describe(0u8, "Export HTML artifact source without rendering it")
@@ -194,7 +195,7 @@ priv fn draw_card(
     mut v: ui.View<anvil.contracts.Intent>,
 ) {
     let thread = s.thread_id.clone()
-    let turn = s.turn_id.clone()
+    let turn = if !card.turn_id.is_empty() { card.turn_id.clone() } else { s.turn_id.clone() }
     let aid = card.id.clone()
     let prefix = card_prefix(thread.clone(), turn.clone(), aid.clone())
     let ui_state = card_ui_get(s, prefix.clone())
