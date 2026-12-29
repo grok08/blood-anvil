@@ -7,6 +7,7 @@ namespace anvil.preferences
 struct ViewStyles {
     dialog: ui.StyleId
     card: ui.StyleId
+    field: ui.StyleId
     heading: ui.StyleId
     label: ui.StyleId
     muted: ui.StyleId
@@ -86,6 +87,15 @@ priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, dark: bool) -> ViewS
         radius: 8.0
         color: .Some(p.text)
     })
+    let field = v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 6.0)
+        bg: .Some(p.bg)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(p.text)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
     let heading = v.style(ui.Style {
         color: .Some(p.text)
         font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
@@ -163,6 +173,7 @@ priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, dark: bool) -> ViewS
     ViewStyles {
         dialog: dialog
         card: card
+        field: field
         heading: heading
         label: label
         muted: muted
@@ -313,6 +324,60 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
     }
 }
 
+/// Renders Settings as a full-width pane embedded in the docked workspace panel.
+pub fn view_embedded(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    if !s.settings_open && !s.switcher.open {
+        return
+    }
+    let styles = make_styles(mut v, s.preferences.theme.is_dark())
+    if s.switcher.open {
+        v.stack("preferences-root", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: ui.StyleId.none() }) { mut v =>
+            if s.settings_open {
+                render_settings_embedded(mut v, s, styles)
+            }
+            render_switcher(mut v, s, frame, styles)
+        }
+    } else if s.settings_open {
+        v.col("preferences-root", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: ui.StyleId.none() }) { mut v =>
+            render_settings_embedded(mut v, s, styles)
+        }
+    }
+}
+
+priv fn render_settings_embedded(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    v.col("settings-layer", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Start }) { mut v =>
+        v.col(SETTINGS_DIALOG_KEY, ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: styles.dialog }) { mut v =>
+            render_settings_header(mut v, s, styles)
+            v.col("settings-scroll", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.col("settings-content", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    render_preferences_section(mut v, s, styles)
+                }
+            }
+        }
+    }
+}
+
+priv fn render_settings_header(mut v: ui.View<anvil.contracts.Intent>, s: State, styles: ViewStyles) {
+    v.describe_dialog()
+    v.describe_pane_title("Settings")
+    if !s.switcher.open {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, activate(CONTROL_KEY_ESCAPE, ""))
+    }
+    v.row("settings-header-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text_box(SETTINGS_DIALOG_TITLE_KEY, "Settings", .Fill, .Hug, styles.heading)
+        v.describe_heading()
+        action_button(
+            mut v,
+            SETTINGS_DIALOG_CLOSE_KEY,
+            "Close",
+            true,
+            styles,
+            "Close settings and restore focus to the trigger",
+            activate(CONTROL_CLOSE_SETTINGS, ""),
+        )
+    }
+}
+
 priv fn render_settings(mut v: ui.View<anvil.contracts.Intent>, s: State, frame: anvil.contracts.FrameContext, styles: ViewStyles) {
     let width = panel_width(frame.width, 420.0, 240.0)
     if width <= 0.0 {
@@ -326,24 +391,7 @@ priv fn render_settings(mut v: ui.View<anvil.contracts.Intent>, s: State, frame:
     }
     v.row("settings-layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0, justify: .End, align: .Start }) { mut v =>
         v.col(SETTINGS_DIALOG_KEY, dialog_box) { mut v =>
-            v.describe_dialog()
-            v.describe_pane_title("Settings")
-            if !s.switcher.open {
-                v.key(ui.KeyIn.Escape, ui.Mods {}, activate(CONTROL_KEY_ESCAPE, ""))
-            }
-            v.row("settings-header-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.text_box(SETTINGS_DIALOG_TITLE_KEY, "Settings", .Fill, .Hug, styles.heading)
-                v.describe_heading()
-                action_button(
-                    mut v,
-                    SETTINGS_DIALOG_CLOSE_KEY,
-                    "Close",
-                    true,
-                    styles,
-                    "Close settings and restore focus to the trigger",
-                    activate(CONTROL_CLOSE_SETTINGS, ""),
-                )
-            }
+            render_settings_header(mut v, s, styles)
             v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
                 v.col("settings-content", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     render_preferences_section(mut v, s, styles)
@@ -465,7 +513,7 @@ priv fn render_preferences_section(mut v: ui.View<anvil.contracts.Intent>, s: St
                 SETTINGS_SERVER_INPUT_KEY,
                 "Server URL",
                 s.server_url_input,
-                ui.FieldSpec {},
+                ui.FieldSpec { style: styles.field },
                 |move value| activate_owned(CONTROL_SERVER_INPUT, move value),
             )
             v.row("settings-server-actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
@@ -570,7 +618,8 @@ priv fn render_switcher(mut v: ui.View<anvil.contracts.Intent>, s: State, frame:
                                     v.on_click(activate(CONTROL_SWITCHER_PICK, t.id.clone()))
                                     v.describe(if is_selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
                                     let title_style = if is_selected { styles.option_title_selected } else { styles.option_title }
-                                    v.text_box(switcher_option_title_key(t.id.clone()), t.title.clone(), .Fill, .Hug, title_style)
+                                    let display_title = if t.title.trim().is_empty() { "(untitled)".clone() } else { t.title.clone() }
+                                    v.text_box(switcher_option_title_key(t.id.clone()), display_title, .Fill, .Hug, title_style)
                                     v.text_box(switcher_option_id_key(t.id.clone()), "ID: ${t.id}", .Fill, .Hug, if is_selected { styles.option_title_selected } else { styles.muted })
                                     if is_selected {
                                         v.text_box(switcher_option_selected_key(t.id.clone()), "Selected", .Fill, .Hug, styles.option_title_selected)
