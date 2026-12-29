@@ -48,13 +48,14 @@ manifest.json                  Package inventory, sizes and SHA-256 hashes
 User data is kept separately from the install folder
 ----------------------------------------------------
 Conversations, uploads, preferences and drafts live in the per-user Blood Anvil
-application data folder com.bloodanvil.desktop under %APPDATA%. The local server
-database (blood-anvil.db) and uploads live under that folder's server
-subdirectory. Upgrading, rolling back or uninstalling the application never
-removes this user data folder and never writes the server database into the
-install folder. Existing Anvil Desktop data under com.anvil.desktop is neither
-read nor modified, and installer paths overlapping protected Blood Anvil or
-existing Anvil Desktop user data are refused.
+application data folder %LOCALAPPDATA%\anvil-blood (overridable via the
+BLOOD_ANVIL_DATA_DIR environment variable). The local server database
+(blood-anvil.db) and uploads live under that folder's server subdirectory, and
+unsent drafts are stored in drafts.tsv. Upgrading, rolling back or uninstalling
+the application never removes this user data folder and never writes the server
+database into the install folder. Existing Anvil Desktop data under
+com.anvil.desktop is neither read nor modified, and installer paths overlapping
+protected Blood Anvil or existing Anvil Desktop user data are refused.
 
 The managed server and its boundary
 -----------------------------------
