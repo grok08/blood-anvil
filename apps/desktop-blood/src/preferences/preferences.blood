@@ -282,8 +282,8 @@ pub fn resolve_startup_server(
     .Ok(ResolvedServer { origin: anvil.contracts.default_server_url(), source: .Default })
 }
 
-// Extracts the last `--server URL` or `--server=URL` value from retained CLI
-// arguments. Unknown flags are ignored here and preserved by the runtime.
+// Extracts a single `--server URL` or `--server=URL` value from retained CLI
+// arguments. Missing, empty, or duplicate values are rejected cleanly.
 pub fn extract_cli_server(args: Vec<str>) -> Result<Option<str>, ServerUrlError> {
     let found: Option<str> = .None
     let i: u64 = 0
@@ -293,10 +293,24 @@ pub fn extract_cli_server(args: Vec<str>) -> Result<Option<str>, ServerUrlError>
             if i + 1u64 >= args.len() {
                 return .Err(server_error(.Shape, "Invalid server URL: --server requires a value."))
             }
-            found = .Some(args[i + 1u64].clone())
+            let raw = args[i + 1u64].clone()
+            if raw.trim().is_empty() {
+                return .Err(server_error(.Shape, "Invalid server URL: --server cannot be empty."))
+            }
+            if found is .Some(_) {
+                return .Err(server_error(.Shape, "Invalid server URL: duplicate --server flag."))
+            }
+            found = .Some(raw)
             i += 2u64
         } else if arg.starts_with("--server=") {
-            found = .Some(arg["--server=".len()..].clone())
+            let raw = arg["--server=".len()..].clone()
+            if raw.trim().is_empty() {
+                return .Err(server_error(.Shape, "Invalid server URL: --server cannot be empty."))
+            }
+            if found is .Some(_) {
+                return .Err(server_error(.Shape, "Invalid server URL: duplicate --server flag."))
+            }
+            found = .Some(raw)
             i += 1u64
         } else {
             i += 1u64
