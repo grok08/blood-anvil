@@ -5,7 +5,104 @@
 // and scoped error/reconciliation status. Every control emits an Activate
 // intent with a stable lane-owned control key.
 
-fn render_rename_panel(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+struct PillPalette {
+    card: ui.Color
+    secondary: ui.Color
+    input_border: ui.Color
+    text: ui.Color
+    brand_fill: ui.Color
+    on_brand: ui.Color
+    destructive: ui.Color
+    accent_surface: ui.Color
+    brand: ui.Color
+}
+
+@derive(Copy)
+struct Styles {
+    pill: ui.StyleId
+    primary_pill: ui.StyleId
+    danger_pill: ui.StyleId
+    selected_pill: ui.StyleId
+}
+
+priv fn palette(dark: bool) -> PillPalette {
+    if dark {
+        PillPalette {
+            card: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            secondary: ui.Color.from_rgb(0x1c1c1eu32, 1.0)
+            input_border: ui.Color.from_rgb(0x3f3f46u32, 1.0)
+            text: ui.Color.from_rgb(0xedededu32, 1.0)
+            brand_fill: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            on_brand: ui.Color.from_rgb(0xffffffu32, 1.0)
+            destructive: ui.Color.from_rgb(0xf87171u32, 1.0)
+            accent_surface: ui.Color.from_rgb(0x202020u32, 1.0)
+            brand: ui.Color.from_rgb(0x52a1ffu32, 1.0)
+        }
+    } else {
+        PillPalette {
+            card: ui.Color.from_rgb(0xfafafau32, 1.0)
+            secondary: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+            input_border: ui.Color.from_rgb(0xd4d4d8u32, 1.0)
+            text: ui.Color.from_rgb(0x171717u32, 1.0)
+            brand_fill: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            on_brand: ui.Color.from_rgb(0xffffffu32, 1.0)
+            destructive: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            accent_surface: ui.Color.from_rgb(0xeeeeeeu32, 1.0)
+            brand: ui.Color.from_rgb(0x245cb4u32, 1.0)
+        }
+    }
+}
+
+priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, dark: bool) -> Styles {
+    let p = palette(dark)
+    let pill = v.style(ui.Style {
+        bg: .Some(p.secondary)
+        hover_bg: .Some(ui.Color.over_srgb(p.secondary, p.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(p.secondary, p.text, 0.12))
+        border_w: 1.0
+        border: .Some(p.input_border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(p.text)
+    })
+    let primary_pill = v.style(ui.Style {
+        bg: .Some(p.brand_fill)
+        hover_bg: .Some(ui.Color.over_srgb(p.brand_fill, p.on_brand, 0.1))
+        pressed_bg: .Some(ui.Color.over_srgb(p.brand_fill, p.on_brand, 0.18))
+        border_w: 1.0
+        border: .Some(p.brand_fill)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(p.on_brand)
+    })
+    let danger_pill = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.14))
+        hover_bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.22))
+        pressed_bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.30))
+        border_w: 1.0
+        border: .Some(p.destructive)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(p.destructive)
+    })
+    let selected_pill = v.style(ui.Style {
+        bg: .Some(p.accent_surface)
+        hover_bg: .Some(ui.Color.over_srgb(p.accent_surface, p.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(p.accent_surface, p.text, 0.12))
+        border_w: 1.0
+        border: .Some(p.brand)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(p.text)
+    })
+    Styles { pill: pill, primary_pill: primary_pill, danger_pill: danger_pill, selected_pill: selected_pill }
+}
+
+fn render_rename_panel(s: State, thread_id: str, styles: Styles, mut v: ui.View<anvil.contracts.Intent>) {
     let tid = thread_id.clone()
     let panel_key = thread_rename_panel_key(tid.clone())
     v.col(panel_key, ui.Box { gap: 4.0 }) { mut v =>
@@ -14,8 +111,8 @@ fn render_rename_panel(s: State, thread_id: str, mut v: ui.View<anvil.contracts.
             anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_INPUT, value: value }
         })
         v.row("history-rename-buttons-${tid}", ui.Box { gap: 4.0 }) { mut v =>
-            v.button(thread_rename_save_key(tid.clone()), "Save", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_SAVE, value: tid.clone() })
-            v.button(thread_rename_cancel_key(tid.clone()), "Cancel", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_CANCEL, value: tid.clone() })
+            v.button_styled(thread_rename_save_key(tid.clone()), "Save", styles.primary_pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_SAVE, value: tid.clone() })
+            v.button_styled(thread_rename_cancel_key(tid.clone()), "Cancel", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_CANCEL, value: tid.clone() })
         }
         match thread_action_error(s, tid.clone()) {
             .Some(message) => v.text(thread_action_error_key(tid.clone()), message, ui.StyleId.none())
@@ -24,7 +121,7 @@ fn render_rename_panel(s: State, thread_id: str, mut v: ui.View<anvil.contracts.
     }
 }
 
-fn render_delete_panel(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+fn render_delete_panel(s: State, thread_id: str, styles: Styles, mut v: ui.View<anvil.contracts.Intent>) {
     let tid = thread_id.clone()
     let panel_key = thread_delete_panel_key(tid.clone())
     let blocked = delete_thread_blocked_reason(s, tid.clone())
@@ -46,11 +143,11 @@ fn render_delete_panel(s: State, thread_id: str, mut v: ui.View<anvil.contracts.
             v.text(thread_delete_reason_key(tid.clone()), blocked_reason.clone(), ui.StyleId.none())
         }
         v.row("history-delete-buttons-${tid}", ui.Box { gap: 4.0 }) { mut v =>
-            v.button(thread_delete_confirm_key(tid.clone()), "Delete", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_CONFIRM, value: tid.clone() })
+            v.button_styled(thread_delete_confirm_key(tid.clone()), "Delete", styles.danger_pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_CONFIRM, value: tid.clone() })
             if has_blocked {
                 v.describe(ui.DISABLED, blocked_reason.clone())
             }
-            v.button(thread_delete_cancel_key(tid.clone()), "Cancel", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_CANCEL, value: tid.clone() })
+            v.button_styled(thread_delete_cancel_key(tid.clone()), "Cancel", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_CANCEL, value: tid.clone() })
         }
         match thread_action_error(s, tid.clone()) {
             .Some(message) => v.text(thread_action_error_key(tid.clone()), message, ui.StyleId.none())
@@ -59,7 +156,7 @@ fn render_delete_panel(s: State, thread_id: str, mut v: ui.View<anvil.contracts.
     }
 }
 
-fn render_threads(s: State, mut v: ui.View<anvil.contracts.Intent>) {
+fn render_threads(s: State, styles: Styles, mut v: ui.View<anvil.contracts.Intent>) {
     v.col("history-threads", ui.Box { gap: 4.0 }) { mut v =>
         if s.threads.len() == 0u64 {
             v.text("history-threads-empty", "No conversations yet.", ui.StyleId.none())
@@ -70,28 +167,28 @@ fn render_threads(s: State, mut v: ui.View<anvil.contracts.Intent>) {
             let selected = s.selected_thread_id == .Some(thread_id.clone())
             let label = if selected { "${title} (Selected)" } else { title.clone() }
             let row_key = "history-thread-${thread_id}"
-            v.row(row_key, ui.Box { gap: 4.0 }) { mut v =>
-                v.button(thread_row_key(thread_id.clone()), label, anvil.contracts.Intent.SelectThread(thread_id.clone()))
-                v.button(thread_actions_key(thread_id.clone()), "Actions", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_THREAD_MENU, value: thread_id.clone() })
+            v.row(row_key, ui.Box { w: .Fill, gap: 4.0, align: .Center }) { mut v =>
+                v.button_box(thread_row_key(thread_id.clone()), label, .Fill, .Hug, if selected { styles.selected_pill } else { styles.pill }, anvil.contracts.Intent.SelectThread(thread_id.clone()))
+                v.button_styled(thread_actions_key(thread_id.clone()), "Actions", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_THREAD_MENU, value: thread_id.clone() })
             }
         }
         if s.thread_menu_open.clone() is .Some(menu_thread) {
             let tid = menu_thread.clone()
             v.row(thread_menu_key(tid.clone()), ui.Box { gap: 4.0 }) { mut v =>
-                v.button(thread_rename_open_key(tid.clone()), "Rename", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_OPEN, value: tid.clone() })
-                v.button(thread_delete_open_key(tid.clone()), "Delete", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_OPEN, value: tid.clone() })
+                v.button_styled(thread_rename_open_key(tid.clone()), "Rename", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RENAME_OPEN, value: tid.clone() })
+                v.button_styled(thread_delete_open_key(tid.clone()), "Delete", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_DELETE_OPEN, value: tid.clone() })
             }
         }
         if s.renaming_thread_id.clone() is .Some(rename_thread) {
-            render_rename_panel(s, rename_thread, mut v)
+            render_rename_panel(s, rename_thread, styles, mut v)
         }
         if s.delete_confirmation_thread_id.clone() is .Some(delete_thread) {
-            render_delete_panel(s, delete_thread, mut v)
+            render_delete_panel(s, delete_thread, styles, mut v)
         }
     }
 }
 
-fn render_branch_controls(s: State, snapshot_ix: u64, thread_id: str, turn_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+fn render_branch_controls(s: State, snapshot_ix: u64, thread_id: str, turn_id: str, styles: Styles, mut v: ui.View<anvil.contracts.Intent>) {
     let .Some(info) = branch_info_in(s.snapshots[snapshot_ix], turn_id.clone()) else { return }
     let blocked = branch_switch_blocked_reason(s, thread_id.clone())
     let has_blocked = match blocked.clone() {
@@ -106,26 +203,26 @@ fn render_branch_controls(s: State, snapshot_ix: u64, thread_id: str, turn_id: s
     let next_target = next_sibling_leaf(s.snapshots[snapshot_ix], turn_id.clone())
     v.text(branch_group_key(thread_id.clone(), turn_id.clone()), branch_group_label(info.clone()), ui.StyleId.none())
     v.row("history-branch-nav-${thread_id}-${turn_id}", ui.Box { gap: 4.0 }) { mut v =>
-        v.button(branch_prev_key(thread_id.clone(), turn_id.clone()), "Previous branch", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_PREV, value: pair(thread_id.clone(), turn_id.clone()) })
+        v.button_styled(branch_prev_key(thread_id.clone(), turn_id.clone()), "Previous branch", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_PREV, value: pair(thread_id.clone(), turn_id.clone()) })
         if has_blocked {
             v.describe(ui.DISABLED, blocked_reason.clone())
         } else if prev_target is .None {
             v.describe(ui.DISABLED, "Already at the first sibling branch")
         }
         v.text(branch_counter_key(thread_id.clone(), turn_id.clone()), branch_counter_text(info.clone()), ui.StyleId.none())
-        v.button(branch_next_key(thread_id.clone(), turn_id.clone()), "Next branch", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_NEXT, value: pair(thread_id.clone(), turn_id.clone()) })
+        v.button_styled(branch_next_key(thread_id.clone(), turn_id.clone()), "Next branch", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_NEXT, value: pair(thread_id.clone(), turn_id.clone()) })
         if has_blocked {
             v.describe(ui.DISABLED, blocked_reason.clone())
         } else if next_target is .None {
             v.describe(ui.DISABLED, "Already at the last sibling branch")
         }
     }
-    v.button(branch_from_here_key(thread_id.clone(), turn_id.clone()), "Branch from here", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_FROM_HERE, value: pair(thread_id.clone(), turn_id.clone()) })
+    v.button_styled(branch_from_here_key(thread_id.clone(), turn_id.clone()), "Branch from here", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_FROM_HERE, value: pair(thread_id.clone(), turn_id.clone()) })
     if has_blocked {
         v.describe(ui.DISABLED, blocked_reason.clone())
     }
     let fork_busy = fork_in_flight_for(s, thread_id.clone()) || delete_in_flight_for(s, thread_id.clone())
-    v.button(fork_key(thread_id.clone(), turn_id.clone()), "Fork as a new chat", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_FORK_TURN, value: pair(thread_id.clone(), turn_id.clone()) })
+    v.button_styled(fork_key(thread_id.clone(), turn_id.clone()), "Fork as a new chat", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_FORK_TURN, value: pair(thread_id.clone(), turn_id.clone()) })
     if fork_busy {
         v.describe(ui.DISABLED, "Waiting for the current fork to finish")
     }
@@ -136,7 +233,7 @@ fn render_branch_controls(s: State, snapshot_ix: u64, thread_id: str, turn_id: s
     }
 }
 
-fn render_selected(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Intent>) {
+fn render_selected(s: State, thread_id: str, styles: Styles, mut v: ui.View<anvil.contracts.Intent>) {
     let tid = thread_id.clone()
     v.col("history-selected", ui.Box { gap: 6.0 }) { mut v =>
         let title = match thread_title(s, tid.clone()) {
@@ -151,17 +248,17 @@ fn render_selected(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Inte
                 .Omitted => ""
             }
             v.text(branch_banner_key(.Some(tid.clone())), banner, ui.StyleId.none())
-            v.button(branch_cancel_key(.Some(tid.clone())), "Cancel branching", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_CANCEL, value: tid.clone() })
+            v.button_styled(branch_cancel_key(.Some(tid.clone())), "Cancel branching", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_BRANCH_CANCEL, value: tid.clone() })
         }
         if reconcile_block_reason(s, tid.clone()) is .Some(reason) {
             v.text(reconcile_block_key(tid.clone()), reason, ui.StyleId.none())
-            v.button(reconcile_action_key(tid.clone()), "Refresh server state", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RECONCILE, value: tid.clone() })
+            v.button_styled(reconcile_action_key(tid.clone()), "Refresh server state", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_RECONCILE, value: tid.clone() })
         }
         if branch_error(s, tid.clone()) is .Some(message) {
             v.text(branch_error_key(tid.clone()), message, ui.StyleId.none())
         }
         let root_busy = fork_in_flight_for(s, tid.clone()) || delete_in_flight_for(s, tid.clone())
-        v.button(fork_root_key(tid.clone()), "Fork from start", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_FORK_ROOT, value: tid.clone() })
+        v.button_styled(fork_root_key(tid.clone()), "Fork from start", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_FORK_ROOT, value: tid.clone() })
         if root_busy {
             v.describe(ui.DISABLED, "Waiting for the current fork to finish")
         }
@@ -181,8 +278,8 @@ fn render_selected(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Inte
                 let user_text = s.snapshots[snap_ix].turns[turn_ix].user_text.clone()
                 let turn_id_inner = turn_id.clone()
                 v.col("history-turn-${turn_id}", ui.Box { gap: 4.0 }) { mut v =>
-                    v.text("history-turn-user-${turn_id_inner}", "Turn ${turn_id_inner}: ${user_text}", ui.StyleId.none())
-                    render_branch_controls(s, snap_ix, tid.clone(), turn_id_inner.clone(), mut v)
+                    v.text("history-turn-user-${turn_id_inner}", "Turn ${i + 1u64}: ${user_text}", ui.StyleId.none())
+                    render_branch_controls(s, snap_ix, tid.clone(), turn_id_inner.clone(), styles, mut v)
                 }
             }
         } else {
@@ -193,16 +290,17 @@ fn render_selected(s: State, thread_id: str, mut v: ui.View<anvil.contracts.Inte
 
 pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
     let theme = if frame.dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let styles = make_styles(mut v, frame.dark)
     let root_style = v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(12.0) })
     v.col("history-root", ui.Box { h: .Fill, gap: 8.0, style: root_style }) { mut v =>
         v.text("history-heading", "Conversation history", ui.StyleId.none())
         v.row("history-toolbar", ui.Box { gap: 8.0 }) { mut v =>
-            v.button(refresh_threads_key(), "Refresh conversations", anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_REFRESH_THREADS, value: "" })
+            v.button_styled(refresh_threads_key(), "Refresh conversations", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: CONTROL_REFRESH_THREADS, value: "" })
         }
         v.scroll("history-scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            render_threads(s, mut v)
+            render_threads(s, styles, mut v)
             if s.selected_thread_id.clone() is .Some(thread_id) {
-                render_selected(s, thread_id, mut v)
+                render_selected(s, thread_id, styles, mut v)
             } else {
                 v.text(selected_empty_key(), "Select a conversation to inspect its history.", ui.StyleId.none())
             }
