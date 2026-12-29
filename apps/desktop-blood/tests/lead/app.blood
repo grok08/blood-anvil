@@ -194,7 +194,8 @@ test "tab and enter open an inline citation and closing restores focus" {
     assert w.focused() == citation
     w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, anvil.main.app_draw, anvil.main.app_on)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, anvil.main.app_draw)
-    assert app.panel == .Answers
+    assert app.panel == .Chat
+    assert app.answers.sources.open
     assert app.answers.sources.highlighted_source_id == .Some(1u32)
     w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, anvil.main.app_draw, anvil.main.app_on)
     let _ = w.step_with(app, mut sh, ui.OutlineText {}, anvil.main.app_draw)

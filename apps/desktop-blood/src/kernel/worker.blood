@@ -16,16 +16,31 @@ pub fn wake_window(wake_host: u64) needs { WindowWake } {
     }
 }
 
+priv fn is_cancelled(cancelled: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>, request_id: u64) -> bool {
+    if request_id == 0u64 { return false }
+    std.sync.Shared.with_mutex(cancelled, |mut ids| -> bool {
+        for i in 0u64..ids.len() {
+            if ids[i] == request_id { return true }
+        }
+        false
+    })
+}
+
 pub fn serve(
     commands: std.sync.Channel<anvil.contracts.Command>,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     server: str,
     wake_host: u64,
+    cancelled: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
 ) needs { std.sys.Net, WindowWake } {
     loop {
         let command = try commands.recv()
         match command {
-            .Ok(next) => execute(next, replies, server.clone(), wake_host)
+            .Ok(next) => {
+                if !is_cancelled(cancelled, next.key.request_id) {
+                    execute_with_cancel(next, replies, server.clone(), wake_host, cancelled)
+                }
+            }
             .Err(_) => break
         }
     }
@@ -43,7 +58,21 @@ pub fn execute(
     wake_host: u64,
 ) needs { std.sys.Net, WindowWake } {
     try {
-        perform(command.clone(), replies, server, wake_host)?
+        perform(command.clone(), replies, server, wake_host, .None)?
+    } catch {
+        fault => send(replies, wake_host, command, .Failed(fault))
+    }
+}
+
+priv fn execute_with_cancel(
+    command: anvil.contracts.Command,
+    replies: std.sync.Channel<anvil.contracts.BackendMsg>,
+    server: str,
+    wake_host: u64,
+    cancelled: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+) needs { std.sys.Net, WindowWake } {
+    try {
+        perform(command.clone(), replies, server, wake_host, .Some(cancelled))?
     } catch {
         fault => send(replies, wake_host, command, .Failed(fault))
     }
@@ -54,6 +83,7 @@ priv fn perform(
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     server: str,
     wake_host: u64,
+    cancelled: Option<view std.sync.Shared<std.sync.Mutex<Vec<u64>>>>,
 ) needs { std.sys.Net, WindowWake } fails { anvil.contracts.Fault } {
     // Requests carry their server, so a settings switch needs no new workers.
     let origin = if command.key.scope.server.is_empty() { server.clone() } else { command.key.scope.server.clone() }
@@ -82,8 +112,8 @@ priv fn perform(
         }
         .Revert(request) => send(replies, wake_host, command, .Snapshot(client.revert_thread(thread_id, request)?))
         .Fork(request) => send(replies, wake_host, command, .Snapshot(client.fork_thread(thread_id, request)?))
-        .Start(request) => pump(client.open_turn(thread_id, request)?, command, replies, wake_host)
-        .Steer(request) => pump(client.open_steer(thread_id, request)?, command, replies, wake_host)
+        .Start(request) => pump(client.open_turn(thread_id, request)?, command, replies, wake_host, cancelled)
+        .Steer(request) => pump(client.open_steer(thread_id, request)?, command, replies, wake_host, cancelled)
         .Interrupt(request) => send(replies, wake_host, command, .Flag(client.interrupt_turn(thread_id, request)?))
         .Approve(request) => send(replies, wake_host, command, .Flag(client.resolve_tool_approval(thread_id, command.key.entity.clone(), request)?))
         .Upload { filename, mime, bytes } => {
@@ -135,11 +165,16 @@ priv fn pump(
     command: anvil.contracts.Command,
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     wake_host: u64,
+    cancelled: Option<view std.sync.Shared<std.sync.Mutex<Vec<u64>>>>,
 ) needs { std.sys.Net, WindowWake } {
     let seq = command.key.request_id
     send(replies, wake_host, command.clone(), .Accepted(seq))
     let failure: Option<anvil.contracts.Fault> = .None
     loop {
+        if cancelled is .Some(flag) && is_cancelled(flag, seq) {
+            failure = .Some(anvil.contracts.Fault { kind: .Cancelled, message: "Request cancelled." })
+            break
+        }
         let next = try stream.next()
         match next {
             .Ok(event_opt) => match event_opt {

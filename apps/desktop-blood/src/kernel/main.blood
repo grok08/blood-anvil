@@ -13,6 +13,9 @@ pub fn server_url() -> str needs { std.sys.Env } {
 }
 
 priv fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(anvil.release.DATA_ROOT_ENV) is .Some(override) {
+        return override
+    }
     match std.sys.Env.var_non_empty("LOCALAPPDATA") {
         .Some(dir) => std.path.join(dir, anvil.preferences.PREFERENCES_DIR_ID)
         .None => ""
@@ -26,20 +29,58 @@ priv fn install_dir() -> str needs { std.sys.Env } {
     std.path.parent_in(.Windows, path.clone()) catch { std.NotFound {} => "" }
 }
 
-/// Reads saved preferences and drafts and resolves the server: environment first, then saved.
-priv fn start_app() -> App needs { std.sys.Env, std.sys.Fs } {
+priv fn reject_unknown_window_flags(args: Vec<str>) -> Option<str> {
+    let i: u64 = 1u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--server" {
+            i += 2u64
+        } else if arg.starts_with("--server=") {
+            i += 1u64
+        } else if arg.starts_with("-") {
+            return .Some("Unknown command-line flag: $arg")
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+/// Reads saved preferences and drafts and resolves the server: CLI, then env, then saved.
+priv fn start_app(args: Vec<str>) -> App needs { std.sys.Env, std.sys.Fs } {
     let env = std.sys.Env.var_non_empty(anvil.contracts.SERVER_ENV_VAR)
     let dir = data_dir()
     let app = App.new(server_url())
-    if dir.is_empty() { return app }
-    let path = anvil.preferences.preferences_path(dir.clone())
-    let loaded = anvil.preferences.load_preferences_file(path.clone())
-    match anvil.preferences.resolve_startup_server(.None, env, loaded.preferences.server_url.clone()) {
-        .Ok(resolved) => App.load_preferences(mut app, path, loaded, resolved)
-        .Err(_) => app.notice = .Some("The configured server address is not valid.")
+    let cli_error: Option<str> = reject_unknown_window_flags(args.clone())
+    let cli_server: Option<str> = .None
+    if cli_error is .None {
+        match anvil.preferences.extract_cli_server(args) {
+            .Ok(found) => cli_server = found
+            .Err(err) => cli_error = .Some(err.message)
+        }
     }
-    let drafts = std.path.join(dir, DRAFTS_FILE)
-    App.load_drafts(mut app, drafts.clone(), read_drafts(drafts))
+    if !dir.is_empty() {
+        let path = anvil.preferences.preferences_path(dir.clone())
+        let loaded = anvil.preferences.load_preferences_file(path.clone())
+        if cli_error is .Some(msg) {
+            let fallback = anvil.preferences.ResolvedServer { origin: anvil.contracts.default_server_url(), source: .Default }
+            App.load_preferences(mut app, path, loaded, fallback)
+            app.notice = .Some(msg)
+        } else {
+            match anvil.preferences.resolve_startup_server(cli_server, env, loaded.preferences.server_url.clone()) {
+                .Ok(resolved) => App.load_preferences(mut app, path, loaded, resolved)
+                .Err(err) => {
+                    let fallback = anvil.preferences.ResolvedServer { origin: anvil.contracts.default_server_url(), source: .Default }
+                    App.load_preferences(mut app, path, loaded, fallback)
+                    app.notice = .Some(err.message)
+                }
+            }
+        }
+        let drafts = std.path.join(dir, DRAFTS_FILE)
+        App.load_drafts(mut app, drafts.clone(), read_drafts(drafts))
+    } else if cli_error is .Some(msg) {
+        app.notice = .Some(msg)
+    }
     app
 }
 
@@ -66,39 +107,53 @@ priv fn dialog_environment() -> Vec<str> needs { std.sys.Env } {
     entries
 }
 
-/// An installed package owns its local server unless another one is configured.
-priv fn managed_config(app: App) -> Option<anvil.release.ServerConfig> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty(anvil.contracts.SERVER_ENV_VAR) is .Some(_) { return .None }
-    if app.server != anvil.contracts.default_server_url() { return .None }
-    let data = data_dir()
-    if data.is_empty() { return .None }
-    match anvil.release.lookup_installation(install_dir()) {
-        .Installed(package) => {
+/// An installed package owns its local server unless an explicit target (CLI, env, or saved) is configured.
+priv fn managed_config(mut app: App) -> Option<anvil.release.ServerConfig> needs { std.sys.Env, std.sys.Fs } {
+    let explicit: Option<str> = match app.preferences.server_source {
+        .Default => .None
+        .Cli | .Environment | .SavedPreference => .Some(app.server.clone())
+    }
+    match anvil.release.plan_managed_startup(explicit, false, install_dir()) {
+        .Managed { package, origin } => {
+            let data = data_dir()
+            if data.is_empty() { return .None }
+            app.managed_origin = .Some(origin.clone())
             try {
-                .Some(anvil.release.ServerConfig.for_app_data(package, anvil.release.MANAGED_ORIGIN, data)?)
+                .Some(anvil.release.ServerConfig.for_app_data(package, origin, data)?)
             } catch {
-                anvil.release.ManagedError { .. } => .None
+                anvil.release.ManagedError { message, .. } => {
+                    app.managed_discovery_failed = true
+                    app.notice = .Some("Local server discovery failed: $message")
+                    .None
+                }
             }
         }
-        _ => .None
+        .DiscoveryFailed { error } => {
+            app.managed_discovery_failed = true
+            app.notice = .Some("Local server discovery failed: ${error.message}")
+            .None
+        }
+        .External { .. } | .DeterministicScene | .Development => .None
     }
 }
 
 priv fn start_managed(mut app: App) -> Option<anvil.release.Supervisor> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock } {
-    let .Some(config) = managed_config(app) else { return .None }
+    let .Some(config) = managed_config(mut app) else { return .None }
     let supervisor = anvil.release.new_supervisor(config)
     anvil.release.start(mut supervisor)
     let status = anvil.release.status(supervisor)
     if status.kind == .Ready {
         app.server = status.origin.clone()
+        app.managed_crashed = false
     } else {
+        app.managed_crashed = status.kind == .Crashed || status.kind == .Failed
         app.notice = .Some(status.message.clone())
     }
     .Some(move supervisor)
 }
 
-pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, WindowWake } {
-    let app = start_app()
+pub fn run_window(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Fs, std.sys.Process, std.tasks.Tasks, ui.WindowHost, WindowWake } {
+    let app = start_app(args)
     let owned = start_managed(mut app)
     let environment = dialog_environment()
     let fonts_dir = std.path.join(install_dir(), "fonts")
@@ -129,13 +184,18 @@ pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.s
     let replies = std.sync.Channel.new<anvil.contracts.BackendMsg>(anvil.runtime.MAX_MESSAGES_PER_POLL)
     let jobs = std.sync.Channel.new<HostJob>(0u64)
     let results = std.sync.Channel.new<HostResult>(0u64)
+    let cancelled = std.sync.Shared.new_mutex<Vec<u64>>([])
+    let c1 = std.sync.Shared.share(cancelled)
+    let c2 = std.sync.Shared.share(cancelled)
+    let c3 = std.sync.Shared.share(cancelled)
+    let c4 = std.sync.Shared.share(cancelled)
     let code = scope {
-        let first = fork { serve(commands, replies, server.clone(), wake_host) }
-        let second = fork { serve(commands, replies, server.clone(), wake_host) }
-        let third = fork { serve(commands, replies, server.clone(), wake_host) }
-        let fourth = fork { serve(commands, replies, server.clone(), wake_host) }
+        let first = fork { serve(commands, replies, server.clone(), wake_host, c1) }
+        let second = fork { serve(commands, replies, server.clone(), wake_host, c2) }
+        let third = fork { serve(commands, replies, server.clone(), wake_host, c3) }
+        let fourth = fork { serve(commands, replies, server.clone(), wake_host, c4) }
         let host = fork { serve_host(jobs, results, environment.clone(), wake_host) }
-        let result = window_loop(move app, mut sh, dark, fonts_dir, commands, replies, jobs, results)
+        owned = window_loop(move app, mut sh, dark, fonts_dir, commands, replies, jobs, results, cancelled, move owned)
         commands.close()
         jobs.close()
         replies.close()
@@ -146,9 +206,14 @@ pub fn run_window() -> u8 needs { std.sys.Env, std.sys.Clock, std.sys.Net, std.s
         third.join_ok()
         fourth.join_ok()
         host.join_ok()
-        result
+        0u8
     }
     sh.close()
+    std.sync.Shared.release_mutex(move c1)
+    std.sync.Shared.release_mutex(move c2)
+    std.sync.Shared.release_mutex(move c3)
+    std.sync.Shared.release_mutex(move c4)
+    std.sync.Shared.release_mutex(move cancelled)
     std.sync.Channel.release(move commands)
     std.sync.Channel.release(move replies)
     std.sync.Channel.release(move jobs)
@@ -171,6 +236,39 @@ priv fn load_fonts(mut sh: ui.Window, fonts_dir: str) needs { ui.WindowHost, std
     }
 }
 
+priv fn poll_managed(
+    move owned: Option<anvil.release.Supervisor>,
+    mut app: App,
+) -> Option<anvil.release.Supervisor> needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env } {
+    match move owned {
+        .None => .None
+        .Some(sup) => {
+            anvil.release.poll(mut sup)
+            let sup_status = anvil.release.status(sup)
+            if sup_status.kind == .Crashed || sup_status.kind == .Failed {
+                if !app.managed_crashed {
+                    app.managed_crashed = true
+                    app.notice = .Some(sup_status.message.clone())
+                }
+            }
+            if app.managed_restart_requested {
+                app.managed_restart_requested = false
+                anvil.release.start(mut sup)
+                let after = anvil.release.status(sup)
+                if after.kind == .Ready {
+                    app.managed_crashed = false
+                    app.notice = .None
+                    app.server = after.origin.clone()
+                } else {
+                    app.managed_crashed = true
+                    app.notice = .Some(after.message.clone())
+                }
+            }
+            .Some(move sup)
+        }
+    }
+}
+
 priv fn window_loop(
     move start: App,
     mut sh: ui.Window,
@@ -180,7 +278,10 @@ priv fn window_loop(
     replies: std.sync.Channel<anvil.contracts.BackendMsg>,
     jobs: std.sync.Channel<HostJob>,
     results: std.sync.Channel<HostResult>,
-) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    cancelled: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    move owned_start: Option<anvil.release.Supervisor>,
+) -> Option<anvil.release.Supervisor> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, ui.WindowHost } {
+    let owned = move owned_start
     let app = move start
     let dark = initial_dark
     load_fonts(mut sh, fonts_dir)
@@ -196,7 +297,8 @@ priv fn window_loop(
     let bottom: f32 = 0.0
     let settle = false
     loop {
-        flush(mut app, commands, jobs, sh.host_handle())
+        owned = poll_managed(move owned, mut app)
+        flush(mut app, commands, jobs, cancelled, sh.host_handle())
         if anvil.composer.take_paste_request(mut app.composer) {
             if sh.clipboard_read() is .Some(text) {
                 App.paste(mut app, text)
@@ -281,10 +383,30 @@ priv fn window_loop(
         if !app.drafts_file.is_empty() { let _ = write_drafts(app.drafts_file.clone(), write.content.clone()) }
     }
     w.close()
-    0u8
+    move owned
 }
 
-priv fn flush(mut app: App, commands: std.sync.Channel<anvil.contracts.Command>, jobs: std.sync.Channel<HostJob>, host: u64) needs { ui.WindowHost } {
+priv fn flush(
+    mut app: App,
+    commands: std.sync.Channel<anvil.contracts.Command>,
+    jobs: std.sync.Channel<HostJob>,
+    cancelled: view std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    host: u64,
+) needs { ui.WindowHost } {
+    let cancels = std.mem.take(mut app.cancelled_requests)
+    if !cancels.is_empty() {
+        std.sync.Shared.with_mutex(cancelled, |mut ids| {
+            for rid in cancels {
+                if !ids.contains(rid) { ids.push(rid) }
+            }
+            if ids.len() > 256u64 {
+                let keep = ids.len() - 256u64
+                let trimmed: Vec<u64> = []
+                for idx in keep..ids.len() { trimmed.push(ids[idx]) }
+                ids = move trimmed
+            }
+        })
+    }
     for command in std.mem.take(mut app.outbox) {
         let _ = commands.send(command.clone())
     }
@@ -302,6 +424,6 @@ pub const SCENE_CAPACITY: u64 = 4096u64
 pub fn main() -> u8 {
     provide { ui.WindowHost, WindowWake, std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
-        if args.contains("--scene") { run_scene(args) } else { run_window() }
+        if args.contains("--scene") { run_scene(args) } else { run_window(args) }
     }
 }

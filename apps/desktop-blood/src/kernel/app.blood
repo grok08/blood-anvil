@@ -31,6 +31,12 @@ pub struct App {
     pub native_focus: Option<ui.Id> = .None
     pub citation_origin: Option<(anvil.contracts.Feature, ui.Id)> = .None
     pub notice: Option<str> = .None
+    pub managed_discovery_failed: bool = false
+    pub managed_crashed: bool = false
+    pub managed_restart_requested: bool = false
+    pub managed_origin: Option<str> = .None
+    pub cancelled_requests: Vec<u64> = []
+    pub composing_active: bool = false
     pub now_seconds: f64 = 0.0
     pub width: f32 = 1024.0
     pub height: f32 = 720.0
@@ -220,10 +226,11 @@ priv fn App.open_citation(mut a: App, destination: str) {
             }
             let button = origin.child("rich-item-${key}").child("doc").child("citation-${link.target}").child("activate")
             a.citation_origin = .Some((a.panel, button))
-            a.native_focus = .Some(section.child("sources-${thread_id}-${turn.turn_id}")
+            let drawer_parent = if a.panel == .Answers { section } else { conversation_id() }
+            a.native_focus = .Some(drawer_parent.child("sources-${thread_id}-${turn.turn_id}")
                 .child(anvil.answers.sources_panel_key(thread_id.clone(), turn.turn_id.clone()))
                 .child("header").child(anvil.answers.sources_close_key(thread_id.clone(), turn.turn_id.clone())))
-            a.panel = .Answers
+            if a.panel != .Answers { a.panel = .Chat }
             a.revision += 1u64
             return
         }
@@ -232,13 +239,18 @@ priv fn App.open_citation(mut a: App, destination: str) {
 
 priv fn App.navigate(mut a: App, feature: anvil.contracts.Feature) {
     if feature != a.panel { a.citation_origin = .None }
+    let leaving_prefs = a.panel == .Preferences && feature != .Preferences
     a.panel = feature
     let frame = a.frame()
+    if leaving_prefs {
+        a.apply(anvil.services.close_quota_for_settings(mut a.services))
+    }
     let intent: anvil.contracts.Intent = .Navigate(feature)
     if feature == .Memory {
         a.apply(anvil.memory.update(mut a.memory, intent, frame))
     } else if feature == .Preferences {
-        a.apply(anvil.preferences.update(mut a.preferences, intent, frame))
+        a.apply(anvil.preferences.update(mut a.preferences, intent, frame.clone()))
+        a.apply(anvil.services.open_quota_for_settings(mut a.services, frame))
     } else if feature == .History {
         a.apply(anvil.history.update(mut a.history, .Activate { owner: .History, control: anvil.history.CONTROL_REFRESH_THREADS.clone(), value: "" }, frame))
     }
@@ -274,6 +286,18 @@ priv fn App.new_chat(mut a: App) {
 priv fn App.submit(mut a: App, request: anvil.contracts.StartTurnRequest) {
     let frame = a.frame()
     let next = request.clone()
+    if next.model_id is .None { next.model_id = a.shell.selected_model.clone() }
+    if a.chat.verify && next.flags is .None {
+        next.flags = .Some(anvil.contracts.PartialExperimentFlags { selective_verify: .Some(true) })
+    }
+    if next.parent_turn_id is .Omitted {
+        if a.chat.selected_thread is .Some(tid) {
+            let parent = anvil.history.parent_for_next_send(a.history, tid)
+            if !(parent is .Omitted) {
+                next.parent_turn_id = parent
+            }
+        }
+    }
     let key = anvil.files.frame_key(frame.clone())
     if !anvil.files.entries_for_key(a.files, key).is_empty() {
         match anvil.files.prepare_submission(mut a.files, frame.clone(), request) {
@@ -308,6 +332,42 @@ priv fn App.steer(mut a: App, request: anvil.contracts.SteerTurnRequest) {
     a.apply(anvil.chat.update(mut a.chat, .Steer(next), frame))
 }
 
+priv fn App.handle_escape(mut a: App) {
+    let frame = a.frame()
+    if a.shell.model_picker_open {
+        a.apply(anvil.shell.update(mut a.shell, .Activate { owner: .Shell, control: "model-picker-toggle", value: "" }, frame))
+        a.focus.push(anvil.shell.MODEL_PICKER_TRIGGER_KEY.clone())
+        return
+    }
+    if a.answers.sources.open {
+        a.activate(.Answers, anvil.answers.CTRL_SOURCES_CLOSE.clone(), "")
+        return
+    }
+    if a.services.mcp_open {
+        a.apply(anvil.services.update(mut a.services, .Activate { owner: .Services, control: anvil.services.MCP_CLOSE_CONTROL.clone(), value: "" }, frame))
+        return
+    }
+    if a.services.copilot_open {
+        a.apply(anvil.services.update(mut a.services, .Activate { owner: .Services, control: anvil.services.COPILOT_CLOSE_CONTROL.clone(), value: "" }, frame))
+        return
+    }
+    if a.services.quota_open {
+        a.apply(anvil.services.update(mut a.services, .Activate { owner: .Services, control: anvil.services.QUOTA_CLOSE_CONTROL.clone(), value: "" }, frame))
+        return
+    }
+    if a.preferences.switcher.open || a.preferences.settings_open {
+        a.apply(anvil.preferences.update(mut a.preferences, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_KEY_ESCAPE.clone(), value: "" }, frame))
+        if a.panel == .Preferences && !a.preferences.settings_open { a.panel = .Chat }
+        return
+    }
+    if a.panel == .Memory || a.panel == .Compare {
+        a.panel = .Chat
+        a.revision += 1u64
+        return
+    }
+    a.apply(anvil.preferences.update(mut a.preferences, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_KEY_ESCAPE.clone(), value: "" }, frame))
+}
+
 priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, value: str) {
     let frame = a.frame()
     let intent: anvil.contracts.Intent = .Activate { owner: owner, control: control.clone(), value: value.clone() }
@@ -318,7 +378,11 @@ priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, v
                 return
             }
             // The composer and memory lanes name these two actions differently.
-            if control == "open-model-picker" {
+            if control == "starter-prompt" {
+                anvil.composer.set_draft_text(mut a.composer, value.clone())
+                a.panel = .Chat
+                a.focus.push(anvil.composer.COMPOSER_INPUT_KEY.clone())
+            } else if control == "open-model-picker" {
                 a.apply(anvil.shell.update(mut a.shell, .Activate { owner: .Shell, control: "model-picker-toggle", value: "" }, frame))
             } else if control == "start-new-chat" {
                 a.new_chat()
@@ -334,6 +398,8 @@ priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, v
                 let _ = anvil.composer.set_draft_incognito(mut a.composer, true)
             } else if control == anvil.memory.ROUTE_COMPOSER_DRAFT_INCOGNITO_OFF {
                 let _ = anvil.composer.set_draft_incognito(mut a.composer, false)
+            } else if control == anvil.memory.ROUTE_COMPOSER_DRAFT_RETIRE_PROJECT {
+                let _ = anvil.composer.retire_project_drafts(mut a.composer, value.clone())
             } else {
                 if control == anvil.composer.COMPOSER_CONTROL_BRANCH_CANCEL {
                     let _ = anvil.history.cancel_branch_parent(mut a.history)
@@ -341,7 +407,13 @@ priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, v
                 a.apply(anvil.composer.update(mut a.composer, intent, frame))
             }
         }
-        .Chat => a.apply(anvil.chat.update(mut a.chat, intent, frame))
+        .Chat => {
+            if control == anvil.chat.LOAD_EARLIER_KEY {
+                a.follow = false
+                a.revision += 1u64
+            }
+            a.apply(anvil.chat.update(mut a.chat, intent, frame))
+        }
         .Rich => a.apply(anvil.rich.update(mut a.rich, intent, frame))
         .Answers => {
             // The rich renderer reports link presses here.
@@ -360,8 +432,21 @@ priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, v
                 }
             }
         }
-        .History => a.apply(anvil.history.update(mut a.history, intent, frame))
-        .Memory => a.apply(anvil.memory.update(mut a.memory, intent, frame))
+        .History => {
+            if control == "history-thread-actions" {
+                a.select_thread(value.clone())
+                a.panel = .History
+                a.revision += 1u64
+                return
+            }
+            a.apply(anvil.history.update(mut a.history, intent, frame))
+        }
+        .Memory => {
+            if control == anvil.memory.PROJECT_NEW_OPEN_KEY || control == "project-edit-open" {
+                a.panel = .Memory
+            }
+            a.apply(anvil.memory.update(mut a.memory, intent, frame))
+        }
         .Files => {
             if control == anvil.files.CONTROL_ATTACH || control == "composer-attach" {
                 a.jobs.push(.PickFiles)
@@ -372,20 +457,98 @@ priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, v
         .Artifacts => a.apply(anvil.artifacts.update(mut a.artifacts, intent, frame))
         .Services => a.apply(anvil.services.update(mut a.services, intent, frame))
         .Preferences => {
+            if control == anvil.preferences.CONTROL_KEY_ESCAPE {
+                a.handle_escape()
+                return
+            }
             let selected = a.preferences.selected_thread_id.clone()
             let new_chats = a.preferences.new_chat_seq
+            let was_sidebar = a.preferences.sidebar_open
             a.apply(anvil.preferences.update(mut a.preferences, intent, frame))
+            if a.preferences.sidebar_open != was_sidebar {
+                a.shell.sidebar_open = a.preferences.sidebar_open
+            }
             if a.preferences.new_chat_seq != new_chats {
                 a.new_chat()
             } else if a.preferences.selected_thread_id is .Some(id) && !(selected is .Some(old) && old == id) {
                 a.select_thread(id.clone())
                 a.panel = .Chat
             }
-            if a.panel == .Preferences && !a.preferences.settings_open { a.panel = .Chat }
+            if a.panel == .Preferences && !a.preferences.settings_open {
+                a.apply(anvil.services.close_quota_for_settings(mut a.services))
+                a.panel = .Chat
+            }
         }
-        .Compare => a.apply(anvil.compare.update(mut a.compare, intent, frame))
+        .Compare => {
+            if control == anvil.compare.CONTROL_OPEN {
+                a.answers.sources.open = false
+                if a.services.mcp_open { a.apply(anvil.services.update(mut a.services, .Activate { owner: .Services, control: anvil.services.MCP_CLOSE_CONTROL.clone(), value: "" }, frame.clone())) }
+                if a.services.copilot_open { a.apply(anvil.services.update(mut a.services, .Activate { owner: .Services, control: anvil.services.COPILOT_CLOSE_CONTROL.clone(), value: "" }, frame.clone())) }
+                if a.services.quota_open { a.apply(anvil.services.update(mut a.services, .Activate { owner: .Services, control: anvil.services.QUOTA_CLOSE_CONTROL.clone(), value: "" }, frame.clone())) }
+                if a.preferences.settings_open { a.apply(anvil.preferences.update(mut a.preferences, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_CLOSE_SETTINGS.clone(), value: "" }, frame.clone())) }
+                a.panel = .Compare
+            }
+            a.apply(anvil.compare.update(mut a.compare, intent, frame))
+        }
         .Host => {
-            if control == "open-artifacts" {
+            if control == "restart-managed-server" {
+                a.managed_restart_requested = true
+            } else if control == "open-turn-sources" {
+                if a.chat.selected_thread is .Some(tid) {
+                    if a.chat.snapshots.lookup(tid.clone()) is .Some(snapshot) {
+                        for turn in snapshot.turns {
+                            if turn.id == value && !turn.sources.is_empty() {
+                                let encoded = anvil.answers.encode_value([tid.clone(), turn.id.clone(), "", "1"])
+                                a.apply(anvil.answers.update(mut a.answers, .Activate { owner: .Answers, control: anvil.answers.CTRL_CITE.clone(), value: encoded }, frame))
+                                a.revision += 1u64
+                                break
+                            }
+                        }
+                    }
+                }
+            } else if control == "toggle-dock" {
+                let target: anvil.contracts.Feature = match value {
+                    "memory" => .Memory
+                    "mcp" => .Services
+                    "copilot" => .Services
+                    "settings" => .Preferences
+                    "compare" => .Compare
+                    _ => .Chat
+                }
+                if a.panel == target && target != .Services {
+                    if a.panel == .Preferences {
+                        a.apply(anvil.services.close_quota_for_settings(mut a.services))
+                    }
+                    a.panel = .Chat
+                } else {
+                    a.answers.sources.open = false
+                    if a.panel == .Preferences && target != .Preferences {
+                        a.apply(anvil.services.close_quota_for_settings(mut a.services))
+                    }
+                    if target == .Services && value == "mcp" {
+                        if a.panel == .Services && a.services.mcp_open {
+                            a.panel = .Chat
+                        } else {
+                            a.panel = .Services
+                            a.apply(anvil.services.update(mut a.services, .Activate { owner: .Services, control: anvil.services.OPEN_MCP_CONTROL.clone(), value: "" }, frame))
+                        }
+                    } else if target == .Services && value == "copilot" {
+                        if a.panel == .Services && a.services.copilot_open {
+                            a.panel = .Chat
+                        } else {
+                            a.panel = .Services
+                            a.apply(anvil.services.update(mut a.services, .Activate { owner: .Services, control: anvil.services.OPEN_COPILOT_CONTROL.clone(), value: "" }, frame))
+                        }
+                    } else if target == .Preferences {
+                        a.panel = .Preferences
+                        a.apply(anvil.preferences.update(mut a.preferences, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_OPEN_SETTINGS.clone(), value: "" }, frame.clone()))
+                        a.apply(anvil.services.open_quota_for_settings(mut a.services, frame))
+                    } else {
+                        a.navigate(target)
+                    }
+                }
+                a.revision += 1u64
+            } else if control == "open-artifacts" {
                 a.panel = .Artifacts
                 a.revision += 1u64
             } else if control == "copy-answer" {
@@ -393,6 +556,8 @@ priv fn App.activate(mut a: App, owner: anvil.contracts.Feature, control: str, v
             } else if control == JUMP_CONTROL {
                 a.follow = true
                 a.revision += 1u64
+            } else if control == "export-html" {
+                a.jobs.push(.SaveFile { suggested: "artifact.html", bytes: std.bytes.of_str(value) })
             } else if control == anvil.answers.EXPORT_CONTROL {
                 a.jobs.push(.SaveFile { suggested: "answer.md", bytes: std.bytes.of_str(value) })
             } else if control == anvil.services.OPEN_URL_CONTROL || control == "open-external-url" {
@@ -411,8 +576,11 @@ priv fn App.apply(mut a: App, effects: Vec<anvil.contracts.Effect>) {
             .Copy(text) => a.clipboard = .Some(text)
             .Focus(key) => a.focus.push(key)
             .Report(fault) => a.notice = .Some(fault.message.clone())
-            // Workers finish superseded requests; lanes drop their replies.
-            .Cancel(_) => {}
+            .Cancel(key) => {
+                if key.request_id != 0u64 {
+                    a.cancelled_requests.push(key.request_id)
+                }
+            }
             .WakeAt(_) => {}
         }
     }
@@ -449,7 +617,10 @@ priv fn App.deliver(mut a: App, message: anvil.contracts.BackendMsg) {
         .Services => a.apply(anvil.services.receive(mut a.services, message, frame))
         .Preferences => a.apply(anvil.preferences.receive(mut a.preferences, message, frame))
         .Compare => {
-            if message.reply is .Snapshot(snapshot) { a.install_snapshot(snapshot.clone()) }
+            if message.reply is .Snapshot(snapshot) {
+                a.install_snapshot(snapshot.clone())
+                a.reload_shell()
+            }
             a.apply(anvil.compare.receive(mut a.compare, message, frame))
         }
         _ => {}
@@ -530,9 +701,10 @@ priv fn App.seed_snapshot(mut a: App, snapshot: anvil.contracts.ThreadSnapshot) 
     anvil.answers.load_snapshot(mut a.answers, snapshot.clone())
     anvil.history.attach_snapshot(mut a.history, snapshot.clone())
     anvil.memory.sync_thread_snapshot(mut a.memory, snapshot.clone())
-    for turn in snapshot.turns {
-        anvil.artifacts.load_saved_turn(mut a.artifacts, snapshot.thread.id.clone(), turn.clone())
+    if a.shell.catalog is .Some(catalog) {
+        anvil.compare.seed(mut a.compare, snapshot.clone(), catalog.clone())
     }
+    anvil.artifacts.load_saved_snapshot(mut a.artifacts, snapshot.clone())
     let frame = a.frame()
     a.apply(anvil.files.observe_snapshot(mut a.files, frame, snapshot))
 }
@@ -632,6 +804,17 @@ pub fn App.sync(mut a: App) {
     a.apply(anvil.composer.sync_frame(mut a.composer, frame.clone()))
     a.sync_answers()
     anvil.files.sync_context(mut a.files, frame.clone())
+    if a.shell.projects is .Some(projects) {
+        a.memory.projects = projects.clone()
+    }
+    if a.shell.threads is .Some(threads) {
+        a.memory.threads = threads.clone()
+    }
+    let _ = anvil.compare.update(mut a.compare, .Activate {
+        owner: .Compare
+        control: anvil.compare.CONTROL_SET_BUSY.clone()
+        value: if streaming { "1" } else { "0" }
+    }, frame.clone())
 
     let thread = a.chat.selected_thread.clone()
     let finished = a.was_streaming && !streaming
@@ -667,14 +850,41 @@ pub fn App.sync(mut a: App) {
 
 priv fn App.sync_preferences(mut a: App, streaming: bool) {
     if a.shell.threads is .Some(threads) {
+        let live_ids: Vec<str> = []
+        for t in threads { live_ids.push(t.id.clone()) }
+        let removed_ids: Vec<str> = []
+        for existing in a.preferences.threads {
+            if !live_ids.contains(existing.id.clone()) {
+                removed_ids.push(existing.id.clone())
+            }
+        }
+        for rid in removed_ids {
+            anvil.preferences.remove_thread(mut a.preferences, rid)
+        }
         anvil.preferences.set_threads_from_summaries(mut a.preferences, threads.clone())
     }
     let frame = a.frame()
+    let has_pending_write = anvil.history.has_pending_work(a.history)
     anvil.preferences.set_live_work(mut a.preferences, anvil.preferences.LiveWork {
-        running_live_turn: streaming
         pending_live_turn: a.pending_send is .Some(_)
+        running_live_turn: streaming
+        active_stream: a.chat.streams.len() > 0u64
+        pending_request: anvil.chat.has_pending_work(a.chat)
+        running_comparison: anvil.compare.run_active(a.compare)
+        pending_write: has_pending_write
+        pending_interrupt: a.chat.pending_stops.len() > 0u64 || a.chat.stopping_threads.len() > 0u64
         uploading_attachment: anvil.files.has_uploading(a.files, frame.clone())
     })
+    let composing = anvil.composer.is_composing(a.composer)
+    if composing != a.composing_active {
+        a.composing_active = composing
+        let _ = anvil.preferences.update(mut a.preferences, .Activate {
+            owner: .Preferences
+            control: anvil.preferences.CONTROL_COMPOSING.clone()
+            value: if composing { "1" } else { "0" }
+        }, frame.clone())
+    }
+    a.preferences.sidebar_open = a.shell.sidebar_open
     // Escape stops the selected turn only if the shortcuts know it is running.
     let running: Vec<anvil.preferences.LiveTurn> = []
     if a.chat.selected_thread is .Some(thread_id) {
@@ -733,9 +943,10 @@ priv fn App.sync_answers(mut a: App) {
     let live_turn = ""
     let live_opt = a.chat.live.lookup(thread_id.clone())
     if live_opt is .Some(live) { live_turn = live.turn_id.clone() }
+    let limit = anvil.chat.mounted_turn_limit(a.chat, thread_id.clone())
     if a.chat.snapshots.lookup(thread_id.clone()) is .Some(snapshot) {
         let total = snapshot.turns.len()
-        let start = if total > anvil.chat.MAX_MOUNTED_TURNS { total - anvil.chat.MAX_MOUNTED_TURNS } else { 0u64 }
+        let start = if total > limit { total - limit } else { 0u64 }
         for idx in start..total {
             let turn = snapshot.turns[idx]
             if turn.id == live_turn { continue }
@@ -785,17 +996,84 @@ priv fn view_frame(a: App, mut v: ui.View<anvil.contracts.Intent>) -> anvil.cont
 
 pub fn app_draw(a: App, mut v: ui.View<anvil.contracts.Intent>) {
     let frame = view_frame(a, mut v)
-    // The switcher is a full-window overlay, so its focus ids stay top level.
+    anvil.shell.view_with_topbar(
+        a.shell,
+        frame.clone(),
+        mut v,
+        |mut v| { topbar_quick_actions(a, mut v) },
+        |mut v| { conversation(a, mut v) },
+    )
+    // Keep the workspace mounted beneath Quick Switcher so global shortcuts stay live.
     if a.preferences.switcher.open {
         anvil.preferences.view(a.preferences, frame, mut v)
-        return
     }
-    anvil.shell.view_with(a.shell, frame, mut v, |mut v| { conversation(a, mut v) })
-    // Declared last so an open menu or drawer gets Escape first.
-    v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods { cmd: true }, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_SHORTCUT_NEW_CHAT.clone(), value: "" })
-    v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { cmd: true }, .Activate { owner: .Shell, control: "sidebar-toggle", value: "" })
-    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_SHORTCUT_QUICK_SWITCHER.clone(), value: "" })
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_KEY_ESCAPE.clone(), value: "" })
+    // Declared last so an open menu or drawer gets Escape first; suppressed during IME preedit.
+    if !a.composing_active {
+        v.key(ui.KeyIn.Char { ch: 110u32 }, ui.Mods { cmd: true }, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_SHORTCUT_NEW_CHAT.clone(), value: "" })
+        v.key(ui.KeyIn.Char { ch: 98u32 }, ui.Mods { cmd: true }, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_SHORTCUT_TOGGLE_SIDEBAR.clone(), value: "" })
+        v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_SHORTCUT_QUICK_SWITCHER.clone(), value: "" })
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Activate { owner: .Preferences, control: anvil.preferences.CONTROL_KEY_ESCAPE.clone(), value: "" })
+    }
+}
+
+priv fn topbar_quick_actions(a: App, mut v: ui.View<anvil.contracts.Intent>) {
+    let frame_dark = a.frame().dark
+    let s_conn = a.shell.connection_status
+    let t = anvil.shell.tokens(frame_dark)
+    let conn_label = match a.shell.connection_status {
+        .Connected => "Connected"
+        .Offline => "Offline"
+        .Error => "Error"
+        .Connecting => "Connecting…"
+        .Disconnected => "Disconnected"
+    }
+    let conn_color = match a.shell.connection_status {
+        .Connected => t.emerald
+        .Offline => t.warning
+        .Error => t.destructive
+        .Connecting => t.brand
+        .Disconnected => t.secondary_fg
+    }
+    let conn_bg = if s_conn == .Connected {
+        if frame_dark { ui.Color.from_rgb(0x0c2418u32, 1.0) } else { ui.Color.from_rgb(0xecfdf3u32, 1.0) }
+    } else if s_conn == .Error {
+        if frame_dark { ui.Color.from_rgb(0x2a1215u32, 1.0) } else { ui.Color.from_rgb(0xfef2f2u32, 1.0) }
+    } else {
+        t.card
+    }
+    let conn_border = if s_conn == .Connected { t.emerald } else if s_conn == .Error { t.destructive } else { t.border }
+    let conn_pill = v.style(ui.Style {
+        bg: .Some(conn_bg)
+        color: .Some(conn_color)
+        border: .Some(conn_border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(9.0, 4.0)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    })
+    let idle_btn = v.style(ui.Style {
+        bg: .Some(t.secondary)
+        color: .Some(t.fg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(9.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let active_btn = v.style(ui.Style {
+        bg: .Some(t.accent_surface)
+        color: .Some(t.fg)
+        border: .Some(t.brand)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(9.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    v.button_box("topbar-memory", "Memory", .Hug, .Hug, if a.panel == .Memory { active_btn } else { idle_btn }, .Activate { owner: .Host, control: "toggle-dock", value: "memory" })
+    v.button_box("topbar-mcp", "MCP", .Hug, .Hug, if a.panel == .Services && a.services.mcp_open { active_btn } else { idle_btn }, .Activate { owner: .Host, control: "toggle-dock", value: "mcp" })
+    v.button_box("topbar-copilot", "Copilot", .Hug, .Hug, if a.panel == .Services && a.services.copilot_open { active_btn } else { idle_btn }, .Activate { owner: .Host, control: "toggle-dock", value: "copilot" })
+    v.button_box("topbar-settings", "Settings", .Hug, .Hug, if a.panel == .Preferences { active_btn } else { idle_btn }, .Activate { owner: .Host, control: "toggle-dock", value: "settings" })
+    v.text_box("topbar-connection-pill", conn_label, .Hug, .Hug, conn_pill)
 }
 
 priv fn conversation(a: App, mut v: ui.View<anvil.contracts.Intent>) {
@@ -806,19 +1084,29 @@ priv fn conversation(a: App, mut v: ui.View<anvil.contracts.Intent>) {
     let answer_width = if column - 48.0 < ANSWER_WIDTH { column - 48.0 } else { ANSWER_WIDTH }
     let tokens = anvil.shell.tokens(frame.dark)
     let style = v.style(ui.Style { color: .Some(tokens.fg), bg: .Some(tokens.bg), pad: ui.Insets.xy(16.0, 8.0) })
-    v.col("conversation", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: style }) { mut v =>
-        // Narrow windows wrap the panel buttons so no label is cut off.
-        if column >= 640.0 {
-            v.row("panel-bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                chat_panels(a, mut v)
-                tool_panels(a, mut v)
+    let pill_btn = v.style(ui.Style {
+        bg: .Some(tokens.secondary)
+        color: .Some(tokens.fg)
+        border: .Some(tokens.border)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    v.col("conversation", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: style }) { mut v =>
+        // Show a minimal Back to Chat pill only when viewing a full-pane secondary view.
+        if a.panel == .Answers || a.panel == .History || a.panel == .Files || a.panel == .Artifacts {
+            v.row("panel-bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.button_box("panel-chat", "← Back to Chat", .Hug, .Hug, pill_btn, .Navigate(.Chat))
             }
-        } else {
-            v.row("panel-bar", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v => chat_panels(a, mut v) }
-            v.row("panel-bar-tools", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v => tool_panels(a, mut v) }
         }
         if a.notice is .Some(notice) {
-            v.text("app-notice", notice.clone(), ui.StyleId.none())
+            v.row("app-notice-row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("app-notice", notice.clone(), ui.StyleId.none())
+                if a.managed_crashed {
+                    v.button_box("restart-managed-server", "Restart local server", .Hug, .Hug, pill_btn, .Activate { owner: .Host, control: "restart-managed-server", value: "" })
+                }
+            }
         }
         let thread_id = match a.chat.selected_thread.clone() {
             .Some(id) => id
@@ -830,29 +1118,37 @@ priv fn conversation(a: App, mut v: ui.View<anvil.contracts.Intent>) {
             }
             anvil.rich.external_banner(a.rich, frame.clone(), mut v)
         }
-        if a.panel == .Chat {
-            if thread_id.is_empty() {
-                v.text("conversation-empty", "Ask a question to start a new conversation.", ui.StyleId.none())
+        let is_docked = a.panel == .Memory || a.panel == .Services || a.panel == .Preferences || a.panel == .Compare
+        let split_dock = is_docked && column >= 640.0
+        let dock_w = if split_dock {
+            if column * 0.44 < 380.0 { column * 0.44 } else { 380.0 }
+        } else { 0.0 }
+        let chat_col_w = if split_dock { column - dock_w - 10.0 } else { column }
+        let chat_inner = inner.clone()
+        chat_inner.width = chat_col_w
+        let chat_answer_w = if chat_col_w - 48.0 < ANSWER_WIDTH { chat_col_w - 48.0 } else { ANSWER_WIDTH }
+        if a.panel == .Chat || split_dock {
+            let show_welcome = thread_id.is_empty()
+            if !show_welcome {
+                let has_turns = false
+                if a.chat.snapshots.lookup(thread_id.clone()) is .Some(snap) {
+                    if !snap.turns.is_empty() { has_turns = true }
+                }
+                if a.chat.live.lookup(thread_id.clone()) is .Some(_) { has_turns = true }
+                if !has_turns { show_welcome = true }
             }
-            v.col("conversation-transcript", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                anvil.chat.view_with(a.chat, frame.clone(), mut v, |turn_id, item_id, _text, mut v| {
-                    let key = anvil.rich.scoped_item_key(a.server.clone(), thread_id.clone(), turn_id, item_id)
-                    anvil.rich.view_item(a.rich, key, frame.clone(), answer_width, mut v)
-                })
+            if split_dock {
+                v.row("workspace-split", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                    v.col("workspace-chat-pane", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                        chat_pane(a, frame.clone(), thread_id.clone(), show_welcome, chat_inner.clone(), chat_answer_w, mut v)
+                    }
+                    v.scroll("panel-scroll", ui.Box { w: .Fixed(dock_w), h: .Fill, gap: 8.0 }) { mut v =>
+                        panel(a, frame.clone(), mut v)
+                    }
+                }
+            } else {
+                chat_pane(a, frame.clone(), thread_id.clone(), show_welcome, chat_inner.clone(), chat_answer_w, mut v)
             }
-            if !a.follow && !thread_id.is_empty() {
-                v.button("timeline-jump-latest", "Jump to latest", .Activate { owner: .Host, control: JUMP_CONTROL.clone(), value: "" })
-            }
-            if a.answers.sources.open {
-                anvil.answers.sources_drawer(a.answers, frame.clone(), mut v)
-            }
-            if !a.artifacts.cards.is_empty() {
-                anvil.artifacts.html_export_actions(a.artifacts, frame.clone(), mut v)
-            }
-            if !anvil.files.entries_for_key(a.files, anvil.files.frame_key(frame.clone())).is_empty() {
-                anvil.files.view(a.files, frame.clone(), mut v)
-            }
-            anvil.composer.view(a.composer, inner.clone(), mut v)
         } else {
             v.scroll("panel-scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
                 panel(a, frame.clone(), mut v)
@@ -861,24 +1157,67 @@ priv fn conversation(a: App, mut v: ui.View<anvil.contracts.Intent>) {
     }
 }
 
+priv fn chat_pane(
+    a: App,
+    frame: anvil.contracts.FrameContext,
+    thread_id: str,
+    show_welcome: bool,
+    chat_inner: anvil.contracts.FrameContext,
+    chat_answer_w: f32,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    if show_welcome {
+        let detail = if thread_id.is_empty() {
+            "Local new chat · no server thread is created until the first send."
+        } else {
+            "No turns in the active conversation yet."
+        }
+        anvil.shell.view_empty_state(a.shell, frame.dark, detail, mut v)
+    }
+    v.col("conversation-transcript", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        anvil.chat.view_with(a.chat, frame.clone(), mut v, |turn_id, item_id, _text, mut v| {
+            let key = anvil.rich.scoped_item_key(a.server.clone(), thread_id.clone(), turn_id, item_id)
+            anvil.rich.view_item(a.rich, key, frame.clone(), chat_answer_w, mut v)
+        })
+    }
+    if !a.follow && !thread_id.is_empty() {
+        let t = anvil.shell.tokens(frame.dark)
+        let jump_style = v.style(ui.Style {
+            bg: .Some(t.secondary), color: .Some(t.fg), border: .Some(t.input_border), border_w: 1.0,
+            radius: 6.0, pad: ui.Insets.xy(10.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        })
+        v.button_box("timeline-jump-latest", "Jump to latest", .Hug, .Hug, jump_style, .Activate { owner: .Host, control: JUMP_CONTROL.clone(), value: "" })
+    }
+    if a.answers.sources.open {
+        anvil.answers.sources_drawer(a.answers, frame.clone(), mut v)
+    }
+    if !anvil.files.entries_for_key(a.files, anvil.files.frame_key(frame.clone())).is_empty() {
+        anvil.files.view(a.files, frame.clone(), mut v)
+    }
+    anvil.composer.view(a.composer, chat_inner.clone(), mut v)
+}
+
 priv fn chat_panels(a: App, mut v: ui.View<anvil.contracts.Intent>) {
     panel_button(a, "panel-chat", "Chat", .Chat, mut v)
     panel_button(a, "panel-answers", "Answers", .Answers, mut v)
     panel_button(a, "panel-history", "History", .History, mut v)
-    panel_button(a, "panel-memory", "Memory", .Memory, mut v)
     panel_button(a, "panel-files", "Files", .Files, mut v)
-}
-
-priv fn tool_panels(a: App, mut v: ui.View<anvil.contracts.Intent>) {
     panel_button(a, "panel-artifacts", "Artifacts", .Artifacts, mut v)
-    panel_button(a, "panel-services", "Services", .Services, mut v)
-    panel_button(a, "panel-preferences", "Settings", .Preferences, mut v)
-    panel_button(a, "panel-compare", "Compare", .Compare, mut v)
 }
 
 priv fn panel_button(a: App, key: str, label: str, feature: anvil.contracts.Feature, mut v: ui.View<anvil.contracts.Intent>) {
-    let shown = if a.panel == feature { "• ${label}" } else { label.clone() }
-    v.button(key, shown, .Navigate(feature))
+    let t = anvil.shell.tokens(a.frame().dark)
+    let active = a.panel == feature
+    let st = v.style(ui.Style {
+        bg: .Some(if active { t.accent_surface } else { t.bg })
+        color: .Some(if active { t.fg } else { t.secondary_fg })
+        border: .Some(if active { t.brand } else { t.border })
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+    })
+    v.button_box(key, label, .Hug, .Hug, st, .Navigate(feature))
 }
 
 priv fn panel(a: App, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
@@ -895,20 +1234,34 @@ priv fn panel(a: App, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
             }
         }
         .Services => {
-            v.row("services-open", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
-                v.button("services-mcp", "MCP servers", .Activate { owner: .Services, control: anvil.services.OPEN_MCP_CONTROL.clone(), value: "" })
-                v.button("services-copilot", "GitHub Copilot", .Activate { owner: .Services, control: anvil.services.OPEN_COPILOT_CONTROL.clone(), value: "" })
-                v.button("services-quota", "Usage and quota", .Activate { owner: .Services, control: anvil.services.OPEN_QUOTA_CONTROL.clone(), value: "" })
+            if !a.services.mcp_open && !a.services.copilot_open && !a.services.quota_open {
+                let t = anvil.shell.tokens(frame.dark)
+                let svc_btn = v.style(ui.Style {
+                    bg: .Some(t.secondary), color: .Some(t.fg), border: .Some(t.input_border), border_w: 1.0,
+                    radius: 6.0, pad: ui.Insets.xy(10.0, 4.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                })
+                v.row("services-open", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.button_box("services-mcp", "MCP servers", .Hug, .Hug, svc_btn, .Activate { owner: .Services, control: anvil.services.OPEN_MCP_CONTROL.clone(), value: "" })
+                    v.button_box("services-copilot", "GitHub Copilot", .Hug, .Hug, svc_btn, .Activate { owner: .Services, control: anvil.services.OPEN_COPILOT_CONTROL.clone(), value: "" })
+                    v.button_box("services-quota", "Usage and quota", .Hug, .Hug, svc_btn, .Activate { owner: .Services, control: anvil.services.OPEN_QUOTA_CONTROL.clone(), value: "" })
+                }
             }
             anvil.services.view(a.services, frame, mut v)
         }
-        .Preferences => anvil.preferences.view(a.preferences, frame, mut v)
+        .Preferences => {
+            anvil.preferences.view_embedded(a.preferences, frame.clone(), mut v)
+            anvil.services.view_quota_embedded(a.services, frame, mut v)
+        }
         .Compare => compare_panel(a, frame, mut v)
         _ => {}
     }
 }
 
 priv fn answers_panel(a: App, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    if a.answers.turns.is_empty() {
+        v.text("answers-empty", "No answers in this conversation yet.", ui.StyleId.none())
+        return
+    }
     let column = main_width(a, frame.clone()) - 80.0
     let width = if column < ANSWER_WIDTH { column } else { ANSWER_WIDTH }
     let thread_id = match a.chat.selected_thread.clone() {
@@ -935,16 +1288,40 @@ priv fn files_panel(a: App, frame: anvil.contracts.FrameContext, mut v: ui.View<
 }
 
 priv fn compare_panel(a: App, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let t = anvil.shell.tokens(frame.dark)
+    let cmp_btn = v.style(ui.Style {
+        bg: .Some(t.secondary), color: .Some(t.fg), border: .Some(t.input_border), border_w: 1.0,
+        radius: 6.0, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
     if a.chat.selected_thread is .Some(thread_id) {
         if a.chat.snapshots.lookup(thread_id.clone()) is .Some(snapshot) {
-            for turn in snapshot.turns {
-                if turn.status == .Running { continue }
-                let label = "Compare: ${turn.user_text}"
-                v.button("compare-open-${turn.id}", label, .Activate {
-                    owner: .Compare
-                    control: anvil.compare.CONTROL_OPEN.clone()
-                    value: anvil.compare.open_value(thread_id.clone(), turn.id.clone())
-                })
+            let active_turns: Vec<anvil.contracts.TurnRecord> = []
+            if snapshot.active_path_turn_ids.len() > 0u64 {
+                for id in snapshot.active_path_turn_ids {
+                    for turn in snapshot.turns {
+                        if turn.id == id { active_turns.push(turn.clone()); break }
+                    }
+                }
+            } else {
+                for turn in snapshot.turns { active_turns.push(turn.clone()) }
+            }
+            let shown: u64 = 0u64
+            for turn in active_turns {
+                if turn.status == .Completed {
+                    let label = "Compare: ${turn.user_text}"
+                    v.button_box("compare-open-${turn.id}", label, .Fill, .Hug, cmp_btn, .Activate {
+                        owner: .Compare
+                        control: anvil.compare.CONTROL_OPEN.clone()
+                        value: anvil.compare.open_value(thread_id.clone(), turn.id.clone())
+                    })
+                    shown += 1u64
+                } else if turn.status == .Failed || turn.status == .Interrupted {
+                    let reason = if turn.status == .Failed { "failed" } else { "interrupted" }
+                    v.text("compare-disabled-${turn.id}", "Compare unavailable (${reason}): ${turn.user_text}", ui.StyleId.none())
+                }
+            }
+            if shown == 0u64 {
+                v.text("compare-none", "No completed answers on the active branch yet.", ui.StyleId.none())
             }
         }
     } else {
