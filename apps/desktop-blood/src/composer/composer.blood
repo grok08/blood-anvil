@@ -1105,6 +1105,37 @@ pub fn adopt_created_thread_draft(mut s: State, from_key: str, to_key: str) -> b
     true
 }
 
+/// Retires any unsent new-chat draft scoped to a deleted project.
+pub fn retire_project_drafts(mut s: State, project_id: str) -> bool {
+    let pid = project_id.trim()
+    if pid.is_empty() || pid == "all" { return false }
+    let suffix = "|new:${pid}"
+    let removed = false
+    let next: Vec<DraftEntry> = []
+    for entry in s.drafts {
+        if entry.key.ends_with(suffix) {
+            removed = true
+        } else {
+            next.push(entry.clone())
+        }
+    }
+    if removed {
+        s.drafts = move next
+    }
+    if s.has_scope && s.draft_key.ends_with(suffix) {
+        s.draft_text = ""
+        s.sel_anchor = 0u64
+        s.sel_caret = 0u64
+        clear_preedit_state(mut s)
+        s.preferred_col = .None
+        s.scope.project_id = .None
+        s.draft_key = draft_key_for(s.scope.clone())
+        removed = true
+    }
+    if removed { schedule_save(mut s) }
+    removed
+}
+
 pub fn set_draft_incognito(mut s: State, incognito: bool) -> bool {
     if !s.has_scope || s.draft_key.is_empty() { return false }
     let key = s.draft_key.clone()
@@ -2295,13 +2326,17 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
         // Composer card bound to the message column width.
         let card_style = v.style(ui.Style {
             pad: ui.Insets.all(10.0)
-            radius: 16.0
-            bg: .Some(t.surface)
+            radius: 10.0
+            bg: .Some(t.bg)
             border: .Some(t.border)
             border_w: 1.0
         })
-        v.col("composer-card", ui.Box { h: .Hug, gap: 6.0, style: card_style }) { mut v =>
-            let label_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_MEDIUM), color: .Some(t.muted) })
+        v.col("composer-card", ui.Box { h: .Hug, gap: 4.0, style: card_style }) { mut v =>
+            let label_style = v.style(ui.Style {
+                pad: ui.Insets.xy(0.0, 1.0)
+                font: ui.Font.sized(10.0, ui.FACE_MEDIUM)
+                color: .Some(t.muted)
+            })
             v.text("composer-label", "Compose message", label_style)
 
             let body_font = ui.Font { line_height: EDITOR_LINE_H, ..ui.Font.sized(15.0, ui.FACE_REGULAR) }
@@ -2313,14 +2348,11 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
             let editor_w = inner_w + EDITOR_PAD_X * 2.0
             let placeholder = if s.streaming { "Add a correction or steer the answer…" } else { "Ask a follow-up…" }
             let field_bg_style = v.style(ui.Style {
-                radius: 8.0
                 bg: .Some(t.bg)
-                border: .Some(if s.focused { brand_text(dark) } else { t.border })
-                border_w: 1.0
             })
             let field_style = v.style(ui.Style {
                 pad: ui.Insets { left: EDITOR_PAD_X, top: EDITOR_PAD_Y, right: EDITOR_PAD_X, bottom: EDITOR_PAD_Y }
-                radius: 8.0
+                bg: .Some(t.bg)
                 font: body_font
                 color: .Some(if display.is_empty() { t.muted } else { t.text })
             })
@@ -2349,10 +2381,10 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
                 v.on_input(|move ev| composer_event_reply(move ev, layout, composing_active, composing_start, pointer_down))
             }
 
-            let slot_style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0), radius: 8.0, bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0 })
-            let slot_text = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
-            v.row("composer-model-row", ui.Box { h: .Hug, gap: 6.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
-                v.col(COMPOSER_MODEL_SLOT_KEY, ui.Box { h: .Hug, gap: 2.0, style: slot_style }) { mut v =>
+            let slot_text = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+            let caption_row_style = v.style(ui.Style { pad: ui.Insets.xy(0.0, 1.0) })
+            v.row("composer-model-row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center, style: caption_row_style }) { mut v =>
+                v.row(COMPOSER_MODEL_SLOT_KEY, ui.Box { h: .Hug, gap: 4.0, align: .Center }) { mut v =>
                     v.text("composer-model-label", "Model", slot_text)
                     v.text("composer-model-value", s.model_label.clone(), slot_text)
                 }
@@ -2410,7 +2442,7 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
             let note_style = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(t.muted) })
             let stop_label = if s.stopping { "Stopping…" } else { "Stop" }
             let can_stop = streaming && !s.stopping && s.active_turn_id is .Some(_)
-            v.row("composer-actions", ui.Box { gap: 8.0, style: row_style }) { mut v =>
+            v.row("composer-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: row_style }) { mut v =>
                 v.button_box(COMPOSER_ATTACH_KEY, "Attach", ui.Sizing.Hug, ui.Sizing.Hug, neutral_style, .Activate {
                     owner: .Composer
                     control: COMPOSER_CONTROL_ATTACH
@@ -2418,7 +2450,8 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
                 })
                 v.describe_click_label("Attach files or images")
 
-                let verify_button = if s.verify {
+                let verify_button = if s.verify { "Verify: On" } else { "Verify: Off" }
+                let verify_desc = if s.verify {
                     "Verify: On — Turn verification off"
                 } else {
                     "Verify: Off — Turn verification on"
@@ -2428,7 +2461,7 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
                     control: COMPOSER_CONTROL_VERIFY
                     value: ""
                 })
-                v.describe(0, if s.verify { "Fact-check pass on" } else { "Fact-check pass off" })
+                v.describe(0, verify_desc)
 
                 if streaming {
                     v.button_box(COMPOSER_STOP_KEY, stop_label, ui.Sizing.Hug, ui.Sizing.Hug, neutral_style, .Activate {
@@ -2438,6 +2471,8 @@ pub fn view(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.
                     })
                     v.describe(if can_stop { 0u8 } else { ui.DISABLED }, if can_stop { "Stop generating" } else if s.stopping { "Waiting for the current turn to stop" } else { "Wait for the response to start before stopping" })
                 }
+
+                v.spacer("composer-actions-spacer", .Fill, .Fixed(1.0))
 
                 v.button_box(COMPOSER_SEND_KEY, send_visible, ui.Sizing.Hug, ui.Sizing.Hug, send_style, .Activate {
                     owner: .Composer
