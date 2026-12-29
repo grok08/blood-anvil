@@ -94,6 +94,17 @@ pub fn view_with(
     mut v: ui.View<anvil.contracts.Intent>,
     conversation: |mut ui.View<anvil.contracts.Intent>| -> () from { conversation },
 ) {
+    view_with_topbar(s, frame, mut v, |_v| {}, conversation)
+}
+
+/// Draws the workspace chrome with caller-supplied topbar quick controls.
+pub fn view_with_topbar(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    mut v: ui.View<anvil.contracts.Intent>,
+    topbar_actions: |mut ui.View<anvil.contracts.Intent>| -> () from { topbar_actions },
+    conversation: |mut ui.View<anvil.contracts.Intent>| -> () from { conversation },
+) {
     let dark = effective_dark(s, frame)
     let t = tokens(dark)
     let root_bg = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.fg) })
@@ -108,7 +119,7 @@ pub fn view_with(
             v.col(SIDEBAR_PANE_KEY, ui.Box { w: .Fixed(0.0), h: .Fill, style: sidebar_bg }) { mut v => let _ = v.scope_id() }
         }
         v.col("workspace-main-column", ui.Box { w: .Fill, h: .Fill, gap: 0.0, style: main_bg }) { mut v =>
-            view_topbar(s, frame, dark, mut v)
+            view_topbar(s, frame, dark, mut v, topbar_actions)
             if s.model_picker_open {
                 view_model_picker(s, frame, dark, mut v)
             }
@@ -117,6 +128,27 @@ pub fn view_with(
             }
         }
     }
+}
+
+/// Public entry to reuse the welcome screen and 4 starter cards inside Chat.
+pub fn view_empty_state(
+    s: State,
+    dark: bool,
+    detail: str,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let t = tokens(dark)
+    let title_style = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+    let subtitle_style = v.style(ui.Style { color: .Some(t.secondary_fg), font: ui.Font.body() })
+    let caption_style = v.style(ui.Style { color: .Some(t.secondary_fg), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
+    let starter_style = v.style(ui.Style {
+        bg: .Some(t.card)
+        color: .Some(t.fg)
+        border: .Some(t.border)
+        border_w: 1.0
+        radius: 8.0
+    })
+    view_empty_conversation(s, detail, title_style, subtitle_style, caption_style, starter_style, mut v)
 }
 
 priv fn view_rail(s: State, frame: anvil.contracts.FrameContext, dark: bool, mut v: ui.View<anvil.contracts.Intent>) {
@@ -129,18 +161,26 @@ priv fn view_rail(s: State, frame: anvil.contracts.FrameContext, dark: bool, mut
     let button_style = v.style(ui.Style {
         bg: .Some(t.secondary),
         color: .Some(t.fg),
-        border: .Some(t.input_border),
+        border: .Some(t.border),
         border_w: 1.0,
         radius: 6.0,
         font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
     })
+    let pill_style = v.style(ui.Style {
+        bg: .Some(t.secondary),
+        color: .Some(t.secondary_fg),
+        border: .Some(t.border),
+        border_w: 1.0,
+        radius: 6.0,
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
     let row_style = v.style(ui.Style { radius: 6.0, color: .Some(t.fg) })
-    let filter_selected = v.style(ui.Style { radius: 6.0, bg: .Some(t.accent_surface), color: .Some(t.fg) })
-    let filter_idle = v.style(ui.Style { radius: 6.0, color: .Some(t.fg) })
+    let filter_selected = v.style(ui.Style { radius: 6.0, bg: .Some(t.accent_surface), color: .Some(t.fg), border: .Some(t.brand), border_w: 1.0 })
+    let filter_idle = v.style(ui.Style { radius: 6.0, bg: .Some(t.secondary), color: .Some(t.fg), border: .Some(t.border), border_w: 1.0 })
     let scroll_style = v.style(ui.Style { bg: .Some(t.sidebar), color: .Some(t.fg) })
 
     v.col(SIDEBAR_RAIL_KEY, ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.all(12.0), style: rail_style }) { mut v =>
-        v.text("sidebar-brand", "Anvil", heading_style)
+        v.text("sidebar-brand", "Blood Anvil", heading_style)
         v.describe_heading()
         let selected_project = s.selected_project_id.clone()
         let project_suffix = match selected_project {
@@ -161,7 +201,9 @@ priv fn view_rail(s: State, frame: anvil.contracts.FrameContext, dark: bool, mut
         let visible_threads: Vec<anvil.contracts.ThreadSummary> = []
         if s.threads is .Some(list) {
             for thread in list {
-                all_ids.push(thread.id.clone())
+                if thread.project_id is .Some(pid) {
+                    all_ids.push(pid.clone())
+                }
             }
             let filtered = filter_threads_by_project(list, s.selected_project_id.clone())
             for thread in filtered {
@@ -173,7 +215,16 @@ priv fn view_rail(s: State, frame: anvil.contracts.FrameContext, dark: bool, mut
         v.scroll("sidebar-scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(0.0, 4.0), style: scroll_style }) { mut v =>
             v.col("sidebar-scroll-content", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
                 v.col("project-filters", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                    v.text("project-filters-heading", "Projects", caption_style)
+                    v.row("project-filters-header", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        v.text("project-filters-heading", "Projects", caption_style)
+                        v.spacer("project-filters-spacer", .Fill, .Fixed(1.0))
+                        v.button_box("sidebar-project-new", "New", .Hug, .Hug, button_style, anvil.contracts.Intent.Activate {
+                            owner: .Memory
+                            control: anvil.memory.PROJECT_NEW_OPEN_KEY.clone()
+                            value: ""
+                        })
+                        v.describe_click_label("Create a new project")
+                    }
                     let all_selected = s.selected_project_id is .None
                     let all_text = if all_selected { "✓ All threads (${all_threads_count})" } else { "All threads (${all_threads_count})" }
                     v.button_box(
@@ -201,15 +252,27 @@ priv fn view_rail(s: State, frame: anvil.contracts.FrameContext, dark: bool, mut
                             for vid in all_ids { if vid == pid { count = count + 1u64 } }
                             let text = if selected { "✓ $pname ($count)" } else { "$pname ($count)" }
                             let key = "project-filter-$pid"
-                            v.button_box(
-                                key,
-                                text,
-                                .Fill,
-                                .Hug,
-                                if selected { filter_selected } else { filter_idle },
-                                shell_activate("project-filter", pid.clone()),
-                            )
-                            v.describe(if selected { ui.SELECTED } else { 0u8 }, if selected { "Selected filter" } else { "" })
+                            v.row(key, ui.Box {
+                                w: .Fill,
+                                h: .Hug,
+                                min_h: 30.0,
+                                gap: 4.0,
+                                pad: ui.Insets.xy(10.0, 6.0),
+                                align: .Center,
+                                style: if selected { filter_selected } else { filter_idle }
+                            }) { mut v =>
+                                v.on_click(shell_activate("project-filter", pid.clone()))
+                                v.describe_click_label("Show threads for $pname")
+                                v.describe(if selected { ui.SELECTED } else { 0u8 }, if selected { "Selected filter" } else { "" })
+                                v.text("project-filter-label-$pid", text, label_style)
+                                v.spacer("project-filter-spacer-$pid", .Fill, .Fixed(1.0))
+                                v.button_box("project-edit-open-$pid", "Edit", .Hug, .Hug, pill_style, anvil.contracts.Intent.Activate {
+                                    owner: .Memory
+                                    control: "project-edit-open"
+                                    value: pid.clone()
+                                })
+                                v.describe_click_label("Edit project $pname")
+                            }
                         }
                     } else {
                         let message = match s.projects_status {
@@ -269,11 +332,20 @@ priv fn view_thread_row(s: State, dark: bool, thread: anvil.contracts.ThreadSumm
     })
     let row_style = v.style(ui.Style {
         radius: 6.0,
-        bg: .Some(if active { t.accent_surface } else { t.sidebar }),
-        border: .Some(if active { t.brand } else { t.sidebar }),
+        bg: .Some(if active { t.accent_surface } else { t.secondary }),
+        border: .Some(if active { t.brand } else { t.border }),
         border_w: 1.0
     })
-    let title = if active { "✓ ${thread.title}" } else { thread.title.clone() }
+    let actions_style = v.style(ui.Style {
+        bg: .Some(t.secondary),
+        color: .Some(t.secondary_fg),
+        border: .Some(t.border),
+        border_w: 1.0,
+        radius: 6.0,
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+    })
+    let raw_title = if thread.title.trim().is_empty() { "(untitled)".clone() } else { thread.title.clone() }
+    let title = if active { "✓ ${raw_title}" } else { raw_title }
     let status_text = thread_status_parts(s, thread)
     let meta = ""
     if s.selected_project_id is .None && thread.project_id is .Some(pid) {
@@ -289,30 +361,44 @@ priv fn view_thread_row(s: State, dark: bool, thread: anvil.contracts.ThreadSumm
         v.on_click(anvil.contracts.Intent.SelectThread(thread.id.clone()))
         v.describe_click_label(accessible)
         v.describe(if active { ui.SELECTED } else { 0u8 }, if active { "Selected conversation" } else { "" })
-        v.text("thread-row-title", title, title_style)
-        if !meta.is_empty() {
-            v.text("thread-row-meta", meta.clone(), meta_style)
+        v.row("thread-row-main-${thread.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.col("thread-row-text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("thread-row-title", title, title_style)
+                if !meta.is_empty() {
+                    v.text("thread-row-meta", meta.clone(), meta_style)
+                }
+            }
+            v.button_box("thread-actions-${thread.id}", "...", .Hug, .Hug, actions_style, anvil.contracts.Intent.Activate {
+                owner: .History
+                control: "history-thread-actions"
+                value: thread.id.clone()
+            })
+            v.describe_click_label("Actions for $raw_title")
         }
     }
 }
 
-priv fn view_topbar(s: State, frame: anvil.contracts.FrameContext, dark: bool, mut v: ui.View<anvil.contracts.Intent>) {
+priv fn view_topbar(
+    s: State,
+    frame: anvil.contracts.FrameContext,
+    dark: bool,
+    mut v: ui.View<anvil.contracts.Intent>,
+    topbar_actions: |mut ui.View<anvil.contracts.Intent>| -> () from { topbar_actions },
+) {
     let t = tokens(dark)
     let topbar_style = v.style(ui.Style { bg: .Some(t.card), color: .Some(t.fg), border: .Some(t.border), border_w: 1.0 })
-    let heading_style = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) })
-    let label_style = v.style(ui.Style { color: .Some(t.fg), font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
-    let caption_style = v.style(ui.Style { color: .Some(t.secondary_fg), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     let button_style = v.style(ui.Style {
-        bg: .Some(t.secondary), color: .Some(t.secondary_fg), border: .Some(t.input_border), border_w: 1.0,
+        bg: .Some(t.secondary), color: .Some(t.secondary_fg), border: .Some(t.border), border_w: 1.0,
         radius: 6.0, font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
     })
     let trigger_idle = v.style(ui.Style {
-        bg: .Some(t.secondary), color: .Some(t.fg), border: .Some(t.input_border), border_w: 1.0, radius: 6.0
+        bg: .Some(t.secondary), color: .Some(t.fg), border: .Some(t.border), border_w: 1.0, radius: 6.0
     })
     let trigger_open = v.style(ui.Style {
         bg: .Some(t.accent_surface), color: .Some(t.fg), border: .Some(t.brand), border_w: 1.0, radius: 6.0
     })
     let status_style = v.style(ui.Style { bg: .Some(t.muted), color: .Some(t.fg), border: .Some(t.border), border_w: 1.0, radius: 6.0 })
+    let caption_style = v.style(ui.Style { color: .Some(t.secondary_fg), font: ui.Font.sized(11.0, ui.FACE_REGULAR) })
     let conn_color = match s.connection_status {
         .Connected => t.emerald
         .Offline => t.warning
@@ -322,73 +408,131 @@ priv fn view_topbar(s: State, frame: anvil.contracts.FrameContext, dark: bool, m
     }
     let connection_style = v.style(ui.Style { color: .Some(conn_color), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
     let retry_style = v.style(ui.Style {
-        bg: .Some(t.secondary), color: .Some(t.fg), border: .Some(t.input_border), border_w: 1.0, radius: 6.0,
+        bg: .Some(t.secondary), color: .Some(t.fg), border: .Some(t.border), border_w: 1.0, radius: 6.0,
         font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
     })
     let fallback_style = v.style(ui.Style { color: .Some(t.warning), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) })
 
-    v.col(TOPBAR_KEY, ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(12.0, 8.0), style: topbar_style }) { mut v =>
-        v.col("topbar-header", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
-            v.row("topbar-primary", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                v.text("shell-title", "Anvil", heading_style)
-                v.describe_heading()
-                let open = sidebar_effective_open(s, frame)
-                let toggle_label = if open { "Hide sidebar" } else { "Show sidebar" }
-                v.button_styled(SIDEBAR_TOGGLE_KEY, toggle_label, button_style, shell_activate("sidebar-toggle", ""))
-                v.describe(if open { ui.EXPANDED } else { 0u8 }, "Sidebar")
-                v.spacer("topbar-spacer", .Fill, .Fixed(1.0))
-                v.col("shell-slot-topbar-actions", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v => let _ = v.scope_id() }
-                let theme_text = theme_label(dark)
-                v.button_styled(THEME_TOGGLE_KEY, theme_text, button_style, shell_activate("theme-toggle", ""))
-                v.describe_switch(dark)
-                v.describe_click_label("Toggle dark theme ($theme_text)")
-            }
-            let model_id = selected_model_request_id(s)
-            let formatted = format_model_label(model_id.clone())
-            let title_text = truncate_text(formatted.title, 28u64)
-            let hint_text = model_trigger_hint(s)
-            let is_default = model_is_server_default(s)
-            let trigger_style = if s.model_picker_open { trigger_open } else { trigger_idle }
-            let shape = if s.model_picker_open { "expanded" } else { "collapsed" }
-            let description = "Selected model request ID: $model_id; picker $shape"
-            let trigger_label = title_text.clone()
-            if frame.width >= 480.0 && !hint_text.is_empty() {
-                trigger_label.push(" · ")
-                trigger_label.push(hint_text.clone())
-            }
-            if is_default && frame.width >= 640.0 {
-                trigger_label.push(" · Server default")
-            }
-            v.button_box(
-                MODEL_PICKER_TRIGGER_KEY,
-                trigger_label,
-                .Fill,
-                .Fixed(32.0),
-                trigger_style,
-                shell_activate("model-picker-toggle", ""),
-            )
-            v.describe(if s.model_picker_open { ui.EXPANDED } else { 0u8 }, description)
-        }
+    let open = sidebar_effective_open(s, frame)
+    let toggle_label = if open { "Hide sidebar" } else { "Show sidebar" }
+    let theme_text = theme_label(dark)
+    let main_width = if open { frame.width - SIDEBAR_WIDTH } else { frame.width }
+    let stacked = frame.width < 680.0 || main_width < 620.0
 
-        if frame.height < 520.0 {
-            let compact_connection = truncate_text(connection_label(s), 40u64)
-            v.row(STATUS_REGION_KEY, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: status_style, align: .Center }) { mut v =>
-                v.text("connection-indicator", compact_connection.clone(), connection_style)
-                v.button_styled(RETRY_KEY, "Retry", retry_style, shell_activate("retry-connection", ""))
-                v.describe_click_label("Retry connection")
+    v.col(TOPBAR_KEY, ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 6.0), style: topbar_style }) { mut v =>
+        if stacked {
+            v.col("topbar-header", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.row("topbar-primary", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled(SIDEBAR_TOGGLE_KEY, "☰", button_style, shell_activate("sidebar-toggle", ""))
+                    v.describe(if open { ui.EXPANDED } else { 0u8 }, "Sidebar")
+                    v.describe_click_label(toggle_label.clone())
+                    v.spacer("topbar-spacer", .Fill, .Fixed(1.0))
+                    v.row("shell-slot-topbar-actions", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        topbar_actions(mut v)
+                    }
+                    v.button_styled(THEME_TOGGLE_KEY, theme_text.clone(), button_style, shell_activate("theme-toggle", ""))
+                    v.describe_switch(dark)
+                    v.describe_click_label("Toggle dark theme ($theme_text)")
+                }
+                let model_id = selected_model_request_id(s)
+                let formatted = format_model_label(model_id.clone())
+                let title_text = truncate_text(formatted.title, 28u64)
+                let hint_text = model_trigger_hint(s)
+                let is_default = model_is_server_default(s)
+                let trigger_style = if s.model_picker_open { trigger_open } else { trigger_idle }
+                let shape = if s.model_picker_open { "expanded" } else { "collapsed" }
+                let description = "Selected model request ID: $model_id; picker $shape"
+                let trigger_label = title_text.clone()
+                if frame.width >= 480.0 && !hint_text.is_empty() {
+                    trigger_label.push(" · ")
+                    trigger_label.push(hint_text.clone())
+                }
+                if is_default && frame.width >= 640.0 {
+                    trigger_label.push(" · Server default")
+                }
+                v.button_box(
+                    MODEL_PICKER_TRIGGER_KEY,
+                    trigger_label,
+                    .Fill,
+                    .Fixed(32.0),
+                    trigger_style,
+                    shell_activate("model-picker-toggle", ""),
+                )
+                v.describe(if s.model_picker_open { ui.EXPANDED } else { 0u8 }, description)
             }
         } else {
-            v.col(STATUS_REGION_KEY, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 4.0), style: status_style }) { mut v =>
-                v.row("status-primary", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
-                    v.text("connection-indicator", connection_label(s), connection_style)
-                    v.spacer("status-spacer", .Fill, .Fixed(1.0))
+            v.row("topbar-header", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                let monogram_bg = if dark { ui.Color.from_rgb(0xedededu32, 1.0) } else { ui.Color.from_rgb(0x111113u32, 1.0) }
+                let monogram_fg = if dark { ui.Color.from_rgb(0x0a0a0au32, 1.0) } else { ui.Color.from_rgb(0xffffffu32, 1.0) }
+                let monogram_box_st = v.style(ui.Style { bg: .Some(monogram_bg), radius: 7.0 })
+                let monogram_text_st = v.style(ui.Style {
+                    color: .Some(monogram_fg)
+                    font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+                    text_align: .Some(.Center)
+                })
+                v.stack("topbar-monogram", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: monogram_box_st }) { mut v =>
+                    v.text_box("topbar-monogram-glyph", "A", .Fill, .Hug, monogram_text_st)
+                }
+                let model_id = selected_model_request_id(s)
+                let formatted = format_model_label(model_id.clone())
+                let title_text = truncate_text(formatted.title, 28u64)
+                let hint_text = model_trigger_hint(s)
+                let is_default = model_is_server_default(s)
+                let trigger_style = if s.model_picker_open { trigger_open } else { trigger_idle }
+                let shape = if s.model_picker_open { "expanded" } else { "collapsed" }
+                let description = "Selected model request ID: $model_id; picker $shape"
+                let trigger_label = title_text.clone()
+                if frame.width >= 480.0 && !hint_text.is_empty() {
+                    trigger_label.push(" · ")
+                    trigger_label.push(hint_text.clone())
+                }
+                if is_default && frame.width >= 640.0 {
+                    trigger_label.push(" · Server default")
+                }
+                v.button_box(
+                    MODEL_PICKER_TRIGGER_KEY,
+                    trigger_label,
+                    .Fill,
+                    .Fixed(32.0),
+                    trigger_style,
+                    shell_activate("model-picker-toggle", ""),
+                )
+                v.describe(if s.model_picker_open { ui.EXPANDED } else { 0u8 }, description)
+                v.row("topbar-primary", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled(SIDEBAR_TOGGLE_KEY, "☰", button_style, shell_activate("sidebar-toggle", ""))
+                    v.describe(if open { ui.EXPANDED } else { 0u8 }, "Sidebar")
+                    v.describe_click_label(toggle_label.clone())
+                    v.row("shell-slot-topbar-actions", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                        topbar_actions(mut v)
+                    }
+                    v.button_styled(THEME_TOGGLE_KEY, theme_text.clone(), button_style, shell_activate("theme-toggle", ""))
+                    v.describe_switch(dark)
+                    v.describe_click_label("Toggle dark theme ($theme_text)")
+                }
+            }
+        }
+
+        if !(s.connection_status == .Connected) {
+            if frame.height < 520.0 {
+                let compact_connection = truncate_text(connection_label(s), 40u64)
+                v.row(STATUS_REGION_KEY, ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0), style: status_style, align: .Center }) { mut v =>
+                    v.text("connection-indicator", compact_connection.clone(), connection_style)
                     v.button_styled(RETRY_KEY, "Retry", retry_style, shell_activate("retry-connection", ""))
                     v.describe_click_label("Retry connection")
                 }
-                // Connection details only matter on offline or error states.
-                let show_details = frame.width >= 640.0 && (s.connection_status == .Offline || s.connection_status == .Error)
-                if show_details {
-                    v.text("connection-server", "${server_label(s)} · ${health_label(s)} · ${catalog_label(s)} · ${projects_label(s)} · ${threads_label(s)}", caption_style)
+            } else {
+                v.col(STATUS_REGION_KEY, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(8.0, 4.0), style: status_style }) { mut v =>
+                    v.row("status-primary", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+                        v.text("connection-indicator", connection_label(s), connection_style)
+                        v.spacer("status-spacer", .Fill, .Fixed(1.0))
+                        v.button_styled(RETRY_KEY, "Retry", retry_style, shell_activate("retry-connection", ""))
+                        v.describe_click_label("Retry connection")
+                    }
+                    // Connection details only matter on offline or error states.
+                    let show_details = frame.width >= 640.0 && (s.connection_status == .Offline || s.connection_status == .Error)
+                    if show_details {
+                        v.text("connection-server", "${server_label(s)} · ${health_label(s)} · ${catalog_label(s)} · ${projects_label(s)} · ${threads_label(s)}", caption_style)
+                    }
                 }
             }
         }
@@ -677,17 +821,22 @@ priv fn view_empty_conversation(
         }
         v.col("timeline-starters", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
             v.text("timeline-starters-heading", "Start with an example", caption_style)
-            for i in 0u64..4u64 {
-                let title = starter_title(i)
-                let description = starter_description(i)
-                let prompt = starter_prompt(i)
-                let accessible = "$title — $description"
-                let key = starter_prompt_key(i)
-                v.col(key, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 8.0), style: starter_style }) { mut v =>
-                    v.on_click(shell_activate("starter-prompt", prompt.clone()))
-                    v.describe_click_label(accessible)
-                    v.text("starter-title", title.clone(), title_style)
-                    v.text("starter-description", description.clone(), caption_style)
+            for row_ix in 0u64..2u64 {
+                v.row("timeline-starters-row-${row_ix}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    for col_ix in 0u64..2u64 {
+                        let i = row_ix * 2u64 + col_ix
+                        let title = starter_title(i)
+                        let description = starter_description(i)
+                        let prompt = starter_prompt(i)
+                        let accessible = "$title — $description"
+                        let key = starter_prompt_key(i)
+                        v.col(key, ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets.xy(10.0, 8.0), style: starter_style }) { mut v =>
+                            v.on_click(shell_activate("starter-prompt", prompt.clone()))
+                            v.describe_click_label(accessible)
+                            v.text("starter-title", title.clone(), title_style)
+                            v.text("starter-description", description.clone(), caption_style)
+                        }
+                    }
                 }
             }
         }
