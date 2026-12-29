@@ -360,6 +360,44 @@ pub fn refresh_quota(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<a
     dispatch_quota_request(mut s, frame)
 }
 
+/// Opens (or reuses) quota ownership for the unified Settings pane without
+/// dismissing independent service dialogs, and requests usage once.
+pub fn open_quota_for_settings(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    let effects: Vec<anvil.contracts.Effect> = []
+    let was_open = s.quota_open
+    if !was_open {
+        if s.quota_pending is .Some(old) {
+            effects.push(cancel_effect(old.key.clone()))
+        }
+        s.quota_pending = .None
+        s.quota = .None
+        s.quota_phase = .Idle
+        s.quota_error = ""
+        s.quota_stale = false
+    }
+    s.quota_open = true
+    if !was_open {
+        let loaded = dispatch_quota_request(mut s, frame)
+        for e in move loaded { effects.push(e) }
+    }
+    effects
+}
+
+/// Refreshes usage from Settings even if quota ownership was dropped when the
+/// pane closed; opening starts a fresh request instead of being a silent no-op.
+pub fn refresh_quota_embedded(mut s: State, frame: anvil.contracts.FrameContext) -> Vec<anvil.contracts.Effect> {
+    if !s.quota_open {
+        return open_quota_for_settings(mut s, frame)
+    }
+    refresh_quota(mut s, frame)
+}
+
+/// Releases quota ownership when unified Settings closes, without stealing
+/// focus from the Settings close handling.
+pub fn close_quota_for_settings(mut s: State) -> Vec<anvil.contracts.Effect> {
+    dismiss_quota_internal(mut s)
+}
+
 pub fn dismiss_quota_internal(mut s: State) -> Vec<anvil.contracts.Effect> {
     let effects: Vec<anvil.contracts.Effect> = []
     if !s.quota_open {
@@ -388,22 +426,8 @@ pub fn open_quota_dialog(mut s: State, frame: anvil.contracts.FrameContext) -> V
         let closed = dismiss_copilot_internal(mut s)
         for e in move closed { effects.push(e) }
     }
-    let was_open = s.quota_open
-    if !was_open {
-        if s.quota_pending is .Some(old) {
-            effects.push(cancel_effect(old.key.clone()))
-        }
-        s.quota_pending = .None
-        s.quota = .None
-        s.quota_phase = .Idle
-        s.quota_error = ""
-        s.quota_stale = false
-    }
-    s.quota_open = true
-    if !was_open {
-        let loaded = dispatch_quota_request(mut s, frame)
-        for e in move loaded { effects.push(e) }
-    }
+    let opened = open_quota_for_settings(mut s, frame)
+    for e in move opened { effects.push(e) }
     effects
 }
 

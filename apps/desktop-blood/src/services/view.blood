@@ -6,6 +6,9 @@ namespace anvil.services
 struct ViewStyles {
     dialog: ui.StyleId
     card: ui.StyleId
+    meter: ui.StyleId
+    banner_danger: ui.StyleId
+    banner_warning: ui.StyleId
     heading: ui.StyleId
     muted: ui.StyleId
     accent: ui.StyleId
@@ -49,6 +52,30 @@ priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, frame: anvil.contrac
         radius: 8.0
         color: .Some(text)
     })
+    let meter = v.style(ui.Style {
+        pad: ui.Insets.all(10.0)
+        bg: .Some(subtle)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 8.0
+        color: .Some(text)
+    })
+    let banner_danger = v.style(ui.Style {
+        pad: ui.Insets.all(8.0)
+        bg: .Some(subtle)
+        border: .Some(danger)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(danger)
+    })
+    let banner_warning = v.style(ui.Style {
+        pad: ui.Insets.all(8.0)
+        bg: .Some(subtle)
+        border: .Some(warning)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(warning)
+    })
     let heading = v.style(ui.Style {
         color: .Some(text)
         font: ui.Font.sized(15.0, 1u8)
@@ -83,6 +110,9 @@ priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, frame: anvil.contrac
     ViewStyles {
         dialog: dialog
         card: card
+        meter: meter
+        banner_danger: banner_danger
+        banner_warning: banner_warning
         heading: heading
         muted: muted_style
         accent: accent
@@ -279,19 +309,31 @@ priv fn render_mcp_server(
     v.col(base.clone(), ui.Box { w: .Fill, h: .Hug, gap: 6.0 }.with_style(styles.card), { mut v =>
         v.text_box("${base}-name", name.clone(), .Fill, .Hug, styles.heading)
 
-        // Status badges, wrapped as separate text nodes.
-        v.row("${base}-badges", ui.Box.row(8.0).with_align(.Start), { mut v =>
-            v.text_box("${base}-transport", transport_text, .Hug, .Hug, styles.accent)
-            v.text_box("${base}-enabled", enabled_label, .Hug, .Hug, styles.muted)
-            v.text_box("${base}-connection", connection, .Hug, .Hug, if connection == "Error" { styles.danger } else { styles.muted })
-            v.text_box("${base}-trust", trust_badge, .Hug, .Hug, if trust_effective == .Auto { styles.accent } else { styles.warning })
+        // Status badges wrapped into rows so narrow windows never clip.
+        v.col("${base}-badges", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, { mut v =>
+            v.row("${base}-badges-row-0", ui.Box.row(8.0).with_align(.Start), { mut v =>
+                v.text_box("${base}-transport", transport_text, .Hug, .Hug, styles.accent)
+                v.text_box("${base}-enabled", enabled_label, .Hug, .Hug, styles.muted)
+            })
+            v.row("${base}-badges-row-1", ui.Box.row(8.0).with_align(.Start), { mut v =>
+                v.text_box("${base}-connection", connection, .Hug, .Hug, if connection == "Error" { styles.danger } else { styles.muted })
+                v.text_box("${base}-trust", trust_badge, .Hug, .Hug, if trust_effective == .Auto { styles.accent } else { styles.warning })
+            })
         })
         v.text_box("${base}-tool-count", "Tools: $tools_count", .Fill, .Hug, styles.muted)
 
         if tool_total > 0u64 {
-            v.row("${base}-tools", ui.Box.row(6.0).with_align(.Start), { mut v =>
-                for i in 0..tool_total {
-                    v.text_box(mcp_server_tool_key(server.name, i), tools[i].clone(), .Hug, .Hug, styles.muted)
+            let chunk: u64 = 3u64
+            let start: u64 = 0u64
+            v.col("${base}-tools", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, { mut v =>
+                while start < tool_total {
+                    let end = if start + chunk < tool_total { start + chunk } else { tool_total }
+                    v.row("${base}-tools-row-${start}", ui.Box.row(6.0).with_align(.Start), { mut v =>
+                        for i in start..end {
+                            v.text_box(mcp_server_tool_key(server.name, i), tools[i].clone(), .Hug, .Hug, styles.muted)
+                        }
+                    })
+                    start = end
                 }
             })
         }
@@ -435,9 +477,11 @@ priv fn render_copilot_flow(mut v: ui.View<anvil.contracts.Intent>, s: State, fl
             styles.muted,
         )
         v.text_box("copilot-user-code-label", "One-time code", .Fill, .Hug, styles.muted)
-        v.text_box(COPILOT_DIALOG_USER_CODE_KEY, user_code, .Fill, .Hug, styles.heading)
+        v.text_box(COPILOT_DIALOG_USER_CODE_KEY, user_code.clone(), .Fill, .Hug, styles.heading)
+        v.describe(ui.SELECTABLE, user_code.clone())
         v.text_box("copilot-uri-label", "Verification page", .Fill, .Hug, styles.muted)
-        v.text_box(COPILOT_DIALOG_VERIFICATION_URI_KEY, uri, .Fill, .Hug, styles.muted)
+        v.text_box(COPILOT_DIALOG_VERIFICATION_URI_KEY, uri.clone(), .Fill, .Hug, styles.muted)
+        v.describe(ui.SELECTABLE, uri.clone())
         action_button(
             mut v,
             COPILOT_DIALOG_OPEN_GITHUB_KEY,
@@ -514,6 +558,100 @@ priv fn render_copilot_disconnected(mut v: ui.View<anvil.contracts.Intent>, s: S
             styles.button,
             desc,
             control_intent(COPILOT_START_CONTROL, ""),
+        )
+    })
+}
+
+/// Renders the provider usage and quota section inline inside unified Settings.
+pub fn view_quota_embedded(s: State, frame: anvil.contracts.FrameContext, mut v: ui.View<anvil.contracts.Intent>) {
+    let styles = make_styles(mut v, frame)
+    let in_flight = quota_request_in_flight(s)
+    let refresh_label = if in_flight { "Refreshing…" } else { "Refresh usage" }
+    let refresh_desc = if in_flight {
+        "Refreshing provider usage; wait for the current request to finish"
+    } else {
+        "Refresh provider usage and reset times from the server"
+    }
+    v.col("settings-usage-embedded", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }.with_style(styles.card), { mut v =>
+        v.row("settings-usage-header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, { mut v =>
+            v.text_box("settings-usage-heading", "Provider usage & quota", .Fill, .Hug, styles.heading)
+            v.describe_heading()
+            action_button(
+                mut v,
+                "settings-usage-refresh-inline",
+                refresh_label,
+                !in_flight,
+                styles.button,
+                refresh_desc,
+                control_intent(QUOTA_REFRESH_CONTROL, ""),
+            )
+        })
+        v.text_box(
+            "settings-usage-subtitle-inline",
+            "Quotas and reset times reported by the server.",
+            .Fill,
+            .Hug,
+            styles.muted,
+        )
+        v.text_box("settings-usage-status-inline", quota_status_text(s), .Fill, .Hug, styles.muted)
+        if s.quota_phase == .Failed {
+            let error_detail = s.quota_error.trim()
+            let error_text = if error_detail.len() > 0u64 {
+                "Could not load provider usage: ${error_detail}"
+            } else {
+                "Could not load provider usage.".clone()
+            }
+            v.col(
+                "settings-usage-error-banner-inline",
+                ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.banner_danger),
+                { mut v =>
+                    v.describe_live_polite()
+                    v.text_box("settings-usage-error-inline", error_text, .Fill, .Hug, styles.danger)
+                },
+            )
+        }
+        if s.quota_stale {
+            v.col(
+                "settings-usage-stale-banner-inline",
+                ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.banner_warning),
+                { mut v =>
+                    v.describe_live_polite()
+                    v.text_box(
+                        "settings-usage-stale-inline",
+                        "Usage may be out of date after a provider connection change. Select Refresh usage to load current provider usage.",
+                        .Fill,
+                        .Hug,
+                        styles.warning,
+                    )
+                },
+            )
+        }
+        if s.quota is .Some(quota) {
+            let provider_text = "${quota_display_provider(quota.provider.clone())} usage"
+            v.text_box("settings-usage-provider-inline", provider_text, .Fill, .Hug, styles.heading)
+            v.describe_heading()
+            v.col("settings-usage-meters-inline", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+                render_quota_meter(mut v, "rolling", "5h rolling", quota.rolling.clone(), styles)
+                render_quota_meter(mut v, "weekly", "Weekly", quota.weekly.clone(), styles)
+                render_quota_meter(mut v, "monthly", "Monthly", quota.monthly.clone(), styles)
+            })
+        } else if s.quota_phase != .Loading {
+            v.col(
+                "settings-usage-unavailable-card-inline",
+                ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.meter),
+                { mut v =>
+                    v.describe_live_polite()
+                    v.text_box("settings-usage-unavailable-title-inline", "Usage unavailable", .Fill, .Hug, styles.heading)
+                    v.text_box("settings-usage-unavailable-inline", quota_unavailable_copy(s), .Fill, .Hug, styles.muted)
+                },
+            )
+        }
+        v.text_box(
+            "settings-usage-note-inline",
+            "Usage is requested only when you open Settings or select Refresh usage. It does not poll in the background.",
+            .Fill,
+            .Hug,
+            styles.muted,
         )
     })
 }
@@ -621,20 +759,19 @@ priv fn render_quota_meter(
     } else {
         styles.fill_ok
     }
-    v.col(meter_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.card), { mut v =>
+    v.col(meter_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }.with_style(styles.meter), { mut v =>
         v.describe_range((clamped_quota_percent(meter.percent)).to_f32(), 0.0, 100.0, false, false)
         v.row("${meter_key}-heading", ui.Box.row(8.0).with_align(.Center), { mut v =>
             v.text_box("${meter_key}-label", label, .Fill, .Hug, styles.heading)
             v.text_box(quota_meter_percent_key(id), percent_text, .Hug, .Hug, styles.muted)
         })
-        // Lightweight native bar: fixed-width track and proportional fill node.
-        v.row(quota_meter_bar_key(id), ui.Box.row(0.0).with_align(.Start), { mut v =>
-            v.rect("${meter_key}-track", ui.Box.fixed(220.0, 6.0).with_style(styles.track))
-            if fill_width > 0.0 {
-                v.rect(quota_meter_fill_key(id), ui.Box.fixed(fill_width, 6.0).with_style(fill_style))
-            } else {
-                v.rect(quota_meter_fill_key(id), ui.Box.fixed(0.0, 6.0).with_style(fill_style))
-            }
+        // Overlaid native bar: fixed-width track with proportional fill inside.
+        let track_style = styles.track
+        let track_box = ui.Box.fixed(220.0, 6.0).with_style(track_style)
+        let fill_box = ui.Box.fixed(if fill_width > 0.0 { fill_width } else { 0.0 }, 6.0).with_style(fill_style)
+        v.stack(quota_meter_bar_key(id), ui.Box.fixed(220.0, 6.0), { mut v =>
+            v.rect("${meter_key}-track", track_box)
+            v.rect(quota_meter_fill_key(id), fill_box)
         })
         if rate_limited {
             v.text_box(quota_meter_status_key(id), "Rate limited", .Fill, .Hug, styles.danger)
