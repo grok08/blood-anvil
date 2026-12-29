@@ -5,6 +5,7 @@ namespace anvil.chat
 pub const COMMIT_DRAFT_CONTROL: str = "chat-commit-draft"
 pub const RETRY_SEND_CONTROL: str = "chat-retry-send"
 pub const RECONCILE_RETRY_KEY: str = "timeline-reconcile-retry"
+pub const LOAD_EARLIER_KEY: str = "timeline-load-earlier"
 pub const COMPOSER_VERIFY_KEY: str = "composer-verify"
 pub const COMPOSER_STOP_KEY: str = "composer-stop"
 
@@ -501,7 +502,7 @@ pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contrac
         .Submit(req) => handle_submit(mut s, frame, mut effects, req.clone()),
         .Steer(req) => handle_steer_intent(mut s, frame, mut effects, req.clone()),
         .Stop(turn_id) => handle_stop(mut s, frame, mut effects, turn_id.clone()),
-        .Activate { owner, control, value: _value } => {
+        .Activate { owner, control, value } => {
             if owner == .Chat {
                 if control == COMPOSER_VERIFY_KEY {
                     s.verify = !s.verify
@@ -509,6 +510,17 @@ pub fn update(mut s: State, intent: anvil.contracts.Intent, frame: anvil.contrac
                     handle_stop(mut s, frame, mut effects, "")
                 } else if control == RECONCILE_RETRY_KEY {
                     handle_reconcile_retry(mut s, frame, mut effects)
+                } else if control == LOAD_EARLIER_KEY {
+                    let target = if value.trim().is_empty() {
+                        match s.selected_thread.clone() {
+                            .Some(id) => id
+                            .None => ""
+                        }
+                    } else { value.clone() }
+                    if !target.is_empty() {
+                        let current = mounted_turn_limit(s, target.clone())
+                        s.mounted_turn_limits.insert(target, current + MAX_MOUNTED_TURNS)
+                    }
                 } else if control == RETRY_SEND_CONTROL {
                     handle_retry_send(mut s, frame, mut effects)
                 } else if control.starts_with("timeline-approval-") {
@@ -816,6 +828,7 @@ fn apply_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects
     update_thread_summary(mut s, snapshot.thread.clone())
     let running_snapshot = snapshot_has_running(snapshot.clone())
     s.snapshots.insert(thread_id.clone(), snapshot.clone())
+    clear_load_error(mut s, pending.scope_key.clone())
 
     let block_opt = s.reconcile_blocks.lookup(pending.scope_key.clone())
     if block_opt is .Some(block) {
@@ -868,7 +881,12 @@ fn apply_snapshot(mut s: State, frame: anvil.contracts.FrameContext, mut effects
 fn apply_snapshot_failure(mut s: State, pending: PendingSnapshot, fault: anvil.contracts.Fault) {
     let scope_key = pending.scope_key.clone()
     let msg = format_fault(fault)
-    let full = "Could not reconcile server state: $msg"
+    let is_load = pending.reason == .Selection
+    let full = if is_load {
+        "Unable to load conversation ${pending.thread_id}: GET /api/threads/${pending.thread_id} returned $msg"
+    } else {
+        "Could not reconcile server state: $msg"
+    }
     let block_opt = s.reconcile_blocks.lookup(scope_key.clone())
     if block_opt is .Some(block) {
         if block.pending_request_id == pending.request_id {
@@ -883,7 +901,7 @@ fn apply_snapshot_failure(mut s: State, pending: PendingSnapshot, fault: anvil.c
             }
             s.reconcile_blocks.insert(scope_key.clone(), next)
         }
-    } else if pending.reason == .Selection {
+    } else if is_load {
         s.reconcile_blocks.insert(scope_key.clone(), ReconcileBlock {
             scope_key: scope_key.clone()
             thread_id: .Some(pending.thread_id.clone())
@@ -895,7 +913,11 @@ fn apply_snapshot_failure(mut s: State, pending: PendingSnapshot, fault: anvil.c
         })
     }
     if s.reconcile_blocks.contains(scope_key.clone()) {
-        put_send_error(mut s, scope_key, full)
+        if is_load {
+            put_load_error(mut s, scope_key, full)
+        } else {
+            put_send_error(mut s, scope_key, full)
+        }
     }
 }
 
