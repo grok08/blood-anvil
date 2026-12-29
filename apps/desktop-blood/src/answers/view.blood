@@ -376,7 +376,7 @@ priv fn render_work(
                     let slabel = if entry.has_index {
                         "Summary ${entry.summary_index}"
                     } else {
-                        "Summary ${entry.ordinal + 1u64}"
+                        "Summary ${i + 1u64}"
                     }
                     v.col(skey.clone(), ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
                         v.text_box("label", slabel, .Fill, .Hug, st.caption)
