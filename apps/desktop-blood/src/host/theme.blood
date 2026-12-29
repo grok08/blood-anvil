@@ -3,8 +3,8 @@ namespace anvil.host
 // Host lane 00.01-00.04: product identity, window geometry, Anvil palette
 // tokens and typography adapter. One palette map serves both themes.
 
-pub const PRODUCT_NAME: str = "Anvil"
-pub const PRODUCT_TITLE: str = "Anvil"
+pub const PRODUCT_NAME: str = "Blood Anvil"
+pub const PRODUCT_TITLE: str = "Blood Anvil"
 pub const WINDOW_WIDTH: f32 = 1024.0
 pub const WINDOW_HEIGHT: f32 = 720.0
 pub const CONTENT_MAX_WIDTH: f32 = 736.0

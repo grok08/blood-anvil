@@ -42,8 +42,8 @@ test "00.01 package is the isolated Blood Anvil package with pinned lock" {
 }
 
 test "00.01 host identity and window constants are stable" {
-    assert PRODUCT_NAME == "Anvil"
-    assert PRODUCT_TITLE == "Anvil"
+    assert PRODUCT_NAME == "Blood Anvil"
+    assert PRODUCT_TITLE == "Blood Anvil"
     assert WINDOW_WIDTH == 1024.0
     assert WINDOW_HEIGHT == 720.0
     assert CONTENT_MAX_WIDTH == 736.0

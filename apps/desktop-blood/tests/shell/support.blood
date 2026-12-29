@@ -197,7 +197,8 @@ pub fn turn_error_id(scope: str, turn_id: str) -> ui.Id {
 }
 
 pub fn starter_id_in_scope(scope: str, index: u64) -> ui.Id {
-    timeline_content_id(scope).child("timeline-empty").child("timeline-starters").child(anvil.shell.starter_prompt_key(index))
+    let row_ix = index / 2u64
+    timeline_content_id(scope).child("timeline-empty").child("timeline-starters").child("timeline-starters-row-${row_ix}").child(anvil.shell.starter_prompt_key(index))
 }
 
 pub fn empty_title_id(scope: str) -> ui.Id {
