@@ -50,6 +50,7 @@ pub fn ArtifactCompletion.word(completion: ArtifactCompletion) -> str {
 pub struct ArtifactCardModel {
     pub id: str
     pub item_id: str
+    pub turn_id: str = ""
     pub artifact_id: Option<str> = .None
     pub mime_type: Option<str> = .None
     pub title: Option<str> = .None
@@ -226,6 +227,7 @@ pub fn saved_artifact_models(turn: anvil.contracts.TurnRecord) -> Vec<ArtifactCa
         models.push(ArtifactCardModel {
             id: id.clone()
             item_id: item.id.clone()
+            turn_id: turn.id.clone()
             artifact_id: artifact_id
             mime_type: clean_artifact_metadata(item.content.mime_type.clone())
             title: clean_artifact_metadata(item.content.title.clone())
