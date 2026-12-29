@@ -177,10 +177,12 @@ pub struct State {
     pub pending_snapshots: Map<u64, PendingSnapshot> = Map.new()
     pub pending_lists: Map<u64, PendingThreads> = Map.new()
     pub send_errors: Map<str, str> = Map.new()
+    pub load_errors: Map<str, str> = Map.new()
     pub stop_errors: Map<str, str> = Map.new()
     pub reconcile_blocks: Map<str, ReconcileBlock> = Map.new()
     pub applied_snapshot_order: Map<str, u64> = Map.new()
     pub retry_sends: Map<str, RetrySend> = Map.new()
+    pub mounted_turn_limits: Map<str, u64> = Map.new()
 }
 
 pub fn initial() -> State { State {} }
@@ -431,6 +433,14 @@ fn clear_send_error(mut s: State, scope_key: str) {
     let removed = s.send_errors.remove(scope_key)
 }
 
+fn put_load_error(mut s: State, scope_key: str, message: str) {
+    s.load_errors.insert(scope_key.clone(), message.clone())
+}
+
+fn clear_load_error(mut s: State, scope_key: str) {
+    let removed = s.load_errors.remove(scope_key)
+}
+
 fn put_stop_error(mut s: State, scope_key: str, message: str) {
     s.stop_errors.insert(scope_key.clone(), message.clone())
 }
@@ -460,10 +470,12 @@ fn retire_generation(mut s: State, frame: anvil.contracts.FrameContext) {
     s.pending_snapshots = Map.new()
     s.pending_lists = Map.new()
     s.send_errors = Map.new()
+    s.load_errors = Map.new()
     s.stop_errors = Map.new()
     s.reconcile_blocks = Map.new()
     s.applied_snapshot_order = Map.new()
     s.retry_sends = Map.new()
+    s.mounted_turn_limits = Map.new()
 }
 
 fn sync_frame(mut s: State, frame: anvil.contracts.FrameContext) -> bool {
@@ -488,6 +500,13 @@ pub fn thread_ids(s: State) -> Vec<str> {
 
 pub fn has_pending_work(s: State) -> bool {
     s.pending_creates.len() > 0u64 || s.pending_opens.len() > 0u64 || s.pending_steers.len() > 0u64 || s.pending_stops.len() > 0u64 || s.pending_approvals.len() > 0u64
+}
+
+pub fn mounted_turn_limit(s: State, thread_id: str) -> u64 {
+    match s.mounted_turn_limits.lookup(thread_id) {
+        .Some(limit) => if limit > MAX_MOUNTED_TURNS { limit } else { MAX_MOUNTED_TURNS }
+        .None => MAX_MOUNTED_TURNS
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -5,20 +5,269 @@ namespace anvil.chat
 /// Maximum saved turns mounted eagerly in the transcript so 1,000-turn threads stay bounded.
 pub const MAX_MOUNTED_TURNS: u64 = 24u64
 
+priv fn artifact_kind_label(mime_type: Option<str>) -> str {
+    match mime_type {
+        .Some(mime) => {
+            if mime.contains("chart") { "Chart" }
+            else if mime.contains("svg") { "SVG" }
+            else if mime.contains("html") { "HTML" }
+            else { "artifact" }
+        }
+        .None => "artifact"
+    }
+}
+
+priv fn artifact_button_label(title: Option<str>, mime_type: Option<str>) -> str {
+    let kind_label = artifact_kind_label(mime_type)
+    match title {
+        .Some(name) => if name.trim().is_empty() { "Open $kind_label" } else { "Open $kind_label: $name" }
+        .None => "Open $kind_label"
+    }
+}
+
+struct PillPalette {
+    card: ui.Color
+    secondary: ui.Color
+    input_border: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    ok: ui.Color
+    brand_fill: ui.Color
+    on_brand: ui.Color
+    destructive: ui.Color
+    chip: ui.Color
+    chip_muted: ui.Color
+    border: ui.Color
+}
+
+@derive(Copy)
+struct Styles {
+    pill: ui.StyleId
+    primary_pill: ui.StyleId
+    danger_pill: ui.StyleId
+    chip: ui.StyleId
+    chip_muted: ui.StyleId
+    chip_text: ui.StyleId
+    artifact_card: ui.StyleId
+    card_title: ui.StyleId
+    badge: ui.StyleId
+    badge_text: ui.StyleId
+    muted_text: ui.StyleId
+    accent_text: ui.StyleId
+    status_ok: ui.StyleId
+    source_bar: ui.StyleId
+}
+
+priv fn palette(dark: bool) -> PillPalette {
+    if dark {
+        PillPalette {
+            card: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            secondary: ui.Color.from_rgb(0x1c1c1eu32, 1.0)
+            input_border: ui.Color.from_rgb(0x3f3f46u32, 1.0)
+            text: ui.Color.from_rgb(0xedededu32, 1.0)
+            muted: ui.Color.from_rgb(0xa1a1aau32, 1.0)
+            ok: ui.Color.from_rgb(0x4ade80u32, 1.0)
+            brand_fill: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            on_brand: ui.Color.from_rgb(0xffffffu32, 1.0)
+            destructive: ui.Color.from_rgb(0xf87171u32, 1.0)
+            chip: ui.Color.from_rgb(0x0f0f0fu32, 1.0)
+            chip_muted: ui.Color.from_rgb(0x191919u32, 1.0)
+            border: ui.Color.from_rgb(0x262626u32, 1.0)
+        }
+    } else {
+        PillPalette {
+            card: ui.Color.from_rgb(0xfafafau32, 1.0)
+            secondary: ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+            input_border: ui.Color.from_rgb(0xd4d4d8u32, 1.0)
+            text: ui.Color.from_rgb(0x171717u32, 1.0)
+            muted: ui.Color.from_rgb(0x6b7280u32, 1.0)
+            ok: ui.Color.from_rgb(0x16a34au32, 1.0)
+            brand_fill: ui.Color.from_rgb(0x2c67c5u32, 1.0)
+            on_brand: ui.Color.from_rgb(0xffffffu32, 1.0)
+            destructive: ui.Color.from_rgb(0xb91c1cu32, 1.0)
+            chip: ui.Color.from_rgb(0xfafafau32, 1.0)
+            chip_muted: ui.Color.from_rgb(0xf0f0f0u32, 1.0)
+            border: ui.Color.from_rgb(0xe5e5e5u32, 1.0)
+        }
+    }
+}
+
+priv fn make_styles(mut v: ui.View<anvil.contracts.Intent>, dark: bool) -> Styles {
+    let p = palette(dark)
+    let pill = v.style(ui.Style {
+        bg: .Some(p.secondary)
+        hover_bg: .Some(ui.Color.over_srgb(p.secondary, p.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(p.secondary, p.text, 0.12))
+        border_w: 1.0
+        border: .Some(p.input_border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(p.text)
+    })
+    let primary_pill = v.style(ui.Style {
+        bg: .Some(p.brand_fill)
+        hover_bg: .Some(ui.Color.over_srgb(p.brand_fill, p.on_brand, 0.1))
+        pressed_bg: .Some(ui.Color.over_srgb(p.brand_fill, p.on_brand, 0.18))
+        border_w: 1.0
+        border: .Some(p.brand_fill)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(p.on_brand)
+    })
+    let danger_pill = v.style(ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.14))
+        hover_bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.22))
+        pressed_bg: .Some(ui.Color.over_srgb(p.card, p.destructive, 0.30))
+        border_w: 1.0
+        border: .Some(p.destructive)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(p.destructive)
+    })
+    let chip = v.style(ui.Style {
+        bg: .Some(p.chip)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let chip_muted = v.style(ui.Style {
+        bg: .Some(p.chip_muted)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let chip_text = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(p.text)
+    })
+    let artifact_card = v.style(ui.Style {
+        bg: .Some(p.card)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let card_title = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(p.text)
+    })
+    let badge = v.style(ui.Style {
+        bg: .Some(p.secondary)
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let badge_text = v.style(ui.Style {
+        font: ui.Font.sized(10.5, ui.FACE_MEDIUM)
+        color: .Some(p.muted)
+    })
+    let muted_text = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(p.muted)
+    })
+    let accent_text = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+        color: .Some(p.brand_fill)
+    })
+    let status_ok = v.style(ui.Style {
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(p.ok)
+    })
+    let source_bar = v.style(ui.Style {
+        bg: .Some(p.secondary)
+        hover_bg: .Some(ui.Color.over_srgb(p.secondary, p.text, 0.06))
+        pressed_bg: .Some(ui.Color.over_srgb(p.secondary, p.text, 0.12))
+        border_w: 1.0
+        border: .Some(p.border)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(p.muted)
+    })
+    Styles {
+        pill: pill
+        primary_pill: primary_pill
+        danger_pill: danger_pill
+        chip: chip
+        chip_muted: chip_muted
+        chip_text: chip_text
+        artifact_card: artifact_card
+        card_title: card_title
+        badge: badge
+        badge_text: badge_text
+        muted_text: muted_text
+        accent_text: accent_text
+        status_ok: status_ok
+        source_bar: source_bar
+    }
+}
+
+priv fn render_saved_artifact(
+    item: anvil.contracts.TurnItemRecord,
+    turn_status: anvil.contracts.TurnStatus,
+    styles: Styles,
+    mut v: ui.View<anvil.contracts.Intent>,
+) {
+    let item_id = item.id.clone()
+    let mime_opt = item.content.mime_type.clone()
+    let kind_label = artifact_kind_label(mime_opt.clone())
+    let title = match item.content.title.clone() {
+        .Some(name) => if name.trim().is_empty() { kind_label.clone() } else { name.trim().clone() }
+        .None => kind_label.clone()
+    }
+    let subtitle = match mime_opt.clone() {
+        .Some(mime) => "${kind_label} · ${mime.trim()}"
+        .None => kind_label.clone()
+    }
+    let is_html = match mime_opt {
+        .Some(mime) => mime.contains("html")
+        .None => false
+    }
+    let open_label = "Open ${kind_label}"
+    v.col("timeline-artifact-card-${item_id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, min_w: 0.0, style: styles.artifact_card }) { mut v =>
+        v.row("timeline-artifact-header-${item_id}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, min_w: 0.0, align: .Center }) { mut v =>
+            v.text_box("timeline-artifact-title-${item_id}", title.clone(), .Fill, .Hug, styles.card_title)
+            if turn_status == .Completed {
+                v.row("timeline-artifact-status-${item_id}", ui.Box { w: .Hug, h: .Hug, align: .Center, style: styles.badge }) { mut v =>
+                    v.text_box("timeline-artifact-status-text-${item_id}", "Complete", .Hug, .Hug, styles.badge_text)
+                }
+            }
+        }
+        v.text_box("timeline-artifact-subtitle-${item_id}", subtitle.clone(), .Fill, .Hug, styles.muted_text)
+        v.row("timeline-artifact-actions-${item_id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, align: .Start }) { mut v =>
+            v.button_styled("timeline-artifact-${item_id}", open_label.clone(), styles.pill, anvil.contracts.Intent.Activate { owner: .Host, control: "open-artifacts", value: "" })
+            if is_html && turn_status == .Completed {
+                v.button_styled("timeline-artifact-export-${item_id}", "Export .html", styles.pill, anvil.contracts.Intent.Activate { owner: .Host, control: "export-html", value: item.content.text.clone() })
+                v.describe(0u8, "Export HTML artifact source without rendering it")
+            }
+        }
+    }
+}
+
 fn render_items(
     turn_id: str,
     items: Vec<ChatItem>,
+    dark: bool,
     mut v: ui.View<anvil.contracts.Intent>,
     answer: |str, str, str, mut ui.View<anvil.contracts.Intent>| -> () from { answer },
 ) {
+    let styles = make_styles(mut v, dark)
     for item in items {
         if item.kind == .UserMessage { continue }
         if item.text.len() == 0u64 { continue }
         if item.kind == .AgentMessage {
             answer(turn_id, item.id, item.text, mut v)
         } else if item.kind == .Artifact {
-            // The source belongs in the artifact card, not the transcript.
-            v.button("timeline-artifact-${item.id}", "Open artifact", anvil.contracts.Intent.Activate { owner: .Host, control: "open-artifacts", value: "" })
+            let label = artifact_button_label(item.title.clone(), item.mime_type.clone())
+            v.button_styled("timeline-artifact-${item.id}", label, styles.pill, anvil.contracts.Intent.Activate { owner: .Host, control: "open-artifacts", value: "" })
+        } else if item.kind == .ReasoningSummary {
+            v.text("timeline-work-summary-${item.id}", "Thought process: ${item.text}", ui.StyleId.none())
         } else {
             v.text("timeline-item-${item.id}", item.text.clone(), ui.StyleId.none())
         }
@@ -42,7 +291,8 @@ fn approval_notice_for(live: LiveTurn, approval_id: str) -> Option<ApprovalNotic
     .None
 }
 
-fn render_approval(live: LiveTurn, approval: PendingApproval, mut v: ui.View<anvil.contracts.Intent>) {
+fn render_approval(live: LiveTurn, approval: PendingApproval, dark: bool, mut v: ui.View<anvil.contracts.Intent>) {
+    let styles = make_styles(mut v, dark)
     let approval_id = approval.approval_id.clone()
     let busy = is_resolving(live, approval_id.clone())
     let card_key = approval_card_key(approval_id.clone())
@@ -64,11 +314,16 @@ fn render_approval(live: LiveTurn, approval: PendingApproval, mut v: ui.View<anv
                     .Deny => "Deny"
                 }
                 let key = approval_action_key(approval_id.clone(), decision)
+                let style_id = match decision {
+                    .Approve => styles.primary_pill
+                    .AlwaysAllowSession => styles.pill
+                    .Deny => styles.danger_pill
+                }
                 if busy {
                     v.text(key.clone(), label, ui.StyleId.none())
                     v.describe(ui.DISABLED, label)
                 } else {
-                    v.button(key.clone(), label, anvil.contracts.Intent.Activate { owner: .Chat, control: key.clone(), value: "" })
+                    v.button_styled(key.clone(), label, style_id, anvil.contracts.Intent.Activate { owner: .Chat, control: key.clone(), value: "" })
                 }
             }
         }
@@ -77,6 +332,7 @@ fn render_approval(live: LiveTurn, approval: PendingApproval, mut v: ui.View<anv
 
 fn render_live(
     live: LiveTurn,
+    dark: bool,
     mut v: ui.View<anvil.contracts.Intent>,
     answer: |str, str, str, mut ui.View<anvil.contracts.Intent>| -> () from { answer },
 ) {
@@ -93,8 +349,8 @@ fn render_live(
         if live.user_text.len() > 0u64 {
             v.text("timeline-user-$turn_id", "You: ${live.user_text}", ui.StyleId.none())
         }
-        render_items(turn_id, live.items, mut v, answer)
-        for ap in live.pending_approvals { render_approval(live, ap, mut v) }
+        render_items(turn_id, live.items, dark, mut v, answer)
+        for ap in live.pending_approvals { render_approval(live, ap, dark, mut v) }
         for notice in live.approval_notices {
             let pending = false
             for ap in live.pending_approvals { if ap.approval_id == notice.approval_id { pending = true } }
@@ -118,9 +374,12 @@ fn render_live(
 fn render_saved(
     snapshot: anvil.contracts.ThreadSnapshot,
     live_turn_id: str,
+    turn_limit: u64,
+    dark: bool,
     mut v: ui.View<anvil.contracts.Intent>,
     answer: |str, str, str, mut ui.View<anvil.contracts.Intent>| -> () from { answer },
 ) {
+    let styles = make_styles(mut v, dark)
     let ordered: Vec<anvil.contracts.TurnRecord> = []
     if snapshot.active_path_turn_ids.len() > 0u64 {
         for id in snapshot.active_path_turn_ids {
@@ -132,17 +391,34 @@ fn render_saved(
         for turn in snapshot.turns { ordered.push(turn.clone()) }
     }
     let total = ordered.len()
-    let start = if total > MAX_MOUNTED_TURNS { total - MAX_MOUNTED_TURNS } else { 0u64 }
+    let effective_limit = if turn_limit > MAX_MOUNTED_TURNS { turn_limit } else { MAX_MOUNTED_TURNS }
+    let start = if total > effective_limit { total - effective_limit } else { 0u64 }
     if start > 0u64 {
-        v.text("timeline-virtualized-notice", "Showing latest ${total - start} of ${total} turns (${start} earlier turns hidden).", ui.StyleId.none())
+        let tid = snapshot.thread.id.clone()
+        v.button_styled(
+            LOAD_EARLIER_KEY,
+            "Load earlier turns (${start} hidden)",
+            styles.pill,
+            anvil.contracts.Intent.Activate { owner: .Chat, control: LOAD_EARLIER_KEY.clone(), value: tid },
+        )
     }
     let last_ix = if total > 0u64 { total - 1u64 } else { 0u64 }
+    let thread_id = snapshot.thread.id.clone()
     for idx in start..total {
         let turn = ordered[idx]
         if live_turn_id.len() > 0u64 && turn.id == live_turn_id { continue }
         let turn_id = turn.id.clone()
         let copy_text = ""
-        v.col("timeline-turn-$turn_id", ui.Box { gap: 4.0 }) { mut v =>
+        let pair_value = anvil.history.pair(thread_id.clone(), turn_id.clone())
+        let sib_count = 0u64
+        let sib_pos = 0u64
+        for cand in snapshot.turns {
+            if cand.parent_turn_id == turn.parent_turn_id {
+                sib_count += 1u64
+                if cand.id == turn_id { sib_pos = sib_count }
+            }
+        }
+        v.col("timeline-turn-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 4.0, min_w: 0.0 }) { mut v =>
             v.text("timeline-saved-user-$turn_id", "You: ${turn.user_text}", ui.StyleId.none())
             for item in turn.items {
                 if item.kind == .UserMessage { continue }
@@ -151,15 +427,68 @@ fn render_saved(
                     copy_text.push(item.content.text.clone())
                     answer(turn_id, item.id, item.content.text, mut v)
                 } else if item.kind == .Artifact {
-                    v.button("timeline-artifact-${item.id}", "Open artifact", anvil.contracts.Intent.Activate { owner: .Host, control: "open-artifacts", value: "" })
+                    render_saved_artifact(item, turn.status, styles, mut v)
+                } else if item.kind == .ReasoningSummary && item.content.text.len() > 0u64 {
+                    v.text("timeline-work-summary-${item.id}", "Thought process: ${item.content.text}", ui.StyleId.none())
                 } else if item.content.text.len() > 0u64 {
                     v.text("timeline-item-${item.id}", item.content.text.clone(), ui.StyleId.none())
                 }
             }
-            if idx == last_ix && turn.status == .Completed && !copy_text.is_empty() {
-                v.row("timeline-actions-$turn_id", ui.Box { gap: 6.0 }) { mut v =>
-                    v.button("timeline-copy-$turn_id", "Copy answer", anvil.contracts.Intent.Activate { owner: .Host, control: "copy-answer", value: copy_text.clone() })
-                    v.describe(0u8, "Copy the latest answer text")
+            if !turn.attachments.is_empty() {
+                v.row("timeline-attachments-$turn_id", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    for att in turn.attachments {
+                        v.row("timeline-attachment-chip-${att.id}", ui.Box { w: .Hug, h: .Hug, align: .Center, style: styles.chip }) { mut v =>
+                            v.text_box("timeline-attachment-${att.id}", "Attached: ${att.filename}", .Hug, .Hug, styles.chip_text)
+                        }
+                    }
+                }
+            }
+            if !turn.memory_citations.is_empty() {
+                v.col("timeline-memory-cites-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    v.text_box("timeline-memory-caption-$turn_id", "Memory applied:", .Fill, .Hug, styles.muted_text)
+                    for mc in turn.memory_citations {
+                        v.row("timeline-memory-chip-${mc.memory_id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, align: .Center, style: styles.chip_muted }) { mut v =>
+                            v.text_box("timeline-memory-bucket-${mc.memory_id}", "Past chat", .Hug, .Hug, styles.accent_text)
+                            v.text_box("timeline-memory-${mc.memory_id}", mc.summary.clone(), .Fill, .Hug, styles.chip_text)
+                        }
+                    }
+                }
+            }
+            if !turn.sources.is_empty() {
+                let s_count = turn.sources.len()
+                let s_label = if s_count == 1u64 { "1 source" } else { "${s_count} sources" }
+                v.row("timeline-sources-row-$turn_id", ui.Box { w: .Fill, h: .Hug, align: .Start }) { mut v =>
+                    v.button_box("timeline-sources-$turn_id", s_label, .Fill, .Hug, styles.source_bar, anvil.contracts.Intent.Activate { owner: .Host, control: "open-turn-sources", value: turn_id.clone() })
+                }
+            }
+            if !turn.model_id.is_empty() {
+                v.text_box("timeline-model-$turn_id", "Model: ${turn.model_id}", .Fill, .Hug, styles.muted_text)
+            }
+            if turn.usage is .Some(u) {
+                v.text_box("timeline-tokens-$turn_id", "Tokens: ${u.input_tokens} in · ${u.output_tokens} out", .Fill, .Hug, styles.muted_text)
+            }
+            if turn.status == .Completed {
+                v.col("timeline-actions-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    v.row("timeline-actions-row-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, align: .Center }) { mut v =>
+                        v.text_box("timeline-turn-status-$turn_id", "Completed", .Hug, .Hug, styles.status_ok)
+                        if sib_count > 1u64 {
+                            v.button_styled("timeline-branch-prev-$turn_id", "Prev", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: "history-branch-prev", value: pair_value.clone() })
+                            v.text_box("timeline-branch-counter-$turn_id", "${sib_pos} / ${sib_count}", .Hug, .Hug, styles.muted_text)
+                            v.button_styled("timeline-branch-next-$turn_id", "Next", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: "history-branch-next", value: pair_value.clone() })
+                        }
+                        v.button_styled("timeline-copy-$turn_id", "Copy answer", styles.pill, anvil.contracts.Intent.Activate { owner: .Host, control: "copy-answer", value: copy_text.clone() })
+                        v.describe(0u8, if idx == last_ix { "Copy the latest answer text" } else { "Copy this answer text" })
+                        v.button_styled("timeline-compare-$turn_id", "Compare", styles.pill, anvil.contracts.Intent.Activate {
+                            owner: .Compare
+                            control: anvil.compare.CONTROL_OPEN.clone()
+                            value: anvil.compare.open_value(thread_id.clone(), turn_id.clone())
+                        })
+                    }
+                    v.row("timeline-actions-more-$turn_id", ui.Box { w: .Fill, h: .Hug, gap: 6.0, min_w: 0.0, align: .Center }) { mut v =>
+                        v.button_styled("timeline-export-$turn_id", "Export .md", styles.pill, anvil.contracts.Intent.Activate { owner: .Host, control: anvil.answers.EXPORT_CONTROL.clone(), value: copy_text.clone() })
+                        v.button_styled("timeline-branch-from-here-$turn_id", "Branch from here", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: "history-branch-from-here", value: pair_value.clone() })
+                        v.button_styled("timeline-fork-$turn_id", "Fork as a new chat", styles.pill, anvil.contracts.Intent.Activate { owner: .History, control: "history-fork-turn", value: pair_value.clone() })
+                    }
                 }
             }
             match turn.error {
@@ -203,7 +532,8 @@ pub fn view_with(
     mut v: ui.View<anvil.contracts.Intent>,
     answer: |str, str, str, mut ui.View<anvil.contracts.Intent>| -> () from { answer },
 ) {
-    let _ = frame
+    let dark = frame.dark
+    let styles = make_styles(mut v, dark)
     v.col("timeline-main", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
         let selected = s.selected_thread.clone()
         match selected {
@@ -214,20 +544,29 @@ pub fn view_with(
                     .None => ""
                 }
                 let snap_opt = s.snapshots.lookup(thread_id.clone())
+                let limit = mounted_turn_limit(s, thread_id.clone())
                 v.scroll("timeline-transcript-$thread_id", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
                     if snap_opt is .Some(snapshot) {
-                        render_saved(snapshot, live_turn_id.clone(), mut v, answer)
+                        render_saved(snapshot, live_turn_id.clone(), limit, dark, mut v, answer)
                     }
                     if live_opt is .Some(live) {
-                        render_live(live, mut v, answer)
+                        render_live(live, dark, mut v, answer)
                     }
                 }
                 let error_key = thread_scope_key(s.server, thread_id.clone())
+                let show_retry = false
+                if s.load_errors.lookup(error_key.clone()) is .Some(message) {
+                    v.text("timeline-load-error", message.clone(), ui.StyleId.none())
+                    show_retry = true
+                }
                 if s.send_errors.lookup(error_key.clone()) is .Some(message) {
                     v.text("timeline-send-error", "Send failed: $message", ui.StyleId.none())
+                    show_retry = true
+                }
+                if show_retry {
                     if s.reconcile_blocks.lookup(error_key.clone()) is .Some(block) {
                         if block.pending_request_id == 0u64 {
-                            v.button(RECONCILE_RETRY_KEY, "Retry server check", anvil.contracts.Intent.Activate { owner: .Chat, control: RECONCILE_RETRY_KEY, value: "" })
+                            v.button_styled(RECONCILE_RETRY_KEY, "Retry server check", styles.pill, anvil.contracts.Intent.Activate { owner: .Chat, control: RECONCILE_RETRY_KEY, value: "" })
                         } else {
                             v.text(RECONCILE_RETRY_KEY, "Retry server check", ui.StyleId.none())
                             v.describe(ui.DISABLED, "Waiting for the server state check to finish")
@@ -244,7 +583,7 @@ pub fn view_with(
                         v.text(COMPOSER_STOP_KEY, label, ui.StyleId.none())
                         v.describe(ui.DISABLED, "Stopping turn")
                     } else {
-                        v.button(COMPOSER_STOP_KEY, label, anvil.contracts.Intent.Activate { owner: .Chat, control: COMPOSER_STOP_KEY, value: "" })
+                        v.button_styled(COMPOSER_STOP_KEY, label, styles.pill, anvil.contracts.Intent.Activate { owner: .Chat, control: COMPOSER_STOP_KEY, value: "" })
                     }
                     if live_opt is .Some(live) {
                         if live.turn_id.len() > 0u64 {
